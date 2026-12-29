@@ -2487,7 +2487,7 @@ class EufySecurity:
                 try:
                     await self.cache.async_save()
                 finally:
-                    # A closed client writes nothing later: its account may be forgotten.
+                    # What is still due is dropped: the account may be forgotten next.
                     self.cache.cancel_scheduled_save()
 
     async def async_probe_cloud_session(self) -> None:

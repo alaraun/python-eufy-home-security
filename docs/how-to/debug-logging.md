@@ -88,9 +88,9 @@ The rules:
 - The body of a refused answer, and every raw answer body in the wire dump, is masked by
   key and also by shape: eufy can quote the request's token in a message. Any run of 16 or
   more token characters with a digit in it is shown as `***`, wherever it stands in the
-  JSON or in an error page. Codes, structure and `trace_id` stay readable. An encrypted
-  `data` is shown as its length (`<3412 chars>`); its content is in the line of the decoded
-  answer.
+  JSON or in an error page. Codes and structure stay readable, and `trace_id` when it is
+  32 lower-case hex digits or a UUID. An encrypted `data` is shown as its length
+  (`<3412 chars>`); its content is in the line of the decoded answer.
 - The device, house and invitation lists (`get_devs_list`, `get_house_list`,
   `get_house_invite_records`, `get_invites`) are logged as entry counts
   (`<3 house_infos>`); the full answer goes to the wire logger only.

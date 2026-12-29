@@ -7533,3 +7533,23 @@ async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> No
                 await eufy.async_close()
     finally:
         fake.stop()
+
+
+async def test_a_change_made_while_a_close_saves_writes_nothing_later() -> None:
+    gate, started = asyncio.Event(), asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            started.set()
+            await gate.wait()
+            await super().async_save(data)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(http, SYNTHETIC.email, "pw", store=Store())
+        await eufy.cache.async_load()
+        close = asyncio.create_task(eufy.async_close())
+        await started.wait()
+        eufy.cache.schedule_save(3600)
+        gate.set()
+        await close
+    assert not eufy.cache.cancel_scheduled_save()

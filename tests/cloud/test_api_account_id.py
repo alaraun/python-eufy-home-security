@@ -4,6 +4,7 @@ its login."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -14,6 +15,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from eufy_home_security import set_wire_logging
+from eufy_home_security._logging import Answer
 from eufy_home_security.cloud import const, crypto
 from eufy_home_security.cloud.api import EufyCloudApi
 from eufy_home_security.exceptions import (
@@ -560,3 +562,57 @@ async def test_another_refusals_error_names_no_token(
 def test_the_window_is_not_shorter_than_the_login_budgets() -> None:
     """A refused session never spends a login the budget window still counts."""
     assert const.UNTRIED_SESSION_SECONDS >= const.LOGIN_BUDGET_WINDOW_SECONDS
+
+
+_HEX32 = "6b1fab9cdacd456aaa9ea00463874c6e"
+
+
+def test_only_a_trace_id_keeps_the_form_of_one() -> None:
+    body = {"code": 1, "msg": _HEX32, "detail": {"why": _HEX32}, "trace_id": _HEX32}
+    assert json.loads(str(Answer(body))) == {
+        "code": 1,
+        "msg": "***",
+        "detail": {"why": "***"},
+        "trace_id": _HEX32,
+    }
+
+
+def test_a_data_text_that_starts_with_a_token_keeps_its_words() -> None:
+    body = {"code": 1, "data": f"{FAKE_AUTH_TOKEN} is not valid"}
+    assert json.loads(str(Answer(body)))["data"] == "*** is not valid"
+
+
+async def test_nothing_is_masked_with_the_wire_logger_off(
+    cache: SessionCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rendered: list[str] = []
+
+    def show(self: Answer) -> str:
+        rendered.append("x")
+        return ""
+
+    monkeypatch.setattr(Answer, "__str__", show)
+    url = "https://example.test/x"
+    with aioresponses() as mock:
+        mock.get(url, body="{}")
+        mock.post(url, body="{}")
+        async with aiohttp.ClientSession() as session:
+            await _api(session, cache)._get(url, "/x", {})
+            await _api(session, cache)._post(url, "/x", {}, "", shown={})
+    assert rendered == []
+
+
+async def test_a_challenge_answers_log_line_masks_the_login_id(
+    fake_mega: FakeMega, cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
+    fake_mega.two_step = {"eu"}
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            await api.async_login(verify_code="123456", login_id="quick-login")
+    assert "answering the" in caplog.text
+    assert "quick-login" not in caplog.text
