@@ -8,9 +8,15 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request ends its older run; runs on main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,12 +27,15 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run mypy
 
-  test:
+  # Each job runs the share of the tests that tests/conftest.py gives its TEST_SHARD.
+  tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.13", "3.14"]
+        shard: ["0/3", "1/3", "2/3"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,10 +48,34 @@ jobs:
         with:
           node-version-file: scripts/package.json
       - run: uv sync --locked
-      - run: uv run pytest -n auto --cov --cov-report=xml
+      # The tests mostly wait, so more workers than CPUs.
+      - run: uv run pytest -n 12
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
+
+  # The test results the branch rules require, by these names. Without always() a red shard
+  # would skip them, and a skipped required check counts as passed.
+  test:
+    needs: tests
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    steps:
+      - name: Every shard of both versions passed
+        env:
+          SHARDS: ${{ needs.tests.result }}
+        run: |
+          echo "shards: $SHARDS"
+          test "$SHARDS" = success
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

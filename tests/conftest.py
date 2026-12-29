@@ -8,8 +8,11 @@ addresses must never appear in this repository (``scripts/check_denylist.py``).
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import os
+import re
 import shutil
 import socket
 from collections.abc import Iterator
@@ -20,6 +23,38 @@ import pytest
 
 from eufy_home_security.devices import capabilities, model_settings
 from eufy_home_security.testing import SYNTHETIC
+
+
+def shard_of(nodeid: str, total: int) -> int:
+    """Which of ``total`` CI jobs runs this test: the same answer in every process."""
+    return int.from_bytes(hashlib.sha256(nodeid.encode()).digest()[:8]) % total
+
+
+def ci_shard() -> tuple[int, int] | None:
+    """``TEST_SHARD=<index>/<total>`` (from 0) as numbers, None when it is not set."""
+    shard = os.environ.get("TEST_SHARD")
+    if shard is None:
+        return None
+    if (match := re.fullmatch(r"([0-9]+)/([0-9]+)", shard)) is not None:
+        index, total = int(match[1]), int(match[2])
+        if index < total:
+            return index, total
+    raise pytest.UsageError(f"TEST_SHARD={shard!r}: expected <index>/<total>, the index from 0")
+
+
+def pytest_configure() -> None:
+    """End the run before it starts on a malformed ``TEST_SHARD``."""
+    ci_shard()
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep the tests of this CI job's shard."""
+    if (shard := ci_shard()) is None:
+        return
+    index, total = shard
+    kept = [item for item in items if shard_of(item.nodeid, total) == index]
+    config.hook.pytest_deselected(items=[i for i in items if shard_of(i.nodeid, total) != index])
+    items[:] = kept
 
 
 def _loopback(address: object) -> bool:

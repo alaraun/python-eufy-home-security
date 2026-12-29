@@ -19,6 +19,13 @@ uv run prek run --all-files     # everything the hooks run
 `-n auto` runs the tests on parallel workers (pytest-xdist, work-stealing). Leave it
 out for a single test, `--pdb`, or the live tests.
 
+A test that runs longer than 30 s fails; one marked `needs_node` (it runs a generator) gets
+180 s unless it sets its own limit. CI splits the tests of each Python version over three
+jobs with 12 workers each, as most tests wait rather than compute: `TEST_SHARD=0/3 uv run
+pytest -n 12` runs the first job's share. The checks `test (3.13)` and `test (3.14)` pass
+when every one of those jobs passed. CI measures no coverage; `uv run pytest -n auto --cov`
+does.
+
 `ruff check` fails a function whose McCabe complexity exceeds 20 (C901); split it
 rather than add a `# noqa: C901`. The existing `# noqa: C901` marks are functions
 still to split.
