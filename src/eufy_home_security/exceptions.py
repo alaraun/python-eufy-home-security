@@ -368,12 +368,13 @@ class DeviceBusyError(CommunicationError):
 
 
 class LiveCallBusyError(DeviceBusyError):
-    """The station's one WebRTC live call is taken by a live view; nothing was sent.
+    """A station reached only over WebRTC takes no further live call now.
 
-    A station reached only over WebRTC carries one live call at a time. Raised at once for
-    a live view while another one is open or opening there, and for a live image or
-    snapshot of another camera than the open view's. Close that view, then ask again. A view
-    being closed, or whose open was cancelled or failed, is waited for instead.
+    Raised for a live view when the station answers that it is busy (486), and with nothing
+    sent when every login the library has for live views there is in use, or while another
+    view is open or opening on a device that is its own station. Raised at once for a live
+    image or snapshot of another camera than the open views'. Close a view, then ask again. A
+    view being closed, or whose open was cancelled or failed, is waited for instead.
     """
 
 

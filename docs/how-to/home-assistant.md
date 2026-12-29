@@ -2940,11 +2940,11 @@ can take 30 s and more, which neither bound covers (the view then raises
 how the library carries a device's live stream (`LiveRoute.P2P`, `RTC_CALL` on a live
 call, `NONE`); use it rather than `app_uses_webrtc`, which is the app's route. The eufy
 app runs one WebRTC live player per station (opening one releases the previous), so it
-never places two live calls to one station at once; whether a station takes more than one
-is not measured. Behind a HomeBase 3 or T8025 two live views of one
-camera still place two calls; behind a T9000, T8N00, T7000 or T8040, and
-to a device on its own, the library keeps to one live call, and another
-open raises `LiveCallBusyError` ([rtc-signaling.md § Behind a WebRTC-only
+never places two live calls to one station at once. Behind a HomeBase 3 or T8025 two live
+views of one camera still place two calls; behind a T9000, T8N00, T7000 or T8040 a further
+view goes on a login of its own, up to three at once, when the station takes it (a T8N00
+does, reported by a user; the others are not reported), and else the open raises
+`LiveCallBusyError`; to a device on its own the library keeps to one live call ([rtc-signaling.md § Behind a WebRTC-only
 station](../protocol/rtc-signaling.md#behind-a-webrtc-only-station-app)).
 Where the stop or the open rides the data call, the open places that call
 first and fails with its error (as a live call's below); closing the last
@@ -4788,7 +4788,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
-| `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open or opening (not closing, nor an open that was cancelled or failed) on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
+| `LiveCallBusyError` (a `DeviceBusyError`) | a station reached only over WebRTC takes no further live view now: it answered busy, every login the library has for live views there is in use, another view is open on a device on its own, or a live image was asked while another camera's view is open. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("other live views of this station are open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
 | `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it by itself; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too. For every `cause` but `unwrap_failed` the repair can offer a key override as a second choice ([§ A key filed under another cipher](#a-key-filed-under-another-cipher)) |
@@ -5355,12 +5355,13 @@ a device on its own over WebRTC stay graded unknown and refused.
 
 `Station.async_open_live_grid(device_sns)` shows several of its cameras in one live view,
 which the station composes: `Station.live_grid_cameras` says how many (0: it has no such
-view). It is silent and counts as the station's one live view.
+view). It is silent and counts as one live view.
 
-Such a station carries one live call at a time. A live view asked while another is open there,
-and a live image or snapshot of another camera than the open view's, raise `LiveCallBusyError`
-(a `DeviceBusyError`) at once, nothing sent: say that another camera's live view is open, and
-keep the last picture. A view that is closing, or whose open was cancelled or failed, refuses
+The library opens up to three live views there at once, each further one on a login of its
+own; the station decides whether it takes it. A live view it answers busy, or a fourth one,
+and a live image or snapshot of another camera than the open views', raise `LiveCallBusyError`
+(a `DeviceBusyError`): say that the station takes no further live view now, and keep the last
+picture. A view that is closing, or whose open was cancelled or failed, refuses
 nobody: the next open waits until it is gone, so a viewer who leaves during the open and comes
 back gets the view. The wait takes as long as closing that call does (30 s and more on an
 unreachable TURN server; `RTC_IMAGE_CALL_WAIT`, 310 s, at most, then `DeviceTimeoutError`), and

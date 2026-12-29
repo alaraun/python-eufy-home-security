@@ -167,14 +167,15 @@ async def test_a_grid_is_the_view_of_no_camera(station: Station, device: FakeLiv
         opening = asyncio.ensure_future(station.async_open_live_grid(CAMERAS[:2]))
         await device.opened.wait()
         with pytest.raises(LiveCallBusyError):
-            await station.async_open_live(CAMERAS[0])
-        with pytest.raises(LiveCallBusyError):
             await station.async_camera_image(CAMERAS[0], source=ImageSource.LIVE)
         opening.cancel()
         await asyncio.wait({opening})
         device.answer_open = True
-        async with await station.async_open_live_grid(CAMERAS[:2]):
+        async with await station.async_open_live_grid(CAMERAS[:2]) as grid:
             assert not any(station._open_views.values())
+            async with await station.async_open_live(CAMERAS[0]) as beside:
+                assert (await anext(beside)).is_keyframe
+                assert not grid.closed
             with pytest.raises(LiveCallBusyError):
                 await station.async_camera_image(CAMERAS[0], source=ImageSource.LIVE)
     assert not station._rtc_view_opens

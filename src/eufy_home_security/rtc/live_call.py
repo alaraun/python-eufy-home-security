@@ -351,7 +351,8 @@ class RtcLiveOpener:
 
     ``identity`` loads who the station's commands name (its owner's account id goes into
     the open and stop). ``ice_factory``, ``signaling_port``, ``crypto``, ``rng`` and
-    ``heartbeat_interval`` exist for tests.
+    ``heartbeat_interval`` exist for tests. ``keep_login``: how many seconds the signaling
+    client stays logged in after its last stream (None: it closes with it).
 
     :meth:`close` (run by the station's close) cancels the opens under way, ends the open
     streams without the live stop (their calls are hung up) and closes the signaling
@@ -390,8 +391,10 @@ class RtcLiveOpener:
         crypto: RtcSignalingCrypto | None = None,
         rng: random.Random | None = None,
         heartbeat_interval: float | None = None,
+        keep_login: float | None = None,
     ) -> None:
         self._config = config
+        self._keep_login = keep_login
         self._identity = identity
         self._ice_factory = ice_factory
         self._port = signaling_port
@@ -428,6 +431,11 @@ class RtcLiveOpener:
         self._opening: set[asyncio.Task[RtcLiveStream]] = set()
         self._closed = False
         self._last_call: tuple[int, ReceiverStats] | None = None
+
+    @property
+    def in_use(self) -> bool:
+        """Whether a live view is open or opening on it."""
+        return bool(self._opening or self._streams)
 
     def last_call_stats(self) -> dict[str, Any] | None:
         """What the newest live call whose connection came up received (its open answered
@@ -815,17 +823,18 @@ class RtcLiveOpener:
         if self._users > 0:
             return
         self._users = 0
-        if self._relogin and not self._closed:  # a client to log in again stays, for a while
+        keep = RELOGIN_IDLE if self._relogin else self._keep_login
+        if keep is not None and not self._closed:  # it stays for a while
             if self._idle is not None:
                 self._idle.cancel()
             loop = asyncio.get_running_loop()
-            self._idle = loop.call_later(RELOGIN_IDLE, self._idle_close, client)
+            self._idle = loop.call_later(keep, self._idle_close, client)
             return
         self._drop(client)
 
     def _idle_close(self, client: SignalingClient) -> None:
-        """Close ``client``, marked by a 480, unless an open uses it or is logging it in
-        (the open then keeps or drops it)."""
+        """Close ``client``, marked by a 480 or kept logged in, unless an open uses it or is
+        logging it in (the open then keeps or drops it)."""
         self._idle = None
         if client is self._client and self._users == 0 and not self._lock.locked():
             self._relogin = False
