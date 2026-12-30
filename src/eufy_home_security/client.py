@@ -33,6 +33,7 @@ from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_ty
 from .cloud.models import (
     CloudDevice,
     CloudInvite,
+    CountryTrial,
     DeviceListScopes,
     FirmwareUpdate,
     LoginCaptcha,
@@ -588,6 +589,9 @@ class EufySecurity:
             raise ValueError("cloud_state_refresh must be positive")
         self._cloud_state_refresh = cloud_state_refresh
         self._cloud_state_task: asyncio.Task[None] | None = None
+        self._trial_lock = asyncio.Lock()
+        self._trial: asyncio.Task[tuple[tuple[str, ...], dict[str, CloudDevice]]] | None = None
+        """The cloud calls of a running :meth:`async_try_countries`."""
         self._station_hosts = dict(station_hosts or {})
         check_local_ports(local_ports or {})
         self._max_sessions = _session_budget(max_sessions)
@@ -729,11 +733,70 @@ class EufySecurity:
         self, *, login_id: str | None = None, scope: str | None = None
     ) -> LoginCaptcha:
         """A new picture for the pending captcha challenge, without a login: answer it
-        with ``async_login(captcha_id=…, captcha_answer=…)``, with the same ``scope``. See
+        with ``async_login(captcha_id=…, captcha_answer=…)``, with the same ``scope``, or
+        with :meth:`async_try_countries` when that asked last. See
         :meth:`EufyCloudApi.async_new_captcha`.
         """
         await self._ensure_cache_loaded()
         return await self.cloud.async_new_captcha(login_id=login_id, scope=scope)
+
+    async def async_try_countries(
+        self,
+        countries: str | Sequence[str] | None,
+        *,
+        verify_code: str | None = None,
+        captcha_id: str | None = None,
+        captcha_answer: str | None = None,
+        login_id: str | None = None,
+    ) -> CountryTrial:
+        """Try other login countries beside those in use, and say which devices would come
+        and go with them.
+
+        ``countries`` is what the ``country`` option would be (none: the login country in use
+        alone). Each one is asked for its whole device list, after one login when no usable
+        session of it is stored. The countries, sessions and device list in use stay as they
+        are, and no event is emitted. The new sessions are kept, so a client started with these
+        countries logs in to none of them again.
+
+        A country eufy does not serve raises :class:`CountryRefusedError`. A code or captcha
+        raises :class:`LoginChallengeError`: call again with the same ``countries`` and the
+        answer. Without an answer the open question is raised again, with no other code
+        e-mailed (``code_requested`` False). Before any login :class:`LoginLimitedError` is
+        raised while a hold-off runs or the login budget has too few left, one for the answer
+        to a question included. :class:`SessionReplacedError` while another client holds the
+        session; :class:`NoCachedSessionError` before a first device list, or when the client
+        is closed. Every other failure of the cloud is raised as well: a result is always
+        whole. Two calls run one after the other.
+        """
+        await self._ensure_cache_loaded()
+        async with self._trial_lock:
+            if self._closed:
+                raise NoCachedSessionError("the client is closed; no country tried")
+            self._trial = asyncio.create_task(
+                self.cloud.async_try_countries(
+                    countries,
+                    verify_code=verify_code,
+                    captcha_id=captcha_id,
+                    captcha_answer=captcha_answer,
+                    login_id=login_id,
+                )
+            )
+            try:
+                codes, devices = await self._trial
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+                raise NoCachedSessionError("the client was closed") from None
+            finally:
+                self._trial = None
+        listed = {d.device_sn: d for d in self.cloud.cached_devices() if d.device_sn}
+        listed.update((sn, d) for sn, d in self.listed_devices.items() if sn)
+        return CountryTrial(
+            countries=codes,
+            added=tuple(d for sn, d in devices.items() if sn not in listed),
+            removed=tuple(d for sn, d in listed.items() if sn not in devices),
+        )
 
     @property
     def session_replaced(self) -> bool:
@@ -2519,6 +2582,10 @@ class EufySecurity:
         """
         try:
             self._closed = True
+            if self._trial is not None:
+                # Its login must not write to the store after this client's last save.
+                self._trial.cancel()
+                await asyncio.wait([self._trial])
             self.use_mqtt(None)
             self._listed_locks.close()
             self._lock_online.clear()

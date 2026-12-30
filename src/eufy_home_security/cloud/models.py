@@ -672,6 +672,20 @@ class CloudInvite:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CountryTrial:
+    """What eufy lists for the login countries of
+    :meth:`~eufy_home_security.EufySecurity.async_try_countries`, against what the client
+    lists now."""
+
+    countries: tuple[str, ...]
+    """The codes to pass as ``country``, the login country first."""
+    added: tuple[CloudDevice, ...]
+    """The devices that come."""
+    removed: tuple[CloudDevice, ...]
+    """The devices that go: no country tried lists them."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ScopeCoverage:
     """The login scopes (a region, or an extra country's ``<region>:<country>``) one read
     covered, each in one field, in login-scope order."""

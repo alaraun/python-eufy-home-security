@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from .cloud.status import CountryRefusal
     from .devices.garage import GarageDoorState
     from .devices.locks import LockState
     from .station_config import StationConfig
@@ -247,6 +248,27 @@ class NoCachedSessionError(CloudError):
     :class:`AuthenticationError` — the credentials are not in question, so it must not
     start a reauth; the next ordinary call that may log in restores the session.
     """
+
+
+class CountryRefusedError(CloudError):
+    """eufy does not serve a login country tried with ``async_try_countries``.
+
+    ``country`` is its code, ``reason`` why: ``login`` (eufy refused the login), ``password``
+    (it refused the account's e-mail or password there; the stored password is kept),
+    ``session`` (it refused the session, or another client took it over) or ``no_cluster`` (it
+    names no cluster for the country). ``code`` is the body code of its answer (or HTTP
+    status), 0 without one; the answer's own error is the ``__cause__``. The countries in use
+    are not affected: choose another country. Only ``password`` can be the account's: a
+    reauthentication with a changed password first, then another try.
+    """
+
+    def __init__(
+        self, message: str, *, country: str, reason: CountryRefusal, code: int = 0
+    ) -> None:
+        self.country = country
+        self.reason = reason
+        self.code = code
+        super().__init__(message)
 
 
 class AuthenticationError(CloudError):
