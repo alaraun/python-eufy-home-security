@@ -24,10 +24,14 @@ from eufy_home_security import (
 from eufy_home_security.cloud import const, crypto
 from eufy_home_security.cloud.models import DeviceListScopes
 from eufy_home_security.exceptions import (
+    AuthenticationError,
     CloudApiError,
+    CommunicationError,
     EufySecurityError,
     LoginRefusedError,
     LoginVerificationError,
+    NoCachedSessionError,
+    RateLimitedError,
     SessionRejectedError,
     SessionReplacedError,
     StorageError,
@@ -57,7 +61,7 @@ _SESSION_ANSWERS = {
 _REFUSED_AS = {
     "login": CountryRefusal.LOGIN,
     "body": CountryRefusal.LOGIN,
-    "password": CountryRefusal.LOGIN,
+    "password": CountryRefusal.PASSWORD,
     "code": CountryRefusal.VERIFY_CODE,
     "captcha": CountryRefusal.CAPTCHA,
     "session": CountryRefusal.SESSION,
@@ -561,7 +565,7 @@ async def test_a_country_that_cannot_be_tried_now_waits_and_nothing_is_lost(
     assert account.cloud["sessions"]["eu"] == session
     if run.eufy.device_list_source == "fetched":  # never called whole without CH
         assert run.eufy.device_list_scopes == DeviceListScopes(
-            answered=("eu",), not_asked=("eu:CH" if new == ["EE", "CH"] else "CH",)
+            answered=("eu",), not_asked=("eu:CH",)
         )
     assert [*run.waiting] == ["CH"]
     assert run.waiting["CH"].refusal is None
@@ -653,7 +657,7 @@ async def test_a_later_rescan_repeats_only_a_login_eufy_refused_for_good(
     await account.start("CH")
     run = await account.start("CH", rescan=True)
     assert run.listed == {"EE"}
-    assert account.mega.abs == ["CH"] * (2 if answer in ("body", "password") else 1)
+    assert account.mega.abs == ["CH"] * (2 if answer == "body" else 1)
 
 
 async def test_without_a_password_only_a_stored_session_is_tried(account: _Account) -> None:
@@ -699,7 +703,7 @@ async def test_the_lapsed_country_in_use_keeps_a_login_of_the_budget(
     account.cloud["sessions"]["eu"]["expires_at"] = time.time() - 1
     account.doc["throttle"]["logins"] = {"eu": [time.time() - _H] * spent}
     account.mega.answer = dict.fromkeys(("CH", "DE"), "body")
-    run = await account.start("CH", "DE")
+    run = await account.start("CH", "DE", "EE")
     assert (run.error, account.mega.abs, run.listed) == (None, [*tried, "EE"], {"EE"})
     assert [code for code, status in run.waiting.items() if status.refusal] == tried
 
@@ -773,7 +777,7 @@ async def test_a_take_over_goes_to_the_session_in_use(account: _Account) -> None
     """Not to the changed country that waits for a code: the latch is the session in use's."""
     await account.set_up("EE")
     account.mega.answer = {"CH": "code"}
-    run = await account.start("CH")
+    run = await account.start("CH", "EE")
     account.mega.answer["EE"] = "taken over"
     with pytest.raises(SessionReplacedError):
         await run.eufy.async_discover(refresh=True)
@@ -861,6 +865,529 @@ async def test_an_extra_country_with_a_lapsed_session_waits_like_a_new_one(
     await run.eufy.async_login(force=True, scope="eu:CH")
     run = await account.start(*new)
     assert (run.listed, run.waiting) == ({*new}, {})
+
+
+# ── a removed country whose session ended ─────────────────────────────────────
+
+
+def _end(account: _Account, code: str, how: str) -> None:
+    """End the stored session of ``code``: past its expiry, or by eufy unknown to the store."""
+    scope = next(s for s, ab in account.sessions.items() if ab == code)
+    session = account.cloud["sessions"][scope]
+    if how == "lapsed":
+        session["expires_at"] = time.time() - 1
+        return
+    tokens = account.mega._install_token
+    for key in [k for k, token in tokens.items() if token == session["auth_token"]]:
+        del tokens[key]
+
+
+_REMOVED = {
+    "extra": (["EE", "US"], ["EE", "CH"]),
+    "extra on the new one's cluster": (["EE", "DE"], ["EE", "CH"]),
+    "main": (["EE"], ["CH"]),
+    "main on the other cluster": (["EE"], ["US"]),
+    "main, extra kept": (["EE", "US"], ["CH", "US"]),
+    "one per cluster": (["EE", "US", "DE"], ["EE", "CH"]),
+    "two on one cluster": (["US", "EE", "DE"], ["US", "CH"]),
+    "all": (["EE", "US"], ["CH"]),
+}
+
+
+@pytest.mark.parametrize("ended", ["lapsed", "ended"])
+@pytest.mark.parametrize("answer", ["", *_REFUSED_AS])
+@pytest.mark.parametrize("change", _REMOVED)
+async def test_a_removed_country_gets_no_login_and_stops_no_change(
+    account: _Account, change: str, answer: str, ended: str
+) -> None:
+    """Whatever eufy would answer it: the new country is tried and takes its place."""
+    old, new = _REMOVED[change]
+    await account.set_up(*old)
+    gone = [code for code in old if code not in new]
+    for code in gone:
+        _end(account, code, ended)
+    account.mega.answer = dict.fromkeys(gone, answer)
+    for _ in range(2):
+        run = await account.start(*new)
+        assert (run.error, run.listed, run.waiting) == (None, {*new}, {})
+        assert not run.eufy.session_replaced
+    assert account.mega.abs == [code for code in new if code not in old]
+    assert not account.mega.code_requests
+
+
+@pytest.mark.parametrize("ended", ["lapsed", "ended"])
+@pytest.mark.parametrize("answer", ["", *_REFUSED_AS])
+@pytest.mark.parametrize("change", _REMOVED)
+async def test_a_removed_country_stays_listed_without_a_login_while_a_new_one_is_refused(
+    account: _Account, change: str, answer: str, ended: str
+) -> None:
+    old, new = _REMOVED[change]
+    await account.set_up(*old)
+    gone = [code for code in old if code not in new]
+    (fresh,) = [code for code in new if code not in old]
+    for code in gone:
+        _end(account, code, ended)
+    account.mega.answer = {**dict.fromkeys(gone, answer), fresh: "login"}
+    for rescan in (False, True):
+        run = await account.start(*new, rescan=rescan)
+        assert (run.error, run.listed) == (None, {*old})
+        assert run.waiting[fresh].refusal is CountryRefusal.LOGIN
+        await run.eufy.async_refresh_cloud_state()
+        await run.eufy.cloud.async_register_push_token("token")
+        assert await run.eufy.cloud.async_refused_sessions() == []
+        for region in {str(d.region) for d in run.eufy.listed_devices.values()}:
+            if account.cloud["sessions"][region]["ab"] in gone:  # a call for one of its devices
+                with pytest.raises(NoCachedSessionError):
+                    await run.eufy.cloud.async_list_house_devices(region)
+        assert (run.listed, run.eufy.session_replaced) == ({*old}, False)
+    assert account.mega.abs == [fresh]
+    assert not account.mega.code_requests
+
+
+async def test_a_removed_country_s_usable_session_goes_on_serving(account: _Account) -> None:
+    await account.set_up("EE", "US")
+    account.mega.answer = {"CH": "login", "US": "code"}
+    added = {**_station("US"), "device_sn": _SHARED}
+    account.mega.country_devices["US"].append(added)
+    run = await account.start("EE", "CH", rescan=True)
+    assert (run.error, run.listed) == (None, {"EE", "US"})
+    assert _SHARED in run.eufy.listed_devices
+    assert await run.eufy.cloud.async_list_houses("us:US") == []
+    await run.eufy.cloud.async_register_push_token("token")
+    pushed = [region for name, region in account.mega.region_calls if name == "push"]
+    assert pushed == ["eu", "us"]
+    assert run.eufy.device_list_scopes == DeviceListScopes(
+        answered=("eu", "us:US"), refused=("eu:CH",)
+    )
+
+
+@pytest.mark.parametrize("ended", ["lapsed", "ended"])
+async def test_a_list_names_the_removed_country_it_did_not_ask(
+    account: _Account, ended: str
+) -> None:
+    await account.set_up("EE", "US")
+    _end(account, "US", ended)
+    account.mega.answer["CH"] = "login"
+    run = await account.start("EE", "CH", rescan=True)
+    scopes = run.eufy.device_list_scopes
+    assert scopes is not None
+    left = (scopes.failed, scopes.not_asked)
+    assert left == (((), ("us:US",)) if ended == "lapsed" else (("us:US",), ()))
+    assert (scopes.answered, scopes.refused, scopes.suspended) == (("eu",), ("eu:CH",), ())
+    if ended == "lapsed":
+        invites = await run.eufy.async_read_pending_invites()
+        assert (invites.not_asked, invites.suspended) == (("us:US",), ())
+    status = run.eufy.cloud.cloud_status()
+    assert (status.login_need, status.regions["us:US"].in_use) == ("none", False)
+
+
+async def test_a_removed_country_s_failing_list_is_none_of_the_account(account: _Account) -> None:
+    """An answer that is no refusal of its session either; the cached list serves."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "login"
+    await account.start("CH")
+    account.mega.code_once["devices"] = 10000
+    run = await account.start("CH", rescan=True)
+    assert (run.error, run.listed) == (None, {"EE"})
+    assert run.eufy.device_list_source == "fallback"
+    account.mega.offline = True
+    run = await account.start("CH", rescan=True)
+    assert (run.error, run.listed) == (None, {"EE"})
+    assert run.eufy.device_list_source == "fallback"
+    with pytest.raises(CommunicationError):
+        await run.eufy.async_probe_cloud_session()
+    account.mega.offline = False
+    account.mega.error_bodies["devices"] = [(429, {})]
+    with pytest.raises(RateLimitedError):  # a throttle is the account's
+        await run.eufy.async_probe_cloud_session()
+
+
+async def test_a_removed_country_s_untried_session_wants_no_login(account: _Account) -> None:
+    await account.set_up("EE", "US")
+    for scope in ("eu", "us:US"):
+        account.cloud["sessions"][scope]["untried_until"] = time.time() + _H
+    account.mega.answer = {"CH": "login", "US": "session", "EE": "session"}
+    run = await account.start("EE", "CH")
+    refused = await run.eufy.cloud.async_refused_sessions()
+    assert [err.scope for err in refused] == ["eu"]
+
+
+async def test_a_removed_country_s_session_not_accepted_yet_is_asked(account: _Account) -> None:
+    await account.set_up("EE", "US")
+    account.cloud["sessions"]["us:US"]["untried_until"] = time.time() + _H
+    account.mega.answer["CH"] = "login"
+    run = await account.start("EE", "CH", rescan=True)
+    assert run.eufy.device_list_scopes == DeviceListScopes(
+        answered=("eu", "us:US"), refused=("eu:CH",)
+    )
+
+
+@pytest.mark.parametrize("new", [["EE", "CH"], ["CH", "EE"]], ids="+".join)
+async def test_a_removed_country_takes_no_login_of_the_budget(
+    account: _Account, new: list[str]
+) -> None:
+    await account.set_up("EE", "DE")
+    _end(account, "DE", "lapsed")
+    account.doc["throttle"]["logins"] = {"eu": [time.time() - _H] * (const.LOGIN_BUDGET - 1)}
+    run = await account.start(*new)
+    assert (run.error, run.listed, account.mega.abs) == (None, {*new}, ["CH"])
+
+
+async def test_a_spent_budget_stops_no_start_with_a_removed_login_country(
+    account: _Account,
+) -> None:
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["throttle"]["logins"] = {"eu": [time.time() - _H] * const.LOGIN_BUDGET}
+    run = await account.start("CH")
+    assert (run.error, run.listed, account.mega.abs) == (None, {"EE"}, [])
+    assert run.waiting["CH"].refusal is None
+    assert run.eufy.device_list_source == "cache"
+
+
+async def test_a_removed_country_s_spent_budget_stops_no_change_to_the_other_cluster(
+    account: _Account,
+) -> None:
+    """Which cluster serves the new country is asked first."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["throttle"]["logins"] = {"eu": [time.time() - _H] * const.LOGIN_BUDGET}
+    run = await account.start("US")
+    assert (run.error, run.listed, account.mega.abs) == (None, {"US"}, ["US"])
+
+
+async def test_a_spent_budget_asks_for_no_cluster_without_a_change(account: _Account) -> None:
+    await account.set_up("EE", "AQ")
+    account.doc["throttle"]["logins"] = {"eu": [time.time() - _H] * const.LOGIN_BUDGET}
+    await account.start("EE", "AQ")
+    assert "estimate_domain" not in [name for name, _ in account.mega.calls]
+
+
+async def test_a_removed_country_s_session_is_not_made_anew(account: _Account) -> None:
+    """One made with another country logs in again once: not for a removed one."""
+    await account.set_up("EE", "US")
+    account.cloud["sessions"]["us:US"] |= {"ab": "us", "ab_wanted": "us"}
+    account.mega.answer["CH"] = "login"
+    run = await account.start("EE", "CH")
+    assert (run.error, run.listed, account.mega.abs) == (None, {"EE", "US"}, ["CH"])
+    await account.start("EE", "US")
+    assert account.mega.abs == ["CH", "US"]
+
+
+async def test_a_login_to_a_removed_country_is_the_user_s_to_ask_for(account: _Account) -> None:
+    await account.set_up("EE", "US")
+    _end(account, "US", "lapsed")
+    account.mega.answer = {"CH": "login", "US": "code"}
+    run = await account.start("EE", "CH")
+    await run.eufy.async_login(force=True)  # the login country, and no other one
+    assert account.mega.abs == ["CH", "EE"]
+    with pytest.raises(LoginChallengeError):
+        await run.eufy.async_login(scope="us:US")
+    await run.eufy.async_login(verify_code=_CODE, scope="us:US")
+    assert account.mega.abs == ["CH", "EE", "US", "US"]
+    assert (await account.start("EE", "CH", rescan=True)).listed == {"EE", "US"}
+
+
+@pytest.mark.parametrize("how", ["usable", "lapsed", "ended"])
+@pytest.mark.parametrize("new", [["CH"], ["US"], ["CH", "EE"]], ids="+".join)
+async def test_a_password_refused_for_a_new_country_is_reported_and_kept(
+    account: _Account, new: list[str], how: str
+) -> None:
+    """It can be right: the account starts, and only the user's sign-in sends one again."""
+    await account.set_up("EE")
+    if how != "usable":
+        _end(account, "EE", how)
+    account.mega.answer[new[0]] = "password"
+    scope = f"{_HOMES[new[0]]}:{new[0]}"
+    for start in range(4):
+        account.mega.calls.clear()
+        run = await account.start(*new, rescan=start > 1)
+        assert (run.error, run.listed) == (None, {"EE"})
+        assert run.waiting[new[0]] == CountryStatus(
+            scope=scope, refusal=CountryRefusal.PASSWORD, next_login_in=None
+        )
+        assert account.mega.abs.count(new[0]) == (start == 0)
+        assert account.doc["password"] == SYNTHETIC.password
+    with pytest.raises(AuthenticationError):
+        await run.eufy.async_reauthenticate("still wrong", scope=scope)
+    run = await account.start(*new)
+    assert (run.error, run.listed) == (None, {"EE"})
+    assert run.waiting[new[0]].refusal is CountryRefusal.PASSWORD
+    assert account.doc["password"] == SYNTHETIC.password
+    account.mega.answer.clear()
+    run.eufy.cache.section("throttle").pop("logins", None)
+    await run.eufy.async_reauthenticate("the new one", scope=scope)
+    run = await account.start(*new)
+    assert (run.error, run.listed, run.waiting) == (None, {*new}, {})
+    assert account.doc["password"] == "the new one"
+
+
+async def test_another_password_that_works_ends_the_refusal_of_the_old_one(
+    account: _Account,
+) -> None:
+    await account.set_up("EE")
+    account.mega.answer = {"CH": "password", "DE": "body"}
+    run = await account.start("EE", "CH", "DE")
+    await run.eufy.async_reauthenticate(SYNTHETIC.password, scope="eu")
+    assert (await account.start("EE", "CH", "DE")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    account.mega.answer.clear()
+    account.forget_logins()
+    await account.client(["EE", "CH", "DE"]).async_reauthenticate("the new one", scope="eu")
+    run = await account.start("EE", "CH", "DE")
+    assert (run.listed, account.mega.abs) == ({"EE", "CH"}, ["EE", "CH"])
+    assert run.waiting["DE"].refusal is CountryRefusal.LOGIN
+
+
+async def test_a_wrong_password_given_for_a_question_leaves_the_question(
+    account: _Account,
+) -> None:
+    """The stored password was not refused."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "code"
+    run = await account.start("CH")
+    account.mega.answer["CH"] = "password"
+    with pytest.raises(AuthenticationError):
+        await run.eufy.async_reauthenticate("wrong", scope="eu:CH")
+    assert run.waiting["CH"].refusal is CountryRefusal.VERIFY_CODE
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["cluster known", "cluster not known"])
+async def test_a_missing_password_is_told_with_a_removed_login_country_without_a_session(
+    account: _Account, *, known: bool
+) -> None:
+    """As for any account; a stored session of the new country needs none."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    if known:
+        account.cloud["extra_countries"] = {"CH": "eu"}
+    for force in (False, True):
+        eufy = account.client(["CH"])
+        with pytest.raises(AuthenticationError):
+            await eufy.async_login(force=force)
+        assert eufy.cloud.cloud_status().countries_waiting["CH"].refusal is None
+    assert account.mega.abs == []
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    run = await account.start("CH")
+    assert (run.error, run.listed, account.mega.abs) == (None, {"CH"}, ["CH"])
+
+
+async def test_a_stored_session_of_the_new_country_needs_no_password(account: _Account) -> None:
+    await account.set_up("EE", "CH")
+    await account.start("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    run = await account.start("CH")
+    assert (run.error, run.listed, account.mega.abs) == (None, {"CH"}, [])
+
+
+@pytest.mark.parametrize("answer", ["login", "body", "password", "session"])
+@pytest.mark.parametrize("new", ["CH", "US"])
+async def test_a_password_only_the_new_country_refuses_can_still_be_given(
+    account: _Account, new: str, answer: str
+) -> None:
+    """The first reauth goes to the new country, the next one to the one in use."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer[new] = answer
+    with pytest.raises(EufySecurityError):
+        await account.client([new]).async_reauthenticate(SYNTHETIC.password)
+    if answer != "session":  # its login passed: the password is stored
+        with pytest.raises(AuthenticationError):
+            await account.client([new]).async_login()
+        await account.client([new]).async_reauthenticate(SYNTHETIC.password)
+        assert account.mega.abs == [new, "EE"]
+    account.forget_logins()
+    for _ in range(2):
+        run = await account.start(new)
+        assert (run.error, run.listed) == (None, {"EE"})
+        assert run.waiting[new].refusal is _REFUSED_AS[answer]
+    assert account.doc["password"] == SYNTHETIC.password
+    assert account.mega.abs == ([new] if answer == "password" else [])
+
+
+@pytest.mark.parametrize("answer", ["login", "password"])
+async def test_a_typed_password_goes_to_both_countries_in_turn(
+    account: _Account, answer: str
+) -> None:
+    """After a wrong one, a refusal of the removed country leads back to the new one."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer = {"CH": "password", "EE": answer}
+    for password in ("wrong", SYNTHETIC.password):
+        with pytest.raises(EufySecurityError):
+            await account.client(["CH"]).async_reauthenticate(password)
+        account.mega.answer["CH"] = ""
+    account.doc["throttle"].pop("logins")
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    assert account.mega.abs == ["CH", "EE", "CH"]
+    assert (await account.start("CH")).listed == {"CH"}
+
+
+@pytest.mark.parametrize("answer", ["code", "offline"])
+async def test_only_a_refusal_passes_the_turn(account: _Account, answer: str) -> None:
+    """After a question, or no answer, the next password goes to the same country."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer = {"CH": "login", "EE": answer}
+    with pytest.raises(LoginRefusedError):
+        await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    account.mega.offline = answer == "offline"
+    with pytest.raises((LoginChallengeError, CommunicationError)):
+        await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    assert "eu:CH" in account.cloud["refused"]
+
+
+async def test_with_a_stored_password_a_refusal_whose_wait_is_over_changes_nothing(
+    account: _Account,
+) -> None:
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.mega.answer["CH"] = "login"
+    await account.start("CH")
+    account.mega.answer.clear()
+    account.cloud["refused"]["eu:CH"]["until"] = time.time() - 1
+    account.forget_logins()
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    assert account.mega.abs == ["CH"]
+
+
+async def test_an_added_country_is_looked_up_with_a_password_only_the_user_can_give(
+    account: _Account,
+) -> None:
+    """Its scope is known after the login then, so that a password can be sent to it."""
+    await account.set_up("EE")
+    account.doc["password"] = None
+
+    async def ask() -> str:
+        pytest.fail("nobody is asked for a password")
+
+    eufy = EufySecurity(
+        account.http, SYNTHETIC.email, ask, store=account.store, country=["EE", "CH"]
+    )
+    await eufy.async_login()
+    assert eufy.cloud.cloud_status().countries_waiting["CH"].scope == "eu:CH"
+    assert account.mega.abs == []
+
+
+async def test_a_refusal_whose_wait_is_over_still_passes_the_turn(account: _Account) -> None:
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer["CH"] = "login"
+    with pytest.raises(LoginRefusedError):
+        await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    account.cloud["refused"]["eu:CH"]["until"] = time.time() - 1
+    account.doc["throttle"].pop("logins")
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    assert account.mega.abs == ["CH", "EE"]
+    assert (await account.start("CH")).error is None
+
+
+@pytest.mark.parametrize("how", ["usable", "lapsed", "ended"])
+async def test_the_account_id_of_a_removed_country_is_known_from_the_login_on(
+    account: _Account, how: str
+) -> None:
+    """A lock command and a WebRTC station need it before any cloud call."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "login"
+    await (await account.start("CH")).eufy.async_close()
+    if how != "usable":
+        _end(account, "EE", how)
+        await (await account.start("CH", rescan=True)).eufy.async_close()
+    eufy = account.client(["CH"])
+    await eufy.async_login()
+    assert eufy.cloud.user_id == account.cloud["sessions"]["eu"]["user_id"]
+
+
+async def test_a_write_from_the_cloud_copy_of_a_removed_country_s_station_needs_its_session(
+    account: _Account,
+) -> None:
+    await account.set_up("EE", "US")
+    _end(account, "US", "lapsed")
+    account.mega.answer["CH"] = "login"
+    run = await account.start("EE", "CH")
+    account.mega.calls.clear()
+    with pytest.raises(NoCachedSessionError):
+        await run.eufy._read_station_record(_SERIALS["US"])
+    assert account.mega.calls == []
+
+
+async def test_an_ended_session_of_a_removed_country_is_asked_once(account: _Account) -> None:
+    await account.set_up("EE")
+    _end(account, "EE", "ended")
+    account.mega.answer["CH"] = "login"
+    await account.start("CH", rescan=True)
+    account.mega.calls.clear()
+    run = await account.start("CH", rescan=True)
+    assert "devices" not in [name for name, _ in account.mega.calls]
+    assert run.eufy.device_list_source == "unsent"
+    assert run.eufy.cloud.cloud_status().regions["eu"].session_state == "ended"
+
+
+async def test_a_removed_country_s_session_another_client_took_over_is_told(
+    account: _Account,
+) -> None:
+    await account.set_up("EE")
+    account.mega.answer = {"EE": "taken over", "CH": "login"}
+    for _ in range(2):
+        account.mega.calls.clear()
+        run = await account.start("CH", rescan=True)
+        assert (run.error, run.listed, run.eufy.session_replaced) == (None, {"EE"}, False)
+        assert run.eufy.cloud.cloud_status().regions["eu"].session_state == "replaced"
+    assert "devices" not in [name for name, _ in account.mega.calls]
+
+
+@pytest.mark.parametrize(
+    ("answer", "told"), [("session", SessionRejectedError), ("taken over", SessionReplacedError)]
+)
+async def test_a_refused_new_session_of_a_removed_country_keeps_its_wait(
+    account: _Account, answer: str, told: type[EufySecurityError]
+) -> None:
+    """Chosen again, the country gets no other login before the wait ends."""
+    await account.set_up("EE", "US")
+    account.cloud["sessions"]["us:US"]["untried_until"] = time.time() + _H
+    account.mega.answer = {"US": answer, "CH": "login"}
+    run = await account.start("EE", "CH", rescan=True)
+    with pytest.raises(NoCachedSessionError):
+        await run.eufy.cloud.async_list_house_devices("us:US")
+    eufy = account.client(["EE", "US"])
+    await eufy.async_login()
+    with pytest.raises(told):
+        await eufy.async_discover(rescan_regions=True)
+    assert account.mega.abs == ["CH"]
+
+
+async def test_a_country_chosen_again_logs_in_again(account: _Account) -> None:
+    await account.set_up("EE", "US")
+    _end(account, "US", "lapsed")
+    account.mega.answer["CH"] = "login"
+    await account.start("EE", "CH")
+    run = await account.start("EE", "US", rescan=True)
+    assert (run.error, run.listed, account.mega.abs) == (None, {"EE", "US"}, ["CH", "US"])
+
+
+@pytest.mark.parametrize("ended", ["lapsed", "ended"])
+async def test_a_shared_device_stays_when_the_removed_country_s_session_ended(
+    account: _Account, ended: str
+) -> None:
+    """It is cached under the removed country."""
+    _share(account, "EE", "DE")
+    await account.set_up("US", "EE", "DE")
+    _end(account, "EE", ended)
+    account.mega.answer = {"EE": "code", "CH": "login"}
+    for _ in range(2):
+        run = await account.start("US", "DE", "CH")
+        assert (run.error, run.listed) == (None, {"US", "EE", "DE"})
+        assert _SHARED in run.eufy.listed_devices
+    account.mega.answer["CH"] = ""
+    account.cloud.pop("refused")
+    run = await account.start("US", "DE", "CH")
+    assert (run.listed, _SHARED in run.eufy.listed_devices) == ({"US", "DE", "CH"}, True)
+    assert account.mega.abs == ["CH", "CH"]
 
 
 # ── one change after another ──────────────────────────────────────────────────
@@ -957,21 +1484,49 @@ async def test_a_refused_extra_country_of_the_first_login_holds_back_no_removal(
 # ── the session in use ────────────────────────────────────────────────────────
 
 
-async def test_with_no_usable_session_a_changed_country_asks_its_question(
-    account: _Account,
+@pytest.mark.parametrize("extra", [[], ["EE"]], ids=["old one removed", "old one kept"])
+@pytest.mark.parametrize("answer", ["code", "captcha"])
+async def test_with_no_usable_session_a_changed_country_asks_only_when_the_old_one_stays(
+    account: _Account, answer: str, extra: list[str]
 ) -> None:
+    """With the old login country removed every start goes on from the cached list, and nothing
+    is e-mailed before the user asks."""
     await account.set_up("EE")
-    account.cloud["sessions"]["eu"]["expires_at"] = time.time() - 1
-    account.mega.answer["CH"] = "code"
-    for _ in range(2):
-        eufy = account.client(["CH"])
-        with pytest.raises(LoginChallengeError) as asked:
-            await eufy.async_login()
-        assert (asked.value.region, asked.value.code_requested) == ("eu:CH", True)
+    _end(account, "EE", "lapsed")
+    account.mega.answer = {"CH": answer, "EE": answer}
+    for start in range(3):
         account.forget_logins()
-    await account.client(["CH"]).async_login(verify_code=_CODE)
-    assert (await account.start("CH")).listed == {"CH"}
-    assert account.mega.abs == ["CH"]
+        account.mega.captcha_bodies.clear()
+        run = await account.start("CH", *extra)
+        assert getattr(run.error, "region", None) == ("eu:CH" if extra else None)
+        assert run.listed == {"EE"}
+        assert run.waiting["CH"].refusal is _REFUSED_AS[answer]
+        if not extra:
+            assert account.mega.abs == (["CH"] if start == 0 else [])
+            assert not account.mega.code_requests
+            assert not account.mega.captcha_bodies
+    if answer == "captcha":
+        return
+    run.eufy.cache.section("throttle").pop("logins", None)
+    account.mega.answer["EE"] = ""
+    with pytest.raises(LoginChallengeError) as asked:
+        await run.eufy.async_login(force=True)  # the sign-in the report offers
+    assert asked.value.region == "eu:CH"
+    await run.eufy.async_login(verify_code=_CODE)
+    await run.eufy.async_close()
+    account.forget_logins()
+    assert (await account.start("CH", *extra)).listed == {"CH", *extra}
+
+
+async def test_with_no_usable_session_an_added_country_asks_nothing(account: _Account) -> None:
+    """Only the changed login country's question is raised."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.mega.answer = {"DE": "code", "CH": "login"}
+    run = await account.start("CH", "EE", "DE")
+    assert (run.error, run.listed) == (None, {"EE"})
+    assert run.waiting["DE"].refusal is CountryRefusal.VERIFY_CODE
+    assert not account.mega.code_requests
 
 
 async def test_with_no_usable_session_a_refused_country_renews_the_one_in_use(
@@ -980,7 +1535,7 @@ async def test_with_no_usable_session_a_refused_country_renews_the_one_in_use(
     await account.set_up("EE")
     account.cloud["sessions"]["eu"]["expires_at"] = time.time() - 1
     account.mega.answer["CH"] = "login"
-    run = await account.start("CH")
+    run = await account.start("CH", "EE")
     assert (run.error, run.listed, account.mega.abs) == (None, {"EE"}, ["CH", "EE"])
 
 

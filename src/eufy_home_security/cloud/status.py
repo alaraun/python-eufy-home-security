@@ -19,7 +19,8 @@ type DeviceListSource = Literal["fetched", "cache", "fallback", "unsent"]
 ``"cache"`` the cached list, which covers every scope in use (nothing sent);
 ``"fallback"`` the cached list after a refresh the cloud did not answer (a network error
 or a throttle), without devices of scopes no longer in use; ``"unsent"`` every scope in
-use is suspended, so nothing was sent and the cached (empty) list stands."""
+use is suspended, or of a country not asked for any more and without a session, so nothing
+was sent and the cached list stands."""
 
 
 class LoginNeed(StrEnum):
@@ -106,6 +107,9 @@ class CountryRefusal(StrEnum):
 
     LOGIN = "login"
     """eufy refused the login with this country."""
+    PASSWORD = "password"  # noqa: S105 - a reason, no secret
+    """eufy refused the account's e-mail or password for this country. The stored password is
+    kept: the countries in use log in with it, and it can be right."""
     SESSION = "session"
     """The login passed, and eufy refused the session it gave."""
     VERIFY_CODE = "verify_code"

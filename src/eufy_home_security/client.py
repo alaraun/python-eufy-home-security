@@ -879,6 +879,7 @@ class EufySecurity:
         scopes = cloud.login_scopes()
         asked = cloud.regions_with_session()
         refused = set(cloud.refused_regions())
+        suspended = set(cloud.suspended_regions())
         listed = set(cloud.regions_to_list())
         invites: list[CloudInvite] = []
         answered: list[str] = []
@@ -896,10 +897,16 @@ class EufySecurity:
             invites=tuple(invites),
             answered=tuple(answered),
             failed=tuple(errors),
-            not_asked=tuple(scope for scope in unasked if scope in listed),
+            not_asked=tuple(
+                scope
+                for scope in unasked
+                if scope in listed or not (scope in refused or scope in suspended)
+            ),
             refused=tuple(scope for scope in unasked if scope in refused),
             suspended=tuple(
-                scope for scope in unasked if scope not in listed and scope not in refused
+                scope
+                for scope in unasked
+                if scope in suspended and scope not in listed and scope not in refused
             ),
         )
         return read, list(errors.values())
@@ -2620,7 +2627,8 @@ class EufySecurity:
         """
         await self._ensure_cache_loaded()
         cloud = self.cloud
-        without = set(cloud.regions_to_list()) - set(cloud.regions_with_session())
+        needed = {*cloud.regions_to_list(), cloud.device_region(serial)}
+        without = needed - set(cloud.regions_with_session())
         if without and not cloud.session_replaced:
             raise NoCachedSessionError(
                 f"no usable cloud session for {', '.join(sorted(without))}; not logging in"

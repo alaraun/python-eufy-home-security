@@ -256,31 +256,48 @@ changed login country together with every other new one:
   stored session. The cached devices of a country that left stay until every country in use
   that is short of devices has answered a list.
 - A login to a new country is sent only when it leaves the cluster's login budget one for each
-  country in use whose session has lapsed (not for a suspended or refused one). Without the
-  `country` argument nothing changes: the login country in use stays, and the IP country is
-  not asked for.
+  country in use whose session has lapsed (not for a suspended, refused or removed one).
+  Without the `country` argument nothing changes: the login country in use stays, and the IP
+  country is not asked for.
 
-Until then the countries before the change stay in use, a removed one included. The login to
-a new country runs unattended: it asks for no e-mailed code and no captcha. What stopped it is
-kept in
+Until then the countries before the change stay in use, a removed one included. The library
+never logs in to a removed country by itself: its session serves while eufy accepts it. After
+that its lists are not asked, its devices stay as it listed them last (`not_asked`; `failed` in
+the list that found the session ended), a call for one of them raises `NoCachedSessionError`, and
+nothing it answers is an error of the account: no re-login, no code question, no
+session-replaced latch. Only a login that names its scope, or a forced one that goes to the
+login country in use, still reaches it.
+
+The login to a new country runs unattended: it asks for no e-mailed code and no captcha. One
+exception: while the login country in use is still asked for and has no usable session, a changed
+one's question is raised, as at a first login. With the one in use removed it is only reported,
+so every start goes on from the cached list; only a missing password (none stored, none given)
+raises `AuthenticationError` then, as for any account. What stopped the login is kept in
 `cloud.refused` and reported (`CloudStatus.countries_waiting`):
 
 | eufy's answer | `refusal` | asked again by the library |
 |---|---|---|
 | the login refused (HTTP 401) | `login` | after the wait of a refused login: 6 h, 12 h, then 24 h |
 | the login refused with a body code | `login` | at a rescan, except the first one after the refusal by the same client; or after another change of the extra countries |
+| the e-mail or password refused (a credential body code) | `password` | no: after a login with another password, or another change of the extra countries |
 | the login passed, its session refused | `session` | after the same wait; never when the login needed a code |
 | a code or captcha question | `verify_code`, `captcha` | no: a login with someone to answer it |
 | no cluster named | `no_cluster` | with the next lookup |
 | none (no network, a hold-off, a spent login budget) | none | as soon as a login may be sent |
 
-A refused password is not dropped from the cache, and a session another client took over does
-not set the session-replaced latch, when a waiting country met it. A country in use as an extra
-one can wait too, to become the login country: with its session lapsed and its login refused,
-its devices stay listed, and no call for one of them logs in again. A list fetched meanwhile
-names the waiting scope in `refused` or `not_asked`. A running client takes an added country
-with a later device list, and a changed login country with its next `async_login()`, since that
-changes the region of every station.
+A password a waiting country refuses is not dropped from the cache: the countries in use log in
+with it, and it can be right. A session another client took over does not set the
+session-replaced latch when a waiting country met it. `async_reauthenticate(password,
+scope=<region>:<country>)` sends another password to the waiting country and puts it in use;
+refused there, it changes nothing stored. Without a `scope` a reauthentication goes to the
+changed login country until eufy refused that one, then to the login country in use, so a
+password only the new country refuses can still be stored. With no password stored a removed
+login country in use that refuses it too passes the turn back to the new one. A country in use
+as an extra one can wait too, to become the login country: with its session lapsed and its login
+refused, its devices stay listed, and no call for one of them logs in again. A list fetched
+meanwhile names the waiting scope in `refused` or `not_asked`. A running client takes an added
+country with a later device list, and a changed login country with its next `async_login()`,
+since that changes the region of every station.
 
 ## Login challenges
 
