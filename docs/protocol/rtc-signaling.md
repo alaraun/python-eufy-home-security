@@ -1462,13 +1462,13 @@ supervisor) is the same as over P2P; only the link differs:
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
   [Command encryption](#command-encryption) says; a command without a body goes clear.
-  Until the station's first NOTIFY frame its firmware decides whether a command is sealed
-  (`commands_encrypted`, [Inputs](#inputs), read from the newest device list) **[app]**, so
+  The station's firmware decides whether a command is sealed (`commands_encrypted`,
+  [Inputs](#inputs), read from the newest device list) **[app]**, so
   a station on old firmware is asked in the clear. A firmware the device list does not name
   readably counts as 0 **[app]**: a station with a firmware bound is then asked in the clear
-  too. From the first NOTIFY frame on, commands go as that frame was (a clear frame: clear commands), a
-  library rule. Once a frame has authenticated under the media key, sealing stays on for the
-  link, across reconnects. A string command (1132, 1215-1217, 1414) carries a 128-byte
+  too. A clear NOTIFY frame changes nothing about it. Once a frame has authenticated under the
+  media key, commands are sealed whatever the firmware says, for the link and across
+  reconnects, a library rule. A string command (1132, 1215-1217, 1414) carries a 128-byte
   public-key field after its P2P body, zero-filled; a recording's playback (1025) raises
   `UnsupportedError`. The other route, commands carried in RTCP APP packets on the media
   call ([Command channel](#command-channel)), raises `UnsupportedError` on this link: only a
@@ -1528,9 +1528,8 @@ supervisor) is the same as over P2P; only the link differs:
   A sealed frame is authenticated (`SecurityEvent.authenticated`), a clear one is not,
   and a clear one on a link that has seen an authenticated frame is dropped. Only the
   request channel carries receipts. Before the link's first authenticated frame nothing
-  tells a forged clear NOTIFY from a station that sends clear: one that arrives first
-  turns the connection's commands clear and is taken unauthenticated, until a sealed
-  frame authenticates (the eufy app goes by the firmware alone). A frame that does not
+  tells a forged clear NOTIFY from a station that sends clear: it is taken unauthenticated,
+  and commands go on as the firmware says. A frame that does not
   decode or open, bytes that start no frame (once per message) and a frame given up
   unfinished are counted (`SessionStats.dropped_undecodable`) and dropped, as is one whose
   reading raises (logged as an error, once per 5 minutes and frame type; the connection and
