@@ -231,7 +231,8 @@ async def async_forget_account(store: Store, *, keep_install_identity: bool = Tr
     the account cannot reset the hold-offs or the login budget; those stamps expire by
     themselves. Keeps the install identity (``openudid`` and the extra countries'
     ``cloud.install_ids``) unless ``keep_install_identity`` is False. Never contacts the
-    cloud; call it instead of deleting the store.
+    cloud; call it instead of deleting the store, once every client on it was closed: a
+    closed one writes nothing back (:meth:`~.client.EufySecurity.async_close`).
     """
     doc = await store.async_load()
     if not doc:
@@ -290,6 +291,8 @@ class SessionCache:
         self._saving: set[asyncio.Task[None]] = set()  # scheduled saves being written
         self.countries_asked = ""  # those (and the region option) a refused password counts for
         self.given_password: object = None  # the client's own, kept hashed if it is a string
+        self._closed = False
+        self._saved_last = False  # the save of the close was written
 
     @property
     def account(self) -> str:
@@ -300,6 +303,11 @@ class SessionCache:
     def loaded(self) -> bool:
         """Whether the stored document has been read in (by load or a first save)."""
         return self._loaded
+
+    @property
+    def closed(self) -> bool:
+        """Whether nothing is saved: closed (:meth:`async_close`) and not reopened."""
+        return self._closed
 
     async def async_load(self) -> None:
         """Load the document from the store (call once before use)."""
@@ -348,20 +356,48 @@ class SessionCache:
         worker thread never sees it change mid-dump. It writes whatever a
         :meth:`schedule_save` was waiting for, so that pending save is cancelled; when
         this one fails or is cancelled, a new one is scheduled in its place.
+
+        Raises :class:`StorageError`, with nothing written, once the cache is closed.
         """
         covered = self.cancel_scheduled_save()
         try:
             async with self._lock:
+                if self._closed:
+                    raise StorageError("the client was closed meanwhile; nothing was saved")
                 if not self._loaded:
                     self._doc = _merge_over(await self._read_store(), self._doc)
                     self._loaded = True
-                snapshot = copy.deepcopy(self._doc)
-                await self._store.async_save(snapshot)
+                await self._write()
         except BaseException:
             if covered:
                 self.schedule_save()
             raise
+
+    async def _write(self) -> None:
+        snapshot = copy.deepcopy(self._doc)
+        await self._store.async_save(snapshot)
         _LOGGER.debug("session cache saved: %s", _describe(snapshot))
+
+    async def async_close(self) -> None:
+        """Save a loaded document a last time; from then on nothing is written to the store,
+        which another cache may use or :func:`async_forget_account` empty: :meth:`async_save`
+        raises and :meth:`schedule_save` does nothing, until :meth:`async_reopen`.
+
+        A save under way ends first. Closing again writes only what an earlier close failed
+        to. A close whose save fails raises its error and closes the cache all the same.
+        """
+        async with self._lock:
+            self._closed = True
+            self.cancel_scheduled_save()
+            if self._loaded and not self._saved_last:
+                await self._write()
+                self._saved_last = True
+
+    async def async_reopen(self) -> None:
+        """Save again after :meth:`async_close`: the client is used on. Does nothing while a
+        close still writes: a call begun then counts as one running at the close."""
+        if self._closed and not self._lock.locked():
+            self._closed = self._saved_last = False
 
     def schedule_save(self, delay: float = DELIVERY_STATE_SAVE_DELAY) -> None:
         """Persist the document within ``delay`` seconds, coalescing repeated calls.
@@ -370,8 +406,10 @@ class SessionCache:
         accepted call). The earliest of several calls counts. Everything else saves at
         once with :meth:`async_save`, which also writes what a pending scheduled save was
         waiting for. A failed write is logged, not raised. Outside a running loop it does
-        nothing: the next save persists the change.
+        nothing: the next save persists the change. Nor does it once the cache is closed.
         """
+        if self._closed:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:

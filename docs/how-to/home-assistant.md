@@ -243,6 +243,22 @@ A `EufySecurity` loads the document once and later writes the whole document bac
 live instances on the same store therefore overwrite each other's changes: a lost
 session means another login, and a lost hold-off means calling a throttled cloud again.
 
+Once `async_close()` returned, that instance writes nothing more, so a reload may build a
+new one on the store, and a removal may empty it, whatever call of the old one still runs.
+Such a call raises `StorageError` where it would save:
+
+- A login that was already sent is not kept, also when eufy accepts it. It is counted in
+  the login budget. It can end the stored session: on its next cloud call the new instance
+  then logs in once more by itself, or raises `SessionReplacedError` when eufy calls the
+  session taken over.
+- A login not yet counted in the login budget is not sent. It is counted before eufy's
+  account check, so one closed during that check is still sent.
+- A refused password or a hold-off that eufy answers after the close is not kept either: the
+  next instance may send that password once more.
+
+A public call begun after the close (`async_login`, `async_discover`, ...) uses the closed
+instance on, and it saves again. Begin none once the store has another user.
+
 - **Config flow, adding the account:** nothing else is running. Build an instance, log
   in, `await eufy.async_close()` (which saves), then create the entry.
 - **Login challenge:** carry `captcha_id` between flow steps, and close the instance
@@ -317,7 +333,8 @@ account is the user's decision). It keeps `throttle`, so removing and re-adding 
 integration cannot walk a throttled account back into the cloud, and the install identity,
 `openudid` and `cloud.install_ids` (`keep_install_identity=False` drops them too). Throttle stamps expire by themselves. It
 never contacts the cloud. No live instance may be open on the store, which holds in
-`async_remove_entry`.
+`async_remove_entry`: a closed one writes nothing back, even when a sign-in it began is
+answered later ([§ One live instance per store](#one-live-instance-per-store)).
 
 ### Refreshing on purpose
 

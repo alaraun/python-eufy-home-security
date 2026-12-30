@@ -823,6 +823,8 @@ class PushListener:
 
     async def _save_state(self) -> None:
         self._store_state()
+        if self._cache.closed:
+            return  # the client's close saved it
         try:
             await self._cache.async_save()
         except Exception:

@@ -982,7 +982,8 @@ class StorageError(EufySecurityError):
     """The session cache file could not be read, moved aside or written (its permissions,
     a read-only, full or failing disk); the message names the file, the :class:`OSError`
     is the cause. A damaged file is no error: it is moved aside and the cache starts
-    empty."""
+    empty. Also raised by a call that was running when its client was closed, where it would
+    save: nothing was saved, a session it logged in to included."""
 
 
 class MissingDependencyError(EufySecurityError):

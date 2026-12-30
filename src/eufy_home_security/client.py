@@ -770,7 +770,7 @@ class EufySecurity:
         is closed. Every other failure of the cloud is raised as well: a result is always
         whole. Two calls run one after the other.
         """
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         async with self._trial_lock:
             if self._closed:
                 raise NoCachedSessionError("the client is closed; no country tried")
@@ -807,7 +807,7 @@ class EufySecurity:
 
     async def async_cloud_status(self) -> CloudStatus:
         """What a login would need and what the budget allows; never contacts the cloud."""
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         return self.cloud.cloud_status()
 
     async def async_firmware_updates(self, *, refresh: bool = False) -> list[FirmwareUpdate]:
@@ -825,6 +825,7 @@ class EufySecurity:
         the download URL and checksum the moment eufy publishes an update, for a Home
         Assistant ``update`` entity.
         """
+        await self._ensure_cache_loaded()
         devices = await self.cloud.async_get_devices(refresh=refresh)
         hubs = frozenset(d.device_sn for d in devices if d.is_station and not d.is_standalone)
         updates: list[FirmwareUpdate] = []
@@ -1156,6 +1157,12 @@ class EufySecurity:
         return rejected
 
     async def _ensure_cache_loaded(self) -> None:
+        """At the start of a public call: the cache loaded (:meth:`_load_cache`), and saved
+        again if the client was closed, since a call begun after the close uses it on."""
+        await self.cache.async_reopen()
+        await self._load_cache()
+
+    async def _load_cache(self) -> None:
         """Read the store before anything reads or writes the cache.
 
         Without it, a cloud call made before :meth:`async_login` would work from an
@@ -1289,7 +1296,7 @@ class EufySecurity:
                 sub_devices=sub_devices,
                 cache=self.cache,
                 listed_settings=self._listed_settings,
-                cloud_refresh=self.async_refresh_cloud_state,
+                cloud_refresh=self._refresh_cloud_state,
                 cloud_record=partial(self._read_station_record, serial),
                 login_country=self._login_country_code,
                 lock_cloud=self.cloud,
@@ -1468,7 +1475,7 @@ class EufySecurity:
 
         async def provide() -> CommandIdentity:
             async with self._credentials_lock:
-                await self._ensure_cache_loaded()
+                await self._load_cache()
                 try:
                     account_id = await self.cloud.async_get_station_owner_id(station_sn)
                 except CloudError as err:
@@ -1660,7 +1667,7 @@ class EufySecurity:
         async def provide(*, cached_only: bool = False) -> Wake | None:
             if not servers:
                 return None
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             if dsk := cloud.cached_dsk_key(serial):
                 return Wake(servers=servers, dsk=dsk)  # no cloud call: no success either
             if cached_only:
@@ -1700,7 +1707,7 @@ class EufySecurity:
         async def fetch(
             *, refresh: bool, cipher_id: int | None, keys_optional: bool
         ) -> P2PCredentials:
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             if cipher_id is None:
                 cipher_id = cache.station_cipher_id(station_sn)
             elif cipher_id != cache.station_named_cipher_id(station_sn):
@@ -1777,7 +1784,7 @@ class EufySecurity:
         inside it becomes a ``CloudProblem``."""
 
         async def provide(key_id: int) -> str | None:
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             try:
                 keys = await self.cloud.async_get_cipher_keys(station_sn, key_id)
             except (CipherUnavailableError, CipherKeyMissingError):
@@ -2583,6 +2590,13 @@ class EufySecurity:
         running, and the cache is saved regardless. A cancel of the caller (an
         ``asyncio.timeout`` around the call) does not cut it short: it is raised once
         everything has ended.
+
+        Once it returned, this client writes nothing more to its store: the store may be
+        given to a new client or :func:`~.storage.async_forget_account`. A call still running
+        then raises :class:`~.exceptions.StorageError` where it would save, a login the cloud
+        answered included: that session is not kept. Only a public call begun after the close
+        saves again (:meth:`async_login`, :meth:`async_discover` ...), so begin none once the
+        store has another user.
         """
         await run_to_end(self._close(), _LOGGER, "closing the client")
 
@@ -2622,12 +2636,7 @@ class EufySecurity:
                 except Exception:
                     _LOGGER.warning("unsubscribe failed while closing", exc_info=True)
         finally:
-            if self.cache.loaded:
-                try:
-                    await self.cache.async_save()
-                finally:
-                    # What is still due is dropped: the account may be forgotten next.
-                    self.cache.cancel_scheduled_save()
+            await self.cache.async_close()
 
     async def async_probe_cloud_session(self) -> None:
         """Ask the cloud whether it still accepts this client's session; raises if not.
@@ -2680,13 +2689,19 @@ class EufySecurity:
         cloud failure is raised here, and in that loop reported as a :class:`~.events.CloudProblem`
         and retried at the next interval.
         """
+        await self.cache.async_reopen()
+        return await self._refresh_cloud_state(login=login)
+
+    async def _refresh_cloud_state(self, *, login: bool = True) -> int:
+        """:meth:`async_refresh_cloud_state` for a call already under way (a station's): it
+        does not let a client closed meanwhile save again."""
         if not self.stations:
             # The lock gate reads the listed devices' model data: load it off the loop.
             codes = [(d.product_code, d.device_sn) for d in self.listed_devices.values()]
             await asyncio.to_thread(load_device_data, codes)
             if not self._copy_locks():
                 return 0
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         news, _ = await self._apply_cloud_state(
             partial(self.cloud.async_get_devices, refresh=True, login=login)
         )
@@ -2702,7 +2717,7 @@ class EufySecurity:
         :class:`~.exceptions.NoCachedSessionError` (nothing sent) without a usable session, and
         :class:`~.exceptions.CommunicationError` when the answer lacks the station.
         """
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         cloud = self.cloud
         needed = {*cloud.regions_to_list(), cloud.device_region(serial)}
         without = needed - set(cloud.regions_with_session())
@@ -2839,7 +2854,10 @@ class EufySecurity:
         )
 
     async def _refresh_cloud_state_logged(self) -> bool:
-        """Refresh the cloud state; whether the cloud answered the device list."""
+        """Refresh the cloud state; whether the cloud answered the device list. Nothing is
+        asked once the client is closed (a start that was under way goes on)."""
+        if self.cache.closed:
+            return False
         try:
             await self.async_refresh_cloud_state()
         except EufySecurityError as err:
