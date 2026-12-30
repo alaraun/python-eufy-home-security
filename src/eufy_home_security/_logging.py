@@ -153,6 +153,7 @@ SENSITIVE_KEY_PARTS: Final = (
     "encrypted_data",
     "certificate",
     "pkcs",
+    "invalid_dsk",
 )
 
 
