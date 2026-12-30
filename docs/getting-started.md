@@ -151,7 +151,9 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
 
 - Pass HA's shared session (`async_get_clientsession(hass)`) and a
   `homeassistant.helpers.storage.Store` — it already has the `async_load` /
-  `async_save` shape the library expects.
+  `async_save` shape the library expects. Create it with `private=True`, as it holds the
+  account password, tokens and station keys: HA's default file is readable by every user
+  of the host.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
 - Map `AuthenticationError` → reauth (but `SessionRejectedError` itself → retry: the login
   passed and its session is kept; with `next_login_in` None offer a new sign-in to its
