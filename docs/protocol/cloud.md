@@ -265,8 +265,8 @@ never logs in to a removed country by itself: its session serves while eufy acce
 that its lists are not asked, its devices stay as it listed them last (`not_asked`; `failed` in
 the list that found the session ended), a call for one of them raises `NoCachedSessionError`, and
 nothing it answers is an error of the account: no re-login, no code question, no
-session-replaced latch. Only a login that names its scope, or a forced one that goes to the
-login country in use, still reaches it.
+session-replaced latch. Only a login that names its scope, a forced one that goes to the login
+country in use, or a try that names the country still reaches it.
 
 The login to a new country runs unattended: it asks for no e-mailed code and no captcha. One
 exception: while the login country in use is still asked for and has no usable session, a changed
@@ -298,6 +298,29 @@ refused, its devices stay listed, and no call for one of them logs in again. A l
 meanwhile names the waiting scope in `refused` or `not_asked`. A running client takes an added
 country with a later device list, and a changed login country with its next `async_login()`,
 since that changes the region of every station.
+
+**Trying countries.** `EufySecurity.async_try_countries()` does the same for countries that are
+not asked for yet, and puts none of them in use. A country in use is asked for its list on its
+own session, any other one in its scope `<region>:<country>`, on the stored session or that of
+one login. The result compares every country's whole list, by serial, with the cached list and
+the last discovery, so a device two countries list is neither added nor removed; a list that
+fails raises.
+
+- *Stored:* the session of each country eufy served, the install id and home region of each one
+  tried, and an open question (`cloud.pending_logins`, `cloud.challenges`). A refused country's
+  session and refusal are put back as they were; only a country in use keeps the refused
+  session, as after any call. No list, scope name or login country is written, so a later start
+  is the same, but for the logins saved and the recorded refusal of a country, which is gone
+  once a try of it passes.
+- *Budget:* before the first login, each cluster needs one login for each tried country without
+  a usable session, one for the answer to a question and one for each lapsed country in use that
+  is neither tried nor removed (at most the whole budget), and no hold-off; else
+  `LoginLimitedError`. Each
+  further country is checked again before its login. An answer is always sent while the budget
+  has a login.
+- *Beside other calls:* two tries run one after the other. While one runs, no waiting country
+  is put in use, so no scope changes its name; the next call does it. Closing the client
+  cancels a try.
 
 ## Login challenges
 

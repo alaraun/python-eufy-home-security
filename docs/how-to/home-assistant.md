@@ -150,7 +150,8 @@ config flow and the options (default: HA's country), pass it as
 (`async_discover(rescan_regions=True)`): each new country costs one login on its home
 region, a changed order or a country chosen again none while eufy still accepts its stored
 session, and its devices come back with
-`CloudDevice.region` `<region>:<country>`.
+`CloudDevice.region` `<region>:<country>`. An options dialog can try the choice first, see
+[§ Trying countries in the options dialog](#trying-countries-in-the-options-dialog).
 When the list comes back empty, tell the user to check the country the eufy app logs
 in with.
 
@@ -475,11 +476,12 @@ that raises: with no usable session of the login country in use, a changed one t
 code raises its `LoginChallengeError`, as a first login does, when the one in use stays in the
 list. A session of a country in use that eufy refuses raises as without a change.
 
-A removed country is never signed in to by the library: while a new one waits, its session serves
-until it ends. Then its devices stay listed as they were listed last and work locally, but get
-nothing new from the cloud (device state, snapshots, keys), until the new country is in use or the
-old one is chosen again. `regions[<its scope>].session_state` other than `usable` tells it: say so
-in the notice then, instead of that everything works as before.
+A removed country is never signed in to by the library itself (a try or a sign-in someone asks for
+can): while a new one waits, its session serves until it ends. Then its devices stay listed as they
+were listed last and work locally, but get nothing new from the cloud (device state, snapshots,
+keys), until the new country is in use or the old one is chosen again.
+`regions[<its scope>].session_state` other than `usable` tells it: say so in the notice then,
+instead of that everything works as before.
 
 With the login country removed, the account always starts from the cached list, whatever eufy
 answers the new one. The one error left is `AuthenticationError` when no password is stored and
@@ -487,6 +489,42 @@ the removed country's session ended: start the reauth, as for any account. Witho
 tries the new country first. When eufy refuses that one, the same password entered once more goes
 to the country in use, is stored, and the entry starts. That country can ask for its code then.
 When it refuses the login too, the next password goes to the new country again.
+
+#### Trying countries in the options dialog
+
+`await eufy.async_try_countries(countries)` on the loaded entry's client says what a country
+choice would do before it is saved. It signs in to what the choice needs beside the countries
+in use and lists the devices; the countries, sessions, device list and events of the entry stay
+as they are, whatever comes out. The recipe:
+
+1. **Try.** On submit call it with the chosen list. Show a progress step: it sends several
+   requests.
+2. **Ask.** `LoginChallengeError`: show the code or captcha field (`err.kind`,
+   `err.captcha_image`), then call again with the *same* countries and
+   `verify_code=…` or `captcha_id=…, captcha_answer=…`. `async_new_captcha()` fetches another
+   picture. A second country can ask in turn. Closed and opened again within 15 minutes, the
+   dialog gets the same question without another e-mail (`err.code_requested` is False: say that
+   the code is the one already sent). `LoginVerificationError`: eufy refused the answer. A call
+   without one asks anew, but only with two logins free: after one question and one refused
+   answer it raises `LoginLimitedError`.
+3. **Show what goes.** The `CountryTrial` holds `countries` (the codes to save), `added` and
+   `removed` (`CloudDevice`s). When `removed` is not empty, name those devices and ask before
+   saving: the cleanup deletes them.
+4. **Save** `countries` as the option and **reload**. The new sessions are stored, so the reload
+   signs in to none of these countries again. Discover with `rescan_regions=True` once, as after
+   every change.
+
+Not saving needs no cleanup: the stored sessions are not used and expire.
+
+| raised | meaning | the dialog says |
+|---|---|---|
+| `CountryRefusedError` | eufy does not serve `err.country`; `err.reason` is a `CountryRefusal`: `login`, `password` (the account's e-mail or password refused there; the stored password is kept), `session` (refused, or taken over by another client) or `no_cluster`. The first refused country is named; no session of it is stored, the countries that passed before it keep their session | the country and the reason; choose another one. For `password` do not blame the country alone: with a changed eufy password sign in again first (`async_reauthenticate(password)`), then try again |
+| `LoginLimitedError` | fewer logins are left than the choice can need (one per country without a session, and one for the answer to a code), or a hold-off runs. Raised before the first login, and again before that of a further country that no longer fits | try again in `err.retry_after`; countries that passed need no login then |
+| `SessionReplacedError` | another client took the account's session over, before or during the try | the entry's own repair |
+| `NoCachedSessionError` | no device list yet, or the entry was unloaded meanwhile | try again once the entry is loaded |
+| `AuthenticationError` itself | no password is stored | the reauth flow |
+| another `CloudError` | no answer, or a list that broke off: nothing is known, so nothing is returned | try again |
+| `ValueError` | not a two-letter country code | - |
 
 For the integration:
 
