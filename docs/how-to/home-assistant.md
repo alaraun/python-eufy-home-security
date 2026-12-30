@@ -734,7 +734,8 @@ With `rtc=True`, `local` also stands for a station the eufy app reaches only ove
 link instead, with live view, live image and live snapshot over a live call and without
 recordings; that link needs eufy's signaling server and [may run over eufy's
 relay](../protocol/rtc-signaling.md#direct-or-relayed). Label it "over WebRTC through eufy's
-servers (experimental)", not "local control". One that did not answer the LAN probe reads
+servers", not "local control", and add "(experimental)" for any but a T9000. One that did
+not answer the LAN probe reads
 `remote`, although it may still be served as `local`: offer that choice for it, unselected.
 
 **Config flow step "stations"** (after the login step):
@@ -5550,8 +5551,14 @@ station's record. A setting whose write is a scalar (ECB-form) command, of the s
 a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
 guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
 data channel. The link is declared from the eufy app and verified on a HomeBase 3 for reading
-parameters and storage only: offer it as an experimental option, off by default. The same option opens the WebRTC live views
-of its cameras and of those behind a HomeBase 3 or T8025, which are not authenticated
+parameters and storage only: offer it as an option, off by default. Users report live view
+of a T8215 and a T8223 behind a HomeBase 3 and of the cameras tried behind a T9000 working,
+for one user often laggy there and at times without a picture ([reported by
+users](../reference/hardware-verification.md#reported-by-users)). Call the rest
+experimental: arming over this link, sound and talkback over WebRTC, a device on its own,
+and any other station; behind a T8N00 a user reports live view with lost video packets.
+The same option opens the WebRTC live views of its cameras and of those behind a HomeBase 3
+or T8025, which are not authenticated
 ([Which cameras stream](#which-cameras-stream)). Both need eufy's signaling server for every
 connect and may run over eufy's relay, also on the station's LAN: do not call them local.
 Without the opt-in or the extra the station
