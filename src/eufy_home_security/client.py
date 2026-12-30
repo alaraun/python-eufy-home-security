@@ -431,19 +431,22 @@ class EufySecurity:
         """``password`` may be None once a login has cached it (see ``SessionCache``).
 
         ``country`` (ISO 3166 alpha-2, e.g. Home Assistant's ``hass.config.country``) is
-        the country the account logs in with, as the eufy app does; without it the host's
-        IP country is used (see :class:`EufyCloudApi`). eufy lists a device only to a
-        login with the country it is held under, so a sequence adds extra countries: the
-        first is the login country, each further one logs in once more on its own home
-        region and its devices join the list. ``timezone`` is the IANA zone the cloud
-        requests carry (Home Assistant's ``hass.config.time_zone``; default UTC).
+        the country the account logs in with, as the eufy app does; without it the one in
+        use stays, else the host's IP country is used (see :class:`EufyCloudApi`). eufy
+        lists a device only to a login with the country it is held under, so a sequence
+        adds extra countries: the first is the login country, each further one logs in once
+        more on its own home region and its devices join the list. ``timezone`` is the
+        IANA zone the cloud requests carry (Home Assistant's ``hass.config.time_zone``;
+        default UTC).
 
         Each country logs in on its home cloud region only (one login scope each); while
         no country is known, every region does. ``region`` pins the login country's
         scope to one cloud region (``eu``, ``us``). Each device keeps the scope that
         listed it; a scope that lists nothing is suspended until
         ``async_discover(rescan_regions=True)``, or, with ``scan_regions``, every
-        device-list refresh asks every scope (see :class:`EufyCloudApi`).
+        device-list refresh asks every scope (see :class:`EufyCloudApi`). A country that
+        eufy does not serve after a change leaves the ones before it in use
+        (:attr:`~.cloud.status.CloudStatus.countries_waiting`).
 
         ``email`` must look like an e-mail address (not empty, with an ``@``), else
         ``ValueError`` before anything is read or sent: a login with it would only
@@ -784,7 +787,8 @@ class EufySecurity:
         with that station's refresh ages from :meth:`async_cloud_status`.
         ``cloud_status`` holds the account-wide rest of it (login need, hold-offs,
         login budget, refresh ages, and per cloud region its session expiry, device
-        count, listing age, login ``country_code`` and whether it is suspended). Never a password, token, key, openudid, owner or
+        count, listing age, login ``country_code`` and whether it is suspended, and the
+        login countries not in use). Never a password, token, key, openudid, owner or
         user id, push credential, full serial, DID or IP. Never contacts the cloud.
         """
         status = await self.async_cloud_status()
@@ -800,6 +804,10 @@ class EufySecurity:
         cloud_status["regions"] = {
             region: {f.name: getattr(state, f.name) for f in fields(state)}
             for region, state in status.regions.items()
+        }
+        cloud_status["countries_waiting"] = {
+            code: {f.name: getattr(state, f.name) for f in fields(state)}
+            for code, state in status.countries_waiting.items()
         }
         summary["cloud_status"] = cloud_status
         return summary

@@ -957,7 +957,7 @@ async def test_the_login_command_fails_when_the_discovery_is_refused_a_login(
     left to ask, and there is no whole device list."""
     assert (await cli.run("login"))[0] == 0
     data = cli.stored()
-    data["cloud"]["listed"].pop(_EXTRA)  # as a country never listed: the list is fetched
+    data.pop("devices")  # no cached list: it is fetched
     cli.path.write_text(json.dumps(data))
     mega.refuse["devices", _MAIN] = _HTTP_401
     mega.error_bodies["login"] = [_HTTP_401]

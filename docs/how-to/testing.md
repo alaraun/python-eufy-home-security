@@ -97,9 +97,9 @@ async def test_warm_start_needs_no_cloud() -> None:
 - **Cold or warm.** A `MemoryStore()` is a cold start (one login, one device list, one
   key per station); `warm_store(...)` is a restart. Pass it the `country`, `region` and
   `scan_regions` the client gets (Home Assistant: `country=hass.config.country`): a
-  session made for another login country is logged in again on start. `call_errors`
-  and `login_error` are left for the client. Reuse one store across two clients to test
-  a restart with whatever the first client cached.
+  store made for another login country tries the new one beside it on start (one login).
+  `call_errors` and `login_error` are left for the client. Reuse one store across two
+  clients to test a restart with whatever the first client cached.
 - **Stations.** Pass started fakes keyed by serial. They are reached on loopback and
   must share one discovery port, so use one `FakeStation` per client. A stopped fake is
   an unreachable station: `async_start()` returns its error.

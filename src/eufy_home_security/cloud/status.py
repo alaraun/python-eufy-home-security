@@ -101,6 +101,37 @@ class RegionStatus:
     """Why this scope does or does not need a login (:class:`SessionState`)."""
 
 
+class CountryRefusal(StrEnum):
+    """Why eufy does not serve a login country yet (:attr:`CountryStatus.refusal`)."""
+
+    LOGIN = "login"
+    """eufy refused the login with this country."""
+    SESSION = "session"
+    """The login passed, and eufy refused the session it gave."""
+    VERIFY_CODE = "verify_code"
+    """eufy wants an e-mailed code for this country; none was asked for."""
+    CAPTCHA = "captcha"
+    """eufy wants a captcha answered for this country."""
+    NO_CLUSTER = "no_cluster"
+    """eufy names no cluster for this country: the account cannot log in with it."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CountryStatus:
+    """A login country asked for that is not in use (:attr:`CloudStatus.countries_waiting`)."""
+
+    scope: str | None
+    """What ``async_login(force=True, scope=...)`` logs in to it with; None while eufy has
+    named no cluster for it."""
+    refusal: CountryRefusal | None
+    """Why eufy does not serve it; None while no answer came (no network, a hold-off, a spent
+    login budget)."""
+    next_login_in: float | None
+    """Seconds until the library may try it again by itself, with the next device list when
+    only extra countries changed, else with the next client's ``async_login()``; None when
+    it does not."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CloudStatus:
     """The login, throttle and refresh state of one account, as the cache holds it.
@@ -135,3 +166,7 @@ class CloudStatus:
     """Per station serial the cache holds state for."""
     regions: Mapping[str, RegionStatus] = field(default_factory=dict)
     """Per cloud region (``eu``, ``us``), then per extra country's login scope."""
+    countries_waiting: Mapping[str, CountryStatus] = field(default_factory=dict)
+    """Per country code: each login country asked for that eufy has not served. While there
+    is one, the countries before the change stay in use, with their sessions, device list and
+    devices; ``regions`` holds those."""

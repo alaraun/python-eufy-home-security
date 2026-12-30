@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     )
     from .cloud.status import (
         CloudStatus,
+        CountryRefusal,
+        CountryStatus,
         DeviceListSource,
         LoginNeed,
         RegionStatus,
@@ -356,6 +358,8 @@ _EXPORTS: dict[str, str] = {
     **dict.fromkeys(
         (
             "CloudStatus",
+            "CountryRefusal",
+            "CountryStatus",
             "DeviceListSource",
             "LoginNeed",
             "RegionStatus",
@@ -738,6 +742,8 @@ __all__ = [
     "ConnInitShape",
     "ConnectRecord",
     "ConnectionChanged",
+    "CountryRefusal",
+    "CountryStatus",
     "CredentialsRefreshed",
     "CrossCameraConfig",
     "DetectedEventsCounted",
