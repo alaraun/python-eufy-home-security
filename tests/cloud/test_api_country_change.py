@@ -1390,6 +1390,27 @@ async def test_a_shared_device_stays_when_the_removed_country_s_session_ended(
     assert account.mega.abs == ["CH", "CH"]
 
 
+async def test_a_shared_device_stays_while_the_other_country_that_lists_it_is_not_asked(
+    account: _Account,
+) -> None:
+    """No country changed; it goes once that one answers without it."""
+    _share(account, "EE", "DE")
+    await account.set_up("EE", "DE")
+    _end(account, "DE", "lapsed")
+    account.mega.country_devices["EE"].clear()  # its own one goes with the shared one
+    account.mega.answer["DE"] = "body"
+    for _ in range(2):
+        run = await account.start("EE", "DE", rescan=True)
+        assert (run.listed, _SHARED in run.eufy.listed_devices) == ({"EE", "DE"}, True)
+        assert run.eufy.device_list_scopes is not None
+        assert run.eufy.device_list_scopes.left_out == ("eu:DE",)
+        account.forget_logins()
+    account.mega.answer.clear()
+    account.mega.country_devices["DE"].pop()
+    run = await account.start("EE", "DE", rescan=True)
+    assert (run.listed, _SHARED in run.eufy.listed_devices) == ({"DE"}, False)
+
+
 # ── one change after another ──────────────────────────────────────────────────
 
 

@@ -254,7 +254,7 @@ changed login country together with every other new one:
 - A device two countries list is cached once, under one of them. A stored list that is short of
   devices does not put its country in use: the country is asked for its list first, on its
   stored session. The cached devices of a country that left stay until every country in use
-  that is short of devices has answered a list.
+  that is short of devices has answered a list, and so does a device no list names any more.
 - A login to a new country is sent only when it leaves the cluster's login budget one for each
   country in use whose session has lapsed (not for a suspended, refused or removed one).
   Without the `country` argument nothing changes: the login country in use stays, and the IP

@@ -1376,12 +1376,17 @@ class EufyCloudApi:
         cached = [d for d in self._cache.cached_devices() or () if d.get(REGION_KEY) == scope]
         return len(cached) < _count(listing.get("devices"))
 
+    def _answer_missing(self) -> bool:
+        """Whether a scope in use that gave no list in this process lacks devices
+        (:meth:`_lacks_devices`): one cached under another scope can be among them."""
+        return any(s not in self._answers and self._lacks_devices(s) for s in self.login_scopes())
+
     def _left_scopes(self) -> list[str]:
         """The scopes no longer in use whose cached devices stay, because a scope in use that
         gave no list in this process lacks devices (:meth:`_lacks_devices`), which can be among
         them. Empty when none does."""
         scopes = self.login_scopes()
-        if not any(s not in self._answers and self._lacks_devices(s) for s in scopes):
+        if not self._answer_missing():
             return []
         cached = self._cache.cached_devices() or ()
         return [s for s in dict.fromkeys(str(d.get(REGION_KEY)) for d in cached) if s not in scopes]
@@ -3532,7 +3537,9 @@ class EufyCloudApi:
         """The device entries of every login scope, each tagged with its scope: the scope's
         answer asked for last (:attr:`_answers`), else, for a scope that gave none in this
         process, the cached ones, for its stations' LAN use. A serial two scopes list keeps the
-        first one's entry, the ``answered`` scopes first. Last those of :meth:`_left_scopes`."""
+        first one's entry, the ``answered`` scopes first. Last those of :meth:`_left_scopes`.
+        A cached device no list names any more stays as it is while an answer is missing that
+        can name it (:meth:`_answer_missing`)."""
         entries: list[dict[str, Any]] = []
         listed_by: dict[str, str] = {}
         cached = self._cache.cached_devices() or ()
@@ -3553,6 +3560,8 @@ class EufyCloudApi:
                     continue
                 listed_by[serial] = region
                 entries.append({**entry, REGION_KEY: region})
+        if self._answer_missing():
+            entries += [e for e in cached if str(e.get("device_sn") or "") not in {"", *listed_by}]
         return entries
 
     async def _account_entries(self, region: str, *, login: bool) -> list[Mapping[str, Any]]:
