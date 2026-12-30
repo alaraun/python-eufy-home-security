@@ -222,6 +222,10 @@ class SessionStats:
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""
+    own_key_lost: bool = False
+    """Whether the station had a session key of its own before, in an earlier run too, and
+    has connected without one since (:attr:`StationSession.own_key`). Set only for a
+    station of :class:`~...client.EufySecurity`, which logs it once as a warning."""
     media_frames_dropped_for_reader: int = 0
     """Media frames dropped because a stream's reader fell behind (``MediaStream.dropped``
     summed), the video up to the next keyframe included."""

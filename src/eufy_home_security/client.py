@@ -1512,6 +1512,29 @@ class EufySecurity:
         ):
             self.cache.schedule_save()
 
+    def _note_own_key(self, serial: str) -> None:
+        """Remember that a built station's session has a key of its own, and warn once when a
+        later one has none (again after one that had)."""
+        station = self.stations.get(serial)
+        if station is None:
+            return
+        session = station.session
+        if session.own_key:
+            session.own_key_lost = False
+            if self.cache.note_own_key(serial):
+                self.cache.schedule_save()
+        elif (
+            session.own_key is False and not session.own_key_lost and self.cache.had_own_key(serial)
+        ):
+            session.own_key_lost = True
+            _LOGGER.warning(
+                "%s: the connection to this station had an encryption key of its own before and "
+                "now has none: it still works, but anyone in the home network could read or "
+                "imitate it. A firmware update or a change at eufy can be the reason; check the "
+                "network for anything unusual and report this with the debug log",
+                redact_serial(serial),
+            )
+
     def _login_country_code(self) -> str | None:
         """The code of the country the account logs in with; None while unknown."""
         country = self.cloud.login_country
@@ -2893,6 +2916,7 @@ class EufySecurity:
     def _on_station_event(self, event: Event) -> None:
         if isinstance(event, ConnectionChanged) and event.connected:
             self._note_link_path(event.station_sn)
+            self._note_own_key(event.station_sn)
         if isinstance(event, SecurityEvent):
             self._deliver(event)
             return
