@@ -65,7 +65,7 @@ from ..p2p.xzyh import HEADER_LEN as XZYH_HEADER_LEN
 from ..p2p.xzyh import MAGIC as XZYH_MAGIC
 from ..p2p.xzyh import Frame
 from . import session as rtc_session
-from ._tasks import log_failure
+from ._tasks import finish, log_failure
 from .client import Call, SignalingClient
 from .codec import CALL_TYPES, CallKind, ResponseCode
 from .command import VERSION_GCM, decrypt_notification, media_key
@@ -99,7 +99,6 @@ from .session import (
     CallAnswer,
     ConnectStep,
     RtcSession,
-    _finish,
     client_flag,
     select_transport,
 )
@@ -772,7 +771,7 @@ async def _close(closing: Awaitable[None]) -> None:
 
     task = asyncio.get_running_loop().create_task(wrapped())
     task.add_done_callback(log_failure(_LOGGER, "closing the RTC session"))
-    await _finish(task)
+    await finish(task)
 
 
 def _placeholder_config() -> RtcConfig:

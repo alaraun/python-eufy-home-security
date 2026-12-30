@@ -95,7 +95,18 @@ async def async_setup_entry(hass, entry):
 `async_close` is bounded: the push listener drops its MCS socket instead of waiting for
 the TLS close the server never answers, and waits at most `push.const.STOP_TIMEOUT`
 (2 s) for its tasks; the P2P sessions close without a round trip. A reload or options
-change from the UI therefore does not outlive the HTTP request that started it.
+change from the UI therefore does not outlive the HTTP request that started it. A station
+or live view reached over WebRTC through a relay can take longer: its close waits up to
+64 s for a TURN server that does not answer, twice on a station that holds both a data
+call and a live call. The stations close one after another.
+
+`async_close` always runs to its end, a cancel of its caller included: an
+`asyncio.timeout` around it raises `TimeoutError` once every station, the push listener,
+the subscriptions and the cache are closed or saved, not at the limit. So do
+`Station.async_close` and `StationSession.async_close`. A part that fails to stop stops
+nothing else: the client logs it, a station closed on its own raises it at the end. All
+three can be awaited in a callable the library awaits, such as `password`, also through
+`hass.async_create_task`, but not in an `asyncio.TaskGroup` there: such a close never ends.
 
 The config flow is the only place that passes a password. A successful login caches
 it together with the session, so the entry itself stores just the e-mail:

@@ -6,13 +6,15 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from ipaddress import IPv4Address, IPv4Network, IPv6Network
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -130,6 +132,7 @@ from eufy_home_security.p2p.transport import RENDEZVOUS_PORT, ConnectPath, PPPPT
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.push.decode import decode_push
+from eufy_home_security.rtc._tasks import cancel_and_wait
 from eufy_home_security.station import Station
 from eufy_home_security.storage import CACHE_SECTIONS, CACHE_VERSION, MemoryStore
 from eufy_home_security.testing import (
@@ -149,6 +152,7 @@ from eufy_home_security.testing.cloud import (
     thing_description,
 )
 from eufy_home_security.testing.locks import FakeLock
+from tests.awaited_close import WAYS, Close
 from tests.p2p.test_transport import _PunchToServer
 
 OTHER_STATION_SN = "T8030P2000054321"
@@ -4165,6 +4169,218 @@ async def test_close_is_best_effort_and_forgets_the_stations(
     )  # one failure, both run
     assert eufy.stations == {}
     assert store.data is not None  # saved despite the failure
+
+
+CLOSE_PARTS = ["refresh", "push", "station A", "station B", "unsubscribe", "save"]
+
+
+class ClosingClient:
+    """A client whose parts record their end in ``ended``; those in ``held`` wait for
+    ``release`` first, and ``entered`` says that one does."""
+
+    def __init__(self, *held: str) -> None:
+        self.ended: list[str] = []
+        self.held = held
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        parts = self
+
+        class Store(MemoryStore):
+            async def async_save(self, data: dict[str, Any]) -> None:
+                await parts.end("save")
+
+        self.eufy = EufySecurity(no_session(), SYNTHETIC.email, "pw", store=Store())
+        self.eufy._push = cast("Any", SimpleNamespace(async_stop=lambda: self.end("push")))
+        self.eufy._unsubs.append(lambda: self.ended.append("unsubscribe"))
+        for serial in ("A", "B"):
+            stop = partial(self.end, f"station {serial}")
+            self.eufy.stations[serial] = cast(
+                "Station", SimpleNamespace(serial=serial, async_close=stop)
+            )
+
+    async def end(self, part: str) -> None:
+        if part in self.held and not self.release.is_set():
+            self.entered.set()
+            await self.release.wait()
+        self.ended.append(part)
+
+    async def _refresh(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await self.end("refresh")
+
+    async def start(self) -> EufySecurity:
+        await self.eufy.cache.async_load()
+        self.eufy._cloud_state_task = asyncio.create_task(self._refresh())
+        await asyncio.sleep(0)
+        return self.eufy
+
+
+@pytest.mark.parametrize("held", ["refresh", "push", "station A", "station B", "save"])
+async def test_a_timeout_around_a_close_is_raised_once_everything_has_ended(held: str) -> None:
+    parts = ClosingClient(held)
+    eufy = await parts.start()
+
+    async def bounded() -> None:
+        async with asyncio.timeout(0.01):
+            await eufy.async_close()
+
+    closing = asyncio.create_task(bounded())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        parts.release.set()
+        with pytest.raises(TimeoutError):
+            await closing
+    assert parts.ended == CLOSE_PARTS
+    assert eufy.stations == {}
+
+
+@pytest.mark.parametrize("through", WAYS)
+@pytest.mark.parametrize("ender", ["_cloud_state_task", "_trial"])
+async def test_a_close_awaited_in_a_task_it_ends_closes_everything(
+    ender: str, through: Callable[[Close], Coroutine[Any, Any, None]]
+) -> None:
+    """The client's list refresh or country trial, as a password callable does."""
+    parts = ClosingClient()
+    eufy = await parts.start()
+    ran_on = False
+
+    async def runs() -> None:
+        nonlocal ran_on
+        await through(eufy.async_close)
+        ran_on = True
+
+    refresh = eufy._cloud_state_task
+    task = asyncio.create_task(runs())
+    setattr(eufy, ender, task)
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert done
+    assert task.cancelled()
+    assert not ran_on
+    assert parts.ended == (CLOSE_PARTS if ender == "_trial" else CLOSE_PARTS[1:])
+    assert eufy.stations == {}
+    if ender != "_trial" and refresh is not None:
+        await cancel_and_wait(refresh)  # replaced above
+
+
+async def test_a_close_goes_on_past_a_country_trial_when_every_task_is_cancelled() -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+    release = asyncio.Event()
+
+    async def trial() -> Any:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+
+    eufy._trial = asyncio.create_task(trial())
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(eufy.async_close())
+    await asyncio.sleep(0)
+    for task in asyncio.all_tasks() - {asyncio.current_task()}:
+        task.cancel()
+    async with asyncio.timeout(2):
+        await asyncio.wait({closing})
+    assert closing.cancelled()
+    assert parts.ended == CLOSE_PARTS
+
+
+async def test_a_cancelled_close_whose_save_fails_ends_cancelled(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=client_module.__name__)
+    parts = ClosingClient("station A")
+    eufy = await parts.start()
+    monkeypatch.setattr(eufy.cache, "async_save", AsyncMock(side_effect=StorageError("disk full")))
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        closing.cancel()
+        await asyncio.sleep(0)
+        parts.release.set()
+        await asyncio.wait({closing})
+    assert closing.cancelled()
+    assert "closing the client failed: StorageError('disk full')" in caplog.text
+
+
+async def test_a_close_logs_the_error_that_ended_the_refresh_and_stops_the_rest(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+
+    async def broken() -> None:
+        raise RuntimeError("a bug in the refresh")
+
+    eufy._cloud_state_task = asyncio.create_task(broken())
+    await asyncio.sleep(0)
+    await eufy.async_close()
+    assert parts.ended == CLOSE_PARTS[1:]
+    (record,) = [r for r in caplog.records if "cloud state refresh" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info
+    assert str(record.exc_info[1]) == "a bug in the refresh"
+
+
+@pytest.mark.parametrize("held", ["refresh", "push", "station A", "save"])
+async def test_a_second_close_ends_what_an_interrupted_one_left(held: str) -> None:
+    """Every task cancelled, as when the loop ends: the part under way is cut short, the
+    close goes on with the rest, and the next one ends that part."""
+    parts = ClosingClient(held)
+    eufy = await parts.start()
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+        await asyncio.wait({closing})
+        assert closing.cancelled()
+        rest = [part for part in CLOSE_PARTS if part != held]
+        assert [part for part in parts.ended if part != held] == rest
+        parts.release.set()
+        await eufy.async_close()
+    ends = [part for part in parts.ended if part != "save"]
+    if held == "refresh":  # its task is gone with the cancel
+        ends.insert(0, held)
+    assert sorted(ends) == sorted(CLOSE_PARTS[:-1])
+    assert parts.ended[-1] == "save"
+    assert eufy.stations == {}
+
+
+async def test_a_second_close_during_a_close_does_not_wait_for_the_first() -> None:
+    parts = ClosingClient("station A")
+    eufy = await parts.start()
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        await eufy.async_close()
+        assert not closing.done()
+        assert parts.ended == ["refresh", "push", "unsubscribe", "save"]
+        parts.release.set()
+        await closing
+    assert parts.ended[4:] == ["station A", "station B", "save"]
+
+
+async def test_a_close_started_inside_an_event_callback_has_begun_when_it_returns() -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+    closes: list[asyncio.Task[None]] = []
+
+    def on_event(event: Event) -> None:
+        if closes:
+            return
+        loop = asyncio.get_running_loop()
+        closes.append(asyncio.Task(eufy.async_close(), loop=loop, eager_start=True))
+        assert eufy._closed
+
+    eufy.subscribe(on_event)
+    eufy._on_push_listening(True, None)
+    async with asyncio.timeout(2):
+        await closes[0]
+    assert parts.ended == CLOSE_PARTS
 
 
 async def test_a_close_whose_save_fails_writes_nothing_later() -> None:

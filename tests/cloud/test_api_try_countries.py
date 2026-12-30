@@ -9,6 +9,7 @@ import copy
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -991,3 +992,57 @@ async def test_an_added_device_two_countries_list_names_the_first(account: Accou
     eufy = await _running(account, "EE")
     trial = await eufy.async_try_countries(["DE", "CH"])
     assert {d.device_sn: d.region for d in trial.added}[SHARED] == "eu"
+
+
+# ── a password callable that closes the client ───────────────────────────────
+
+
+@pytest.mark.parametrize("asked_by", ["refresh", "trial"])
+async def test_a_client_closed_in_its_password_callable_ends(
+    account: Account, asked_by: str
+) -> None:
+    """The user gives up at the prompt a login of the client opened."""
+    await account.set_up("EE")
+    account.doc.pop("password")
+    asked = closed = False
+
+    async def ask() -> str:
+        nonlocal asked, closed
+        asked = True
+        await eufy.async_close()
+        closed = True  # not reached in a task the close cancels
+        return SYNTHETIC.password
+
+    async def nothing(*_: Any) -> None:
+        return None
+
+    eufy = EufySecurity(
+        account.http,
+        SYNTHETIC.email,
+        ask,
+        store=account.store,
+        country=["EE"],
+        cloud_state_refresh=0.05,
+    )
+    await eufy.async_login()
+    await eufy.async_discover()
+    (served,) = eufy.stations.values()
+    ended = AsyncMock()
+    served.async_start, served.async_close = nothing, ended  # type: ignore[method-assign]
+    async with asyncio.timeout(5):
+        if asked_by == "trial":
+            with pytest.raises(NoCachedSessionError, match="the client was closed"):
+                await eufy.async_try_countries(["CH"])
+        else:
+            await eufy.async_start(push=False)
+            account.mega.answer["EE"] = "session"  # the next refresh logs in
+            task = eufy._cloud_state_task
+            assert task is not None
+            await asyncio.wait({task})
+            assert task.cancelled()
+    assert asked
+    assert not closed
+    ended.assert_awaited_once()
+    assert eufy.stations == {}
+    assert account.mega.abs == []  # no login after the close
+    assert asyncio.all_tasks() == {asyncio.current_task()}

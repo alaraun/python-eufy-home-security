@@ -267,6 +267,7 @@ from ..p2p.storage_info import (
     storage_query,
 )
 from ..recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
+from ..rtc._tasks import run_to_end
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
 from .activity import StationActivity, motion_activity_support
 from .alarms import AlarmWaits, StationAlarms
@@ -2150,23 +2151,30 @@ class Station:
     async def async_close(self) -> None:
         """End a managed alarm (no stop sent), close the session and the WebRTC live calls
         (``rtc_live``: their streams end, its signaling closes); forget the device-siren
-        states and cancel their expiry and the held garage doors' and locks' expiry."""
-        await self._managed.close()
+        states and cancel their expiry and the held garage doors' and locks' expiry. A cancel
+        of the caller does not cut it short: it is raised once the station is closed. A part
+        that fails to close is raised after the others were closed."""
+        await run_to_end(self._close(), _LOGGER, f"{self._log_name}: closing the station")
+
+    async def _close(self) -> None:
         try:
+            await self._managed.close()
             if self._rtc_live is not None and self._rtc_slot is not None:
                 await self._rtc_live.close()  # its call is on the session's login
-            await self.session.async_close()
         finally:
-            if self._rtc_live is not None:
-                await self._rtc_live.close()
-            await self._activity.close()
-            self._garage.close()
-            self._locks.close()
-            for timer in self._alarms.siren_expiry.values():
-                timer.cancel()
-            self._alarms.siren_expiry.clear()
-            self._alarms.sirens.clear()
-            self._alarms.alarm_tests.clear()
+            try:
+                await self.session.async_close()
+            finally:
+                await self._activity.close()
+                self._garage.close()
+                self._locks.close()
+                for timer in self._alarms.siren_expiry.values():
+                    timer.cancel()
+                self._alarms.siren_expiry.clear()
+                self._alarms.sirens.clear()
+                self._alarms.alarm_tests.clear()
+                if self._rtc_live is not None:
+                    await self._rtc_live.close()
 
     @property
     def connected(self) -> bool:

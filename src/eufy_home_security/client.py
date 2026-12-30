@@ -147,6 +147,7 @@ from .p2p.session import (
 )
 from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
+from .rtc._tasks import cancel_and_reap, cancel_and_wait, run_to_end
 from .rtc.config import RtcConfig, missing_inputs
 from .station import (
     RemoteStation,
@@ -2578,30 +2579,38 @@ class EufySecurity:
         """Stop everything and persist the cache.
 
         Best effort: one part failing to stop is logged and does not keep the rest
-        running, and the cache is saved regardless.
+        running, and the cache is saved regardless. A cancel of the caller (an
+        ``asyncio.timeout`` around the call) does not cut it short: it is raised once
+        everything has ended.
         """
+        await run_to_end(self._close(), _LOGGER, "closing the client")
+
+    async def _close(self) -> None:
+        """The close, in a task of its own. A cancel reaches it only when every task is
+        cancelled (the loop ends): the part under way is then left to the next close."""
         try:
             self._closed = True
             if self._trial is not None:
                 # Its login must not write to the store after this client's last save.
-                self._trial.cancel()
-                await asyncio.wait([self._trial])
+                trial = partial(cancel_and_reap, [self._trial], _LOGGER, "the country trial")
+                await _ended("end the country trial", trial)
             self.use_mqtt(None)
             self._listed_locks.close()
             self._lock_online.clear()
             if self._cloud_state_task is not None:
                 task, self._cloud_state_task = self._cloud_state_task, None
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _ended("stop the cloud state refresh", partial(cancel_and_wait, task))
             if self._push is not None:
                 push, self._push = self._push, None
-                await _best_effort("stop the push listener", push.async_stop)
+                if not await _ended("stop the push listener", push.async_stop):
+                    self._push = push
             self._on_push_listening(False, None)
             stations = list(self.stations.values())
             self.stations.clear()
             for station in stations:
-                await _best_effort(f"close {redact_serial(station.serial)}", station.async_close)
+                what = f"close {redact_serial(station.serial)}"
+                if not await _ended(what, station.async_close):
+                    self.stations[station.serial] = station
             if self._claims is not None:
                 self._claims.release(self.cache.account)
             unsubs = list(self._unsubs)
@@ -3556,6 +3565,16 @@ async def _best_effort(what: str, stop: Callable[[], Awaitable[None]]) -> None:
         await stop()
     except Exception:
         _LOGGER.warning("could not %s", what, exc_info=True)
+
+
+async def _ended(what: str, stop: Callable[[], Awaitable[None]]) -> bool:
+    """:func:`_best_effort`, and whether ``stop`` ended: False when a cancel cut it short."""
+    try:
+        await _best_effort(what, stop)
+    except asyncio.CancelledError:
+        _LOGGER.debug("could not %s: cancelled", what)
+        return False
+    return True
 
 
 def _log_undisplayable(source: PushPictureSource, data: bytes) -> None:
