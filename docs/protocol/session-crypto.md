@@ -353,7 +353,8 @@ events, the arm result and read-back, and the siren confirmation.
 
 A frame that does not decode (a body that is not whole AES blocks, not a JSON object, a
 GCM tag that fails, a tag that names no key the session holds) is dropped and counted in
-`SessionStats.dropped_undecodable`.
+`SessionStats.dropped_undecodable`. So is a frame whose reading raises, logged as an error
+once per 5 minutes and frame type; the frames behind it in the same chunk are still read.
 
 **Security.** The static key is derived from the serial and DID alone (above), both of
 which are visible to anyone on the LAN. State in clear or under the static key therefore

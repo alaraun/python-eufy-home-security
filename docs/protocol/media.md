@@ -900,7 +900,9 @@ Where the library differs from the app, it does so to keep every delivered frame
 - A part whose frame already went out (audio records filled the hold first) is dropped
   (shape outcome `part_dropped`, counted in `media_pframes_without_start_code`) and video
   skips to the next keyframe (`media_frames_skipped_for_keyframe`), so no delivered frame
-  lacks a start code. A part that arrives while video waits for a keyframe is skipped
+  lacks a start code. A part that makes its frame larger than 8 MiB is dropped the same
+  way, with the frame (`MEDIA_PICTURE_BYTES`, the library's own bound; a WARNING once per
+  5 minutes). A part that arrives while video waits for a keyframe is skipped
   with it and counted only in `media_frames_skipped_for_keyframe`.
 
 Expected on HomeBase 2 cameras, whose diagnostics show keyframe-flagged records without a

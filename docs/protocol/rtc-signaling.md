@@ -1532,7 +1532,9 @@ supervisor) is the same as over P2P; only the link differs:
   turns the connection's commands clear and is taken unauthenticated, until a sealed
   frame authenticates (the eufy app goes by the firmware alone). A frame that does not
   decode or open, bytes that start no frame (once per message) and a frame given up
-  unfinished are counted (`SessionStats.dropped_undecodable`) and dropped; any other
+  unfinished are counted (`SessionStats.dropped_undecodable`) and dropped, as is one whose
+  reading raises (logged as an error, once per 5 minutes and frame type; the connection and
+  the frames behind it go on); any other
   message type is ignored. An acknowledgement whose body has the length of the last sealed
   command of its frame type and starts with that command's GCM tag is the command as it
   was sent, which no station acted on: the link counts it (`commands_returned_unopened` in

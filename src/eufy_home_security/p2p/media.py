@@ -340,8 +340,8 @@ class MediaRecordShape:
     ``"undecodable"``, ``"error"``, ``"other_camera"``, ``"no_nal"`` (no NAL unit left
     once the empty ones are removed), ``"continuation"`` (no start code: the rest of the
     frame before it, joined to it), ``"part_dropped"`` (no start code and no frame to
-    join) or ``"key_pending"`` (held while the key of an end-to-end encrypted recording is
-    fetched)."""
+    join, or the frame grew too large with it and was dropped) or ``"key_pending"`` (held
+    while the key of an end-to-end encrypted recording is fetched)."""
     probe: str = ""
     """For a keyframe that did not decrypt to Annex-B: the body layouts that do start
     with a start code (:func:`keyframe_layout_probe`)."""

@@ -4030,6 +4030,91 @@ async def test_a_part_with_no_frame_to_join_is_dropped_and_video_waits_for_a_key
     ]
 
 
+def _clear_part(size: int) -> bytes:
+    """A record without a start code."""
+    return video_record(b"\x55" * size, keyframe=False)
+
+
+@pytest.mark.parametrize("held", ["keyframe", "pframe"])
+async def test_a_picture_whose_parts_pass_the_bound_is_dropped_and_video_waits_for_a_keyframe(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", 4000)
+    session, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    pframe = video_record(MEDIA_PFRAME, keyframe=False)
+    begun = MEDIA_KEYFRAME if held == "keyframe" else MEDIA_PFRAME
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    if held == "pframe":
+        stream._feed(FrameType.VIDEO_FRAME, pframe)
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part((4000 - len(begun)) // 2))
+    stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO))
+    assert stream._held is not None
+    stream._feed(FrameType.VIDEO_FRAME, _clear_part(2))  # one byte or two too many
+    assert not stream._held_parts
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part(3000))
+    stream._feed(FrameType.VIDEO_FRAME, pframe)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    stream._end()
+    early = [] if held == "keyframe" else [MEDIA_KEYFRAME]
+    assert [f.data async for f in stream] == [*early, MEDIA_AUDIO, MEDIA_KEYFRAME]
+    assert (stream.dropped, stream.skipped) == (0, 4)  # the picture, two parts, the P-frame
+    outcomes = [s.outcome for s in session.stats().media_first_records]
+    assert outcomes[-5:] == ["part_dropped", *["waiting_keyframe"] * 3, "keyframe"]
+
+
+async def test_pictures_too_large_are_logged_once(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", 4000)
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, key)
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part(4000))
+        assert stream._held is None
+    assert sum("a picture of more than 4000 bytes" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    ("bound", "size", "parts"),
+    [
+        (4000, 4000, 3),  # just the bound
+        (None, 600_000, 40),  # larger than any keyframe measured, at the real bound
+    ],
+)
+async def test_a_picture_in_parts_within_the_bound_is_delivered_whole(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, bound: int | None, size: int, parts: int
+) -> None:
+    if bound is not None:
+        monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", bound)
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    rest = b"\x55" * (size - len(MEDIA_KEYFRAME))
+    step = -(-len(rest) // parts)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    for at in range(0, len(rest), step):
+        record = video_record(rest[at : at + step], keyframe=False)
+        stream._feed(FrameType.VIDEO_FRAME, record)
+    stream._end()
+    (frame,) = [f async for f in stream]
+    assert type(frame.data) is bytes
+    assert frame.data == MEDIA_KEYFRAME + rest
+    assert stream.skipped == 0
+
+
+async def test_closing_a_stream_lets_go_of_the_held_parts(station: FakeStation) -> None:
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    stream._feed(FrameType.VIDEO_FRAME, _clear_part(100))
+    assert stream._held_parts
+    await stream.aclose()
+    assert stream._held_parts == []
+
+
 async def test_a_part_after_lost_video_is_not_joined(station: FakeStation) -> None:
     """After a video record that did not decode, a part may be that record's rest: it is
     not joined, and the held frame goes out as it was."""
