@@ -73,7 +73,7 @@ from ..exceptions import (
     _PasswordUnsentError,
 )
 from ..p2p._json import parse_json
-from ..storage import INSTALL_IDS_KEY, SessionCache
+from ..storage import INSTALL_IDS_KEY, SessionCache, password_among, with_password
 from . import arming, const, crypto
 from ._redirects import async_request
 from .arming import ArmingGroupList, ArmingGroupLog, ArmingGroupMember
@@ -462,6 +462,9 @@ when (``at``) and the extra countries given then (``countries``). A country not 
 (:meth:`EufyCloudApi._countries_waiting`) also has its ``reason``, a :class:`CountryRefusal`,
 and, when the library asks again by itself, from when on (``until``)."""
 _REASON_KEY: Final = "reason"
+_REFUSED_PASSWORDS_KEY: Final = "refused_passwords"
+"""``cloud.refused_passwords``: per ``<region>:<country>`` of a waiting country, the slow salted
+hashes (:func:`~..storage.with_password`) of the passwords eufy refused there."""
 
 _CHALLENGES_KEY: Final = "challenges"
 """``cloud.challenges``: each scope with an unanswered login challenge, and the
@@ -1063,7 +1066,11 @@ class EufyCloudApi:
             for region in self._login_order(pending):
                 try:
                     await self._do_login(
-                        region, verify_code=None, captcha_id=None, captcha_answer=None
+                        region,
+                        verify_code=None,
+                        captcha_id=None,
+                        captcha_answer=None,
+                        asked=scope is not None,
                     )
                 except _ScopeRefusedError:
                     if scope is not None:
@@ -1810,6 +1817,7 @@ class EufyCloudApi:
                             captcha_answer=answer.captcha_answer,
                             login_id=answer.login_id,
                             interactive=bool(raising),
+                            asked=EufySecurityError in raising,
                         )
                     except EufySecurityError as err:
                         await self._note_country_refusal(scope, err)
@@ -1852,6 +1860,16 @@ class EufyCloudApi:
                 _LOGGER.info("%s device list not answered (%s); asked again later", scope, err)
             return None
         return None
+
+    async def _raise_if_refused_there(self, scope: str, password: str) -> None:
+        """Refuse a login to ``scope`` with a ``password`` eufy refused there while it waited."""
+        held = self._refused_passwords(scope)
+        if held != "" and await asyncio.to_thread(password_among, held, password):
+            raise _CredentialsRejectedError("eufy refused this password there before", code=0)
+
+    def _refused_passwords(self, scope: str) -> str:
+        entries = self._cache.section("cloud").get(_REFUSED_PASSWORDS_KEY)
+        return str(entries.get(scope) or "") if isinstance(entries, dict) else ""
 
     async def _take_countries(self) -> None:
         """Put the countries asked for in use when each waiting one was served, in one save:
@@ -2339,6 +2357,7 @@ class EufyCloudApi:
         password: str | None = None,
         fallback: bool = True,
         interactive: bool = True,
+        asked: bool = False,
     ) -> None:
         """:meth:`_log_in`, with a session-expired answer to any of its requests as
         :class:`LoginRefusedError`; without a cached session, the wait until the
@@ -2353,6 +2372,7 @@ class EufyCloudApi:
                 password=password,
                 fallback=fallback,
                 interactive=interactive,
+                asked=asked,
             )
         except _SessionExpiredError as err:
             if not self._usable_session_cached(region):
@@ -2373,6 +2393,7 @@ class EufyCloudApi:
         password: str | None,
         fallback: bool,
         interactive: bool,
+        asked: bool,
     ) -> None:
         """One password login to ``region`` (``password`` overrides every source).
 
@@ -2401,13 +2422,18 @@ class EufyCloudApi:
         Every login, the answer included, first sends the account check
         (:meth:`_check_account`), whose answer decides whether the password or its
         SHA-256 is wrapped and whose refusal stops the login.
+        Without ``asked``, a given ``password`` or :attr:`by_user` nobody asked for the login:
+        a password eufy refused there while the country waited is not sent.
         Callers hold ``_login_lock``.
         """
         self._raise_if_refused(None if password else self._password)
         self._raise_if_held_off(login=True, region=region)
+        asked = asked or self.by_user or bool(password)
         password, source = (
             (password, "reauthenticating") if password else await self._login_password()
         )
+        if not asked:
+            await self._raise_if_refused_there(region, password)
         await self._resolve_login_country()
         self._raise_unless_login_scope(region)
         wanted = self.login_ab(region)
@@ -2831,8 +2857,8 @@ class EufyCloudApi:
         login and raises :class:`LoginVerificationError`, the password kept. Else a
         credential rejection (not an expired session) forgets the cached password, and one
         that names the password ``sent`` is remembered, so that the library does not send it
-        again by itself; neither when a waiting country's login met it: the countries in use
-        log in with it.
+        again by itself. When a waiting country's login met it, the password is kept, as the
+        countries in use log in with it, and remembered for that country only.
         """
         if answering:
             # The challenge's login accepted this password: the answer failed, not it.
@@ -2847,14 +2873,24 @@ class EufyCloudApi:
                 code=getattr(err, "code", 0),
                 region=region,
             ) from err
-        if not isinstance(err, AuthenticationError) or region in self._waiting_scopes():
+        if not isinstance(err, AuthenticationError):
+            return
+        named = sent and getattr(err, "code", None) in const.PASSWORD_REFUSED_CODES
+        if region in self._waiting_scopes():
+            if named and region not in self._trying:  # a try changes no later start
+                held = await asyncio.to_thread(
+                    with_password, self._refused_passwords(region), password
+                )
+                cloud = self._cache.section("cloud")
+                cloud.setdefault(_REFUSED_PASSWORDS_KEY, {})[region] = held
+                await self._cache.async_save()
             return
         if not isinstance(err, _SessionExpiredError):
             # Never sent again unattended: each failure counts toward the account lock.
             if self._cache.password == password:
                 _LOGGER.warning("the cloud rejected the cached password; forgetting it")
                 self._cache.drop_password()
-            if sent and getattr(err, "code", None) in const.PASSWORD_REFUSED_CODES:
+            if named:
                 await self._cache.async_refuse_password(password)
             await self._cache.async_save()
 
@@ -2941,7 +2977,7 @@ class EufyCloudApi:
         _code, _resp, data = answer
         if self._challenge_region == region:
             self._challenge_region = None
-        for key in (_CHALLENGES_KEY, _PENDING_KEY, _REFUSED_KEY):
+        for key in (_CHALLENGES_KEY, _PENDING_KEY, _REFUSED_KEY, _REFUSED_PASSWORDS_KEY):
             if isinstance(entries := self._cache.section("cloud").get(key), dict):
                 entries.pop(region, None)
         self._store_session(

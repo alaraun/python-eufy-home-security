@@ -187,6 +187,7 @@ provides where it lives.
 | `cloud.extra_countries` | the home region of each extra country, and of each changed login country | when a login or a device list first needs a country not looked up |
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
 | `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then); also each changed country not in use yet, with its `reason` and, when the library asks again by itself, from when on (`until`) | on that refusal; cleared by a rescan (a changed country's only when it can help), a later login there, or a change of the countries |
+| `cloud.refused_passwords` | per scope of a country not in use, a random salt and a slow hash (PBKDF2) of each password eufy named wrong there; never the password | when eufy refuses the password at a login there, one of `async_try_countries` left out; cleared by the next successful login there |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
 | `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
@@ -484,18 +485,20 @@ served, by its code, as a `CountryStatus`:
 | `refusal` | a `CountryRefusal`: `login` (eufy refuses the login), `password` (eufy refuses the account's e-mail or password for this country; the stored password is kept and can be right), `session` (the login passed, its session is refused), `verify_code` or `captcha` (a question nobody answered; nothing was e-mailed), `no_cluster` (eufy does not know the country); None: not tried yet (no network, a hold-off, a spent login budget) |
 | `next_login_in` | seconds until the library may try again by itself, None when it does not |
 
-Read it after each setup and each `DeviceListFetched`, and show one notice per account while
-it is not empty: name the country, say that the countries before it stay in use, and give the
+Read it after each setup and each `DeviceListFetched`, and show one notice per account while it
+is not empty: name the country, say that the countries before it stay in use, and give the
 reason. For `verify_code` and `captcha` offer a sign-in with that `scope` and ask for the code
-there. For `password` say that eufy refused the password for this country, not that the password
-is wrong, and offer `async_reauthenticate(password, scope=…)`: a right one puts the country in
-use, a refused one changes nothing. For the others offer the country choice, and say when the
-library tries again. Sign in
-on the entry's own client, or unload the entry first: a loaded client writes its own copy of
-the store when it closes, and the session of a second client beside it is lost, the code used.
-Reload the entry after a sign-in: a changed login country gives every station another
-`CloudDevice.region`. Remove the notice when the mapping is empty. Going back to the countries
-before costs no login while eufy still accepts their sessions.
+there. For `password` say that eufy refused the password for this country, not that the
+password is wrong, and offer `async_reauthenticate(password, scope=…)`: a right one puts the
+country in use, a refused one leaves everything as it is. The library sends no password there
+again by itself that this country named wrong, whatever changes in the list of countries; after
+a login elsewhere with another password it tries that one there once. For the others offer the
+country choice, and say when the library tries again. Sign in on the entry's own client, or
+unload the entry first: a loaded client writes its own copy of the store when it closes, and
+the session of a second client beside it is lost, the code used. Reload the entry after a
+sign-in: a changed login country gives every station another `CloudDevice.region`. Remove the
+notice when the mapping is empty. Going back to the countries before costs no login while eufy
+still accepts their sessions.
 
 An extra country already in use can be in the mapping too, when the change needs its session
 renewed (it becomes the login country, say): its devices stay listed as they were listed last.
@@ -5255,7 +5258,11 @@ it for every later login (an expired session, a cache layout change), so
 - **What a user does sends it again:** `async_reauthenticate(password)`,
   `async_login(force=True)` and the answer to a challenge always send the password, a
   rejected one too (it may have been changed back). Another password is always sent, and
-  a successful login forgets the rejected ones. `async_forget_account` does too.
+  a successful login forgets the rejected ones. `async_forget_account` does too. What a
+  waiting country rejected is also sent there by `async_login(scope=…)` and
+  `async_try_countries`, and forgotten only by a successful login there. An extra country in
+  use that refused the password raises `AuthenticationError` at each start: sign in with its
+  `scope`, or take it off.
 - A password that only a country not in use rejects, one that waits
   (`CountryRefusal.PASSWORD`) or that `async_try_countries` tries, does not count as
   rejected: it can be right for the countries in use. Nor does a refusal that is about

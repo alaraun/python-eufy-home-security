@@ -534,18 +534,17 @@ class SessionCache:
     def password_refused(self, password: object) -> bool:
         """Whether ``password`` is a string eufy refused, with none accepted since. Slow for one
         not hashed in this process yet: ask in a thread first."""
-        salt, *refused = str(self._doc.get("refused_passwords") or "").split("$")
-        if not refused or not isinstance(password, str) or password in ("", self.password):
+        if not isinstance(password, str) or password in ("", self.password):
             return False
-        return _hash(password, salt + self.countries_asked) in refused
+        held = str(self._doc.get("refused_passwords") or "")
+        return password_among(held, password, self.countries_asked)
 
     async def async_refuse_password(self, password: str) -> None:
         """Remember that eufy refused ``password``, by a slow salted hash."""
-        held = str(self._doc.get("refused_passwords") or secrets.token_hex(16))
-        salt = held.split("$", 1)[0] + self.countries_asked
-        digest = await asyncio.to_thread(_hash, password, salt)
-        if digest not in held:
-            self._doc["refused_passwords"] = f"{held}${digest}"
+        held = str(self._doc.get("refused_passwords") or "")
+        self._doc["refused_passwords"] = await asyncio.to_thread(
+            with_password, held, password, self.countries_asked
+        )
         await asyncio.to_thread(self.password_refused, self.given_password)
 
     # ── subsystem sections ───────────────────────────────────────────────────
@@ -1195,6 +1194,21 @@ def _subsection(parent: dict[str, Any], name: str) -> dict[str, Any]:
     if not isinstance(sec, dict):
         sec = parent[name] = {}
     return sec
+
+
+def with_password(held: str, password: str, context: str = "") -> str:
+    """``held`` (``<salt>$<hash>$…``, empty at first) with ``password``'s slow salted hash in
+    ``context``. Run it in a thread."""
+    held = held or secrets.token_hex(16)
+    digest = _hash(password, held.split("$", 1)[0] + context)
+    return held if digest in held else f"{held}${digest}"
+
+
+def password_among(held: str, password: str, context: str = "") -> bool:
+    """Whether :func:`with_password` put ``password`` into ``held`` in ``context``. Run it in a
+    thread."""
+    salt, *hashes = held.split("$")
+    return bool(hashes) and _hash(password, salt + context) in hashes
 
 
 @lru_cache(maxsize=16)
