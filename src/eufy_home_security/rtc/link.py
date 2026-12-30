@@ -11,10 +11,10 @@ parameters and events work as over P2P: a COMMAND frame (the station's acknowled
 a command, never read as JSON or state) as it came, never decrypted; a NOTIFY frame opened
 when its header marks it sealed.
 
-Whether commands are sealed is decided by the station's firmware until its first NOTIFY
-frame (:func:`~.config.commands_encrypted`), then as that frame was. Once a frame
-authenticated under the media key, sealing stays on for the link, across reconnects, and a
-clear NOTIFY frame is dropped. A command without a body is
+Whether commands are sealed is decided by the station's firmware
+(:func:`~.config.commands_encrypted`), never by a clear frame. Once a frame authenticated
+under the media key, commands are sealed whatever the firmware says, for the link and
+across reconnects, and a clear NOTIFY frame is dropped. A command without a body is
 sent clear. The link carries no media and not the RTCP route (commands carried on the media
 call): a camera's live view has a live call of its own on the session's login
 (:class:`~.station_live.StationLiveOpener`). Declared (eufy app); parameters and storage
@@ -419,10 +419,9 @@ class RtcLink:
         route: CommandRoute = CommandRoute.DATA,
     ) -> int:
         """Send ``plaintext`` as an XZYH frame on the data channel (subheader
-        ``01 00 <dev_type> 00 <flag> 00``), sealed as the station's NOTIFY frames on this
-        connection are, before the first one by its firmware
-        (:func:`~.config.commands_encrypted`), and never with an empty body; returns the KCP
-        token for :meth:`acked`. Raises :class:`~..exceptions.UnsupportedError` for the RTCP route
+        ``01 00 <dev_type> 00 <flag> 00``), sealed when the station's firmware says so
+        (:func:`~.config.commands_encrypted`) or one of its frames authenticated, and never
+        with an empty body; returns the KCP token for :meth:`acked`. Raises :class:`~..exceptions.UnsupportedError` for the RTCP route
         (it rides the media call) and an oversized frame,
         :class:`~..exceptions.StationUnreachableError` without a connection and
         :class:`~..exceptions.ProtocolError` for a command to be sealed under an empty call
@@ -514,9 +513,9 @@ class RtcLink:
 
     def _seals(self, conn: _Connection) -> bool:
         """Whether a command with a body is sealed on ``conn`` now."""
-        if conn.sealed is not None:
-            return conn.sealed
-        return commands_encrypted(self._config.station_sn[:5], self._firmware())
+        return bool(conn.sealed) or commands_encrypted(
+            self._config.station_sn[:5], self._firmware()
+        )
 
     def acked(self, indices: Sequence[int], channel: int = 0) -> bool:
         """Whether KCP delivered any of the sends ``indices`` on this connection."""
@@ -621,9 +620,9 @@ class RtcLink:
 
     def _open_notify(self, conn: _Connection, raw: Frame) -> Frame:
         """A NOTIFY frame with its plaintext: a sealed one opened (GCM-tagged, the tag
-        authenticated it), a clear one as it came (nothing authenticates it). The first
-        one decides whether commands are sealed; once one authenticated, sealing stays
-        on and a clear frame raises :class:`~..exceptions.ProtocolError`."""
+        authenticated it), a clear one as it came (nothing authenticates it). Once one
+        authenticated, commands are sealed and a clear frame raises
+        :class:`~..exceptions.ProtocolError`."""
         if raw.cipher == VERSION_GCM:
             plain = conn.cipher.decrypt_notification(raw.payload)
             if conn.sealed is not True:
@@ -639,9 +638,10 @@ class RtcLink:
     def _decided(self, conn: _Connection, *, sealed: bool) -> None:
         conn.sealed = sealed
         _LOGGER.debug(
-            "%s: the station's frames are %s; commands follow",
+            "%s: the station's frames are %s, commands go %s",
             self._log_name,
             "sealed" if sealed else "clear",
+            "sealed" if self._seals(conn) else "clear",
         )
 
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:

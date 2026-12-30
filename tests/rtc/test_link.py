@@ -802,6 +802,7 @@ async def test_a_clear_station_gets_clear_commands(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
+                firmware=lambda: CLEAR_FIRMWARE,
             ),
         )
         try:
@@ -812,7 +813,7 @@ async def test_a_clear_station_gets_clear_commands(
             await session.async_close()
     finally:
         await clear.close()
-    assert clear.refused == []  # the query went in clear, as the station's dump came
+    assert clear.refused == []  # the query went in clear, as its firmware says
     assert dump.devices[255][1216] == "Home Base"
     assert session.state_authenticated is False  # nothing authenticates a clear frame
 
@@ -881,6 +882,7 @@ async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
+                firmware=lambda: CLEAR_FIRMWARE,
             ),
         )
         try:
@@ -1500,19 +1502,40 @@ def _forged_clear_notify() -> bytes:
     return encode_frame(FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1}', bytes([1, 0, 0xFF, 0, 0, 0]))
 
 
-async def test_a_forged_clear_first_frame_does_not_keep_sealing_off(
-    fake: FakeRtcStation, make: Callable[..., StationSession]
+@pytest.mark.parametrize("sealed_dump_follows", [False, True])
+async def test_a_clear_first_frame_does_not_turn_sealing_off(
+    fake: FakeRtcStation, make: Callable[..., StationSession], sealed_dump_follows: bool
 ) -> None:
+    """The station's firmware decides, as in the eufy app; not what a frame looks like."""
     fake.station.params[255][1224] = "1"
     fake.unasked = [(DataMsgType.NOTIFY, _forged_clear_notify())]
-    fake.dump_on_connect = True  # the station's sealed dump follows the forged frame
+    fake.dump_on_connect = sealed_dump_follows
     session = make()
     await session.async_connect()
-    await _wait_until(lambda: (255, 1224) in session.params)
+    conn = _link(session)._conn
+    assert conn is not None
+    await _wait_until(lambda: conn.sealed is sealed_dump_follows)
 
     dump = await session.async_get_params(timeout=3.0)  # sealed: the fixture checks
 
     assert dump.devices[255][1224] == "1"
+
+
+@pytest.mark.parametrize("firmware", [SEALING_FIRMWARE, CLEAR_FIRMWARE])
+async def test_the_log_names_how_the_station_sends_and_how_commands_go(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    caplog: pytest.LogCaptureFixture,
+    firmware: int,
+) -> None:
+    """A station that sends clear where its firmware says commands are sealed is seen there."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.link")
+    fake.unasked = [(DataMsgType.NOTIFY, _forged_clear_notify())]
+    session = make(firmware=firmware)
+    await session.async_connect()
+    commands = "sealed" if firmware == SEALING_FIRMWARE else "clear"
+    line = f"the station's frames are clear, commands go {commands}"
+    await _wait_until(lambda: line in caplog.text)
 
 
 @pytest.mark.usefixtures("fast_reconnect")
