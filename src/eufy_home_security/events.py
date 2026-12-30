@@ -2052,8 +2052,9 @@ class AlarmTracker:
     :class:`~.client.EufySecurity` holds one for the account:
 
     * :meth:`report` takes an :class:`AlarmChanged` from a station session (the
-      station's own frames, authenticated): applied at once, stamped with the host
-      clock;
+      station's alarm frames, taken under any encryption: one in clear or under the
+      static key proves nothing about its origin): applied at once, stamped with the
+      host clock;
     * :meth:`push` turns an ALARM push into an :class:`AlarmChanged`, or None. A push
       that is unauthenticated, older than :data:`ALARM_PUSH_MAX_AGE_SECONDS`, or older
       than the station's last transition (a late trigger after the alarm ended) is

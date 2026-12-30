@@ -1154,11 +1154,21 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
 - The station sends **no** arming push (msg_type 9) over P2P [verified]; the
   library's P2P arming-push path is dormant.
 
-**Which events to trust.** Anyone on the LAN can derive a station's static key, so a
-frame under it (ECB), or in clear, is forgeable. The library takes guard-mode reports,
-parameter dumps and alarm frames under any encryption, as the eufy app does, so
-`GuardModeChanged`, `AlarmChanged`, `ParamChanged` and `StationState` (and an arm's or
-siren's confirmation) can come from such a frame; `stats().state_authenticated` says
+**Which events to trust.** Anyone on the LAN can derive a station's static key, so a frame
+under it (ECB), or in clear, is forgeable. The library takes guard-mode reports, parameter
+dumps and notifies, alarm, alarm-delay and siren frames and a lock's status reports under
+any encryption, as the eufy app does; also a camera's zoom reports and the answers to its
+own preset and storage reads. So `GuardModeChanged`, `AlarmChanged`, `AlarmDelayChanged`,
+`DeviceAlarmChanged`, `LockStateChanged`, `GarageDoorChanged`, `ZoomChanged`,
+`PresetsChanged`, `StorageChanged` and `ParamChanged` can come from such a frame, and with
+them all that is built from the station's parameters: `StationStateChanged`,
+`StationConfigChanged`, `MotionActivity`, `DetectedEventsCounted` and
+`RecordedEventsCounted`. `DeviceOnlineChanged` with `source` `PUSH` can come from a local
+push that is not authenticated. So can the confirmation of an arm, a siren, a lock command
+or a door command. None of these events says which key it came under. A `LockStateChanged`
+or `GarageDoorChanged` with `source` `CLOUD` is the device list's (TLS); a lock's `PUSH`
+and `LOCK` can be either (a push from the cloud or the station, a report over MQTT or the
+station), and `COMMAND` is this client's own command. `stats().state_authenticated` says
 whether the station's state has come under a key only the session holds (see
 `docs/protocol/session-crypto.md`). `SecurityEvent` delivers every camera push and says
 where it came from:
@@ -4940,7 +4950,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `StationUnreachableError`, `DeviceTimeoutError` | `raise UpdateFailed` — the session's own supervisor is already reconnecting. A reply wait moves its deadline out by the time something else held the event loop (another integration's blocking setup at HA start; up to `p2p.session.LOOP_STALL_MAX`, 30 s), so a held loop alone does not raise `DeviceTimeoutError` |
 | `DeviceBusyError` (a `CommunicationError`, raised while an image capture holds the camera: by another capture, a default-preset write or a pan/tilt step; and for a garage door command while another one waits for its door) | not an outage: from a button or service action, `raise HomeAssistantError` ("capture in progress", "the door is still moving"); never `UpdateFailed` |
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
-| `CurrentValueUnknownError` (a `CommandNotAppliedError`) | nothing was sent: the write changes one part of a value (a bit of a mask, one entry of a list, one device of a mode table) and the device or the station did not report the current value, or reported one that does not read. `raise HomeAssistantError` ("the current setting of … is not known, so nothing was sent; check that the device is online and try again"), never "took the change but did not apply it". Catch it before `CommandNotAppliedError` |
+| `CurrentValueUnknownError` (a `CommandNotAppliedError`) | nothing was sent: the write changes one part of a value (a bit of a mask, one entry of a list, one device of a mode table) and the device or the station did not report the current value, or reported one that is none of the setting's. `raise HomeAssistantError` ("the current setting of … is not known, so nothing was sent; check that the device is online and try again"), never "took the change but did not apply it". Catch it before `CommandNotAppliedError` |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open or opening (not closing, nor an open that was cancelled or failed) on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
