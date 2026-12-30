@@ -36,7 +36,7 @@ import os
 import random
 import struct
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Any, Final
 
@@ -365,7 +365,7 @@ class ContactBody:
     contact id in it. A LOGIN can carry it with the identity sealed under a saved session
     key; the client sends none, since the server refuses every CALL after such a login."""
 
-    contact_id: str
+    contact_id: str = field(repr=False)
     data: bytes = b""
 
     def encode(self) -> bytes:

@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import Final, Protocol
 
+from .._logging import redact_serial
 from ..devices.model_settings import declares_motion_test
 from ..devices.support import Evidence, Support
-from ..exceptions import CommandNotAppliedError, UnsupportedError
+from ..exceptions import CommandNotAppliedError, DeviceTimeoutError, UnsupportedError
 from ..p2p.param_notify import CMD_MOTION_SENSOR_WORK_MODE
 from ..p2p.session import CommandOutcome, StationSession
 from ..p2p.session.param_state import ParamOrigin
@@ -88,8 +89,10 @@ class StationMotionSensor:
         a fresh matching 1612 notification on the addressed channel
         (reported on T8910 only).
         The timeout covers sending and confirmation together after acquiring
-        the motion-sensor operation lock. Neither guard mode nor React to
-        motion is a prerequisite.
+        the motion-sensor operation lock: running out before the command went out raises
+        :class:`DeviceTimeoutError`, after it :class:`CommandNotAppliedError`. A sensor on a
+        channel the exit's scalar cannot carry raises :class:`DeviceChannelError`. Neither
+        guard mode nor React to motion is a prerequisite.
         """
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a bool")
@@ -154,6 +157,14 @@ class StationMotionSensor:
                             )
                         await confirmed
                 except TimeoutError as err:
+                    if not accepting_reports:  # nothing went out
+                        if isinstance(err, DeviceTimeoutError):
+                            raise
+                        raise DeviceTimeoutError(
+                            f"{redact_serial(device_sn)}: the walk-test command was not sent "
+                            f"within {timeout:g} s",
+                            device_sn=device_sn,
+                        ) from err
                     raise CommandNotAppliedError(
                         command,
                         "no fresh walk-test mode confirmation",

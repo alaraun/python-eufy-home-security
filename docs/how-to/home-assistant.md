@@ -1154,11 +1154,21 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
 - The station sends **no** arming push (msg_type 9) over P2P [verified]; the
   library's P2P arming-push path is dormant.
 
-**Which events to trust.** Anyone on the LAN can derive a station's static key, so a
-frame under it (ECB), or in clear, is forgeable. The library takes guard-mode reports,
-parameter dumps and alarm frames under any encryption, as the eufy app does, so
-`GuardModeChanged`, `AlarmChanged`, `ParamChanged` and `StationState` (and an arm's or
-siren's confirmation) can come from such a frame; `stats().state_authenticated` says
+**Which events to trust.** Anyone on the LAN can derive a station's static key, so a frame
+under it (ECB), or in clear, is forgeable. The library takes guard-mode reports, parameter
+dumps and notifies, alarm, alarm-delay and siren frames and a lock's status reports under
+any encryption, as the eufy app does; also a camera's zoom reports and the answers to its
+own preset and storage reads. So `GuardModeChanged`, `AlarmChanged`, `AlarmDelayChanged`,
+`DeviceAlarmChanged`, `LockStateChanged`, `GarageDoorChanged`, `ZoomChanged`,
+`PresetsChanged`, `StorageChanged` and `ParamChanged` can come from such a frame, and with
+them all that is built from the station's parameters: `StationStateChanged`,
+`StationConfigChanged`, `MotionActivity`, `DetectedEventsCounted` and
+`RecordedEventsCounted`. `DeviceOnlineChanged` with `source` `PUSH` can come from a local
+push that is not authenticated. So can the confirmation of an arm, a siren, a lock command
+or a door command. None of these events says which key it came under. A `LockStateChanged`
+or `GarageDoorChanged` with `source` `CLOUD` is the device list's (TLS); a lock's `PUSH`
+and `LOCK` can be either (a push from the cloud or the station, a report over MQTT or the
+station), and `COMMAND` is this client's own command. `stats().state_authenticated` says
 whether the station's state has come under a key only the session holds (see
 `docs/protocol/session-crypto.md`). `SecurityEvent` delivers every camera push and says
 where it came from:
@@ -1525,7 +1535,8 @@ A closed session (`async_close`) never reconnects on its own — build a new
   it on the path the setting's codec names (an ECB scalar, a 1350 or 1700 sub-command, or
   a command of its own id) and returns the `CommandOutcome`: `APPLIED` when the station
   answered, `DELIVERED` when it only acknowledged. A rejection raises a typed
-  `CommandError` (`CommandRejectedError`, `CommandNotAppliedError`): map it to your
+  `CommandError` (`CommandRejectedError`, `CommandNotAppliedError`; its subclass
+  `CurrentValueUnknownError` when nothing was sent): map it to your
   write-failed error, and `AccountRejectedError` (code −104) to the account hint of the
   errors table ([§ Errors map to HA control flow](#errors-map-to-ha-control-flow)). A
   setting the library does not write raises `UnsupportedError` with its `note`.
@@ -1540,9 +1551,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
   one number (T8203, T8210, T8210C, T8213, T8220, T8221, T8222). Write each like any other
   setting: the library keeps the others' part and, for these only, reads the value back for
   up to 5 s, so the call returns when the doorbell reports the change and the state then
-  holds it for all of them. `CommandNotAppliedError` also says that the current number could
-  not be read or is not one of theirs (nothing sent), or that the station accepted the
-  change but the doorbell does not show it. A doorbell that never reports the number
+  holds it for all of them. `CurrentValueUnknownError` says that the current number could
+  not be read or is not one of theirs (nothing sent), `CommandNotAppliedError` that the
+  station accepted the change but the doorbell does not show it. A doorbell that never reports the number
   locally is written from the last known one (the cloud's copy, a notify or the library's
   own last write) and confirmed by the station's result, without a read-back; when it is
   paired to a station, a change made in the app after such a write is not seen and the next
@@ -1556,7 +1567,7 @@ A closed session (`async_close`) never reconnects on its own — build a new
   zone](../protocol/commands.md#radar-zone)). The mode reads Standard for an empty or
   unreadable zone, as the app shows it (unreported: its `default`, Standard, on a standalone
   doorbell). When the station's fresh read does not report the device, the write raises
-  `CommandNotAppliedError` and sends nothing. Writes of one parameter on one device (two
+  `CurrentValueUnknownError` and sends nothing. Writes of one parameter on one device (two
   angles, a mode switch, two bits of one mask) run one after the other, so an automation may
   send them at once. Declared, not tested on hardware.
 
@@ -2097,7 +2108,7 @@ kept. Do not write them from the coordinator's cached value:
   `switching_notification`): write one member with `async_set_flag`;
 - a `BOOL` with `setting.bit` (`notification_ignore_switch`, the per-type
   notification switches `notification_ai_*_switch`): `async_set_setting(key, on)` as
-  for any switch; it raises `CommandNotAppliedError` (nothing sent) when the station
+  for any switch; it raises `CurrentValueUnknownError` (nothing sent) when the station
   does not report the current mask.
 
 ### `applies_when`
@@ -2252,7 +2263,11 @@ Entry and exit were tested by a contributor on T8910 behind HomeBase 2.
 - `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
 - `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
 
-Both operations require a fresh matching 1612 work-mode report.
+Both operations require a fresh matching 1612 work-mode report. `timeout` covers the
+connect, the send and that report: `DeviceTimeoutError` when it ran out before the command
+went out, `CommandNotAppliedError` when no report followed the command. A sensor the cloud
+lists on a channel above 50 cannot be sent the exit (`DeviceChannelError`, an
+`UnsupportedError` and a `ValueError`; nothing was sent).
 This confirmation has been reported on T8910 only.
 Operation was tested in Disarmed, Home and Custom modes, independently of the
 React to motion setting.
@@ -2474,8 +2489,9 @@ path and return the `LockState` once the lock reports the asked state, never on 
 acknowledgement ([protocol/locks.md](../protocol/locks.md#commands)). Before sending they
 raise `GuestAccessError` (the account is a guest of the lock), `UnsupportedError` (no
 route the library sends, no member record for the lock in the cloud's device list, no
-cloud user id before the first login, or a lock paired to a station the inclusion leaves
-out), `MqttAccountRequiredError` (an MQTT lock: call
+cloud user id before the first login, a member record, account name or public key the
+command cannot be built from, which the message names without its value, or a lock paired
+to a station the inclusion leaves out), `MqttAccountRequiredError` (an MQTT lock: call
 `eufy.use_mqtt(account)` with the account's `EufyMqttAccount`), `CommunicationError`
 (the account runs no connection for the lock now: not started, starting or stopped),
 `ServedByOtherAccountError` (another account of this Home Assistant serves the lock,
@@ -2836,8 +2852,8 @@ the choices or a switch that is not a bool, `UnsupportedError` for a doorbell wi
 list, a chime it does not list or a repeater chime, all before anything is sent;
 `ChimeLimitError` (`limit`; an `UnsupportedError`) for switching on a chime past the
 doorbell's limit (a T8217 takes 7), checked on the fresh list before anything is written;
-`CommandNotAppliedError` when the list cannot be read first or, for a write the doorbell
-only took, a fresh read does not show the chime's written switch, volume and tone. The
+`CurrentValueUnknownError` (nothing sent) when the list cannot be read first, and
+`CommandNotAppliedError` when, for a write the doorbell only took, a fresh read does not show the chime's written switch, volume and tone. The
 generic `async_set_setting` refuses the chime list.
 
 ### Camera images
@@ -4934,6 +4950,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `StationUnreachableError`, `DeviceTimeoutError` | `raise UpdateFailed` — the session's own supervisor is already reconnecting. A reply wait moves its deadline out by the time something else held the event loop (another integration's blocking setup at HA start; up to `p2p.session.LOOP_STALL_MAX`, 30 s), so a held loop alone does not raise `DeviceTimeoutError` |
 | `DeviceBusyError` (a `CommunicationError`, raised while an image capture holds the camera: by another capture, a default-preset write or a pan/tilt step; and for a garage door command while another one waits for its door) | not an outage: from a button or service action, `raise HomeAssistantError` ("capture in progress", "the door is still moving"); never `UpdateFailed` |
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
+| `CurrentValueUnknownError` (a `CommandNotAppliedError`) | nothing was sent: the write changes one part of a value (a bit of a mask, one entry of a list, one device of a mode table) and the device or the station did not report the current value, or reported one that is none of the setting's. `raise HomeAssistantError` ("the current setting of … is not known, so nothing was sent; check that the device is online and try again"), never "took the change but did not apply it". Catch it before `CommandNotAppliedError` |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open or opening (not closing, nor an open that was cancelled or failed) on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
@@ -4957,10 +4974,12 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
+| `LockKeyUnusableError` (a `ProtocolError` and an `UnsupportedError`) | the cloud's public key of a lock is malformed: nothing was sent. `raise ServiceValidationError` as for any other `UnsupportedError` of a lock command. The key is not kept, so the next command works once the cloud's record is corrected |
+| `DeviceChannelError` (an `UnsupportedError` and a `ValueError`) | the cloud lists the device on a channel above 50, which this command's frame cannot carry (a scalar setting, a quick response, the end of a walk test): nothing was sent. Catch it before `ValueError` where that means an invalid value |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it (also on a login or a captcha answer, which the library sends once more under a new key exchange first). Not a reauth and not a kick-out: no login reached eufy and none helps by itself. In a config flow show it as a cloud error, not a new captcha picture. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
-| any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
+| any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, `CurrentValueUnknownError` (nothing sent) for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
 
 Errors that happen in the background (a key or owner-id refresh inside a running session,
 the push listener's token upload) do not raise anywhere the integration can catch. They

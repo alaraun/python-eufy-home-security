@@ -599,7 +599,7 @@ class _Run:
 
     config: RtcConfig
     loop: asyncio.AbstractEventLoop
-    secrets: dict[str, Any]
+    secrets: dict[str, Any] = field(repr=False)
     current: str | None = None
     started: dict[str, float] = field(default_factory=dict)
     ended: dict[str, float] = field(default_factory=dict)

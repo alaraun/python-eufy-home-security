@@ -110,6 +110,7 @@ datagram; the next parameter dump shows the value. Otherwise it raises:
 | Exception | Meaning |
 |---|---|
 | `CommandNotAppliedError` | The station received it and did nothing — usually not the owner's account id |
+| `CurrentValueUnknownError` | A `CommandNotAppliedError`: nothing was sent, because the write keeps part of the current value and the device did not report it. Try again later |
 | `CommandRejectedError` | The station answered with an error code (`.code`) |
 | `AccountRejectedError` | A `CommandRejectedError` with code −104. The station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again |
 | `DeviceTimeoutError` | No answer at all |

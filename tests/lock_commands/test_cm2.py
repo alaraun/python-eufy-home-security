@@ -271,9 +271,26 @@ def test_encrypted_answer_opens_with_the_key_of_its_own_time(time_field: str) ->
     assert cm2.parse_on_off_reply(answer, _request()) == LockReply(0, LockResult.ACCEPTED)
 
 
-def test_encrypted_answer_with_a_time_of_other_length_does_not_decode() -> None:
+@pytest.mark.parametrize("time_field", [f"00{TIME:08x}", "12 34 56", "xyzxyzxy"])
+def test_encrypted_answer_with_a_time_that_is_no_8_digit_number_does_not_decode(
+    time_field: str,
+) -> None:
+    with pytest.raises(ProtocolError, match="8 hex digits") as raised:
+        cm2.parse_on_off_reply(_answer(0, time_field=time_field), _request())
+    assert time_field not in str(raised.value).replace("1940", "")
+
+
+def test_a_status_report_whose_time_is_a_signed_number_does_not_decode() -> None:
+    answer = _answer(0, command=cm2.STATUS_COMMAND, time_field="+abcdef0")
     with pytest.raises(ProtocolError, match="8 hex digits"):
-        cm2.parse_on_off_reply(_answer(0, time_field=f"00{TIME:08x}"), _request())
+        cm2.parse_status_report(answer, serial=SERIAL, user_id=USER_ID)
+
+
+@pytest.mark.parametrize("user_id", ["abcde", "é" * 40, "c\ud83d" * 12])
+def test_a_status_report_under_a_malformed_user_id_does_not_decode(user_id: str) -> None:
+    answer = _answer(0, command=cm2.STATUS_COMMAND)
+    with pytest.raises(ProtocolError, match="no key"):
+        cm2.parse_status_report(answer, serial=SERIAL, user_id=user_id)
 
 
 def test_plain_answer_to_an_hkdf_request_has_no_stale_check() -> None:

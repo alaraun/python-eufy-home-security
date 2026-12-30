@@ -1925,3 +1925,38 @@ async def test_a_command_the_lock_answers_makes_it_read_online(
         await account.async_stop()
     reading = rig.eufy.device_online(LOCK_SN)
     assert reading == OnlineReading(online=True, source=OnlineSource.MQTT, observed_at=0)
+
+
+class _Unasked:
+    """An account that serves the lock and must not be asked to send."""
+
+    def add_listener(self, _listener: object) -> Callable[[], None]:
+        return lambda: None
+
+    def serves(self, _serial: str) -> bool:
+        return True
+
+    async def async_request(self, *_: object, **__: object) -> None:
+        pytest.fail("nothing may be sent")
+
+
+@pytest.mark.parametrize(
+    ("record", "user", "words"),
+    [
+        ({"short_user_id": "0x0a"}, AccountUser(), "short user id is not hex"),
+        ({"owner_user_id": None, "raw": {}}, AccountUser(user_id="abcde"), "12 or more"),
+        ({}, AccountUser(display_name="n" * 300), "account's name is 300 bytes"),
+    ],
+)
+async def test_an_mqtt_command_the_cloud_records_give_no_data_for_is_refused_unsent(
+    record: dict[str, Any], user: AccountUser, words: str
+) -> None:
+    device = dataclasses.replace(lock(), **record)
+    locks = _listed_lock_commands(_Unasked(), device)
+    locks._user = user
+    with pytest.raises(UnsupportedError, match=words) as raised:
+        await locks.async_command(
+            device, LockAction.LOCK, control=mqtt_lock_control(device), timeout=5
+        )
+    assert raised.value.device_sn == LOCK_SN
+    assert LOCK_SN not in str(raised.value)

@@ -56,6 +56,7 @@ from ..exceptions import (
     EufySecurityError,
     InviteCodeError,
     KeyExchangeRefusedError,
+    LockKeyUnusableError,
     LoginChallengeError,
     LoginLimitedError,
     LoginRefusedError,
@@ -265,7 +266,7 @@ class _LoginRequest:
     """The password wrap."""
     ab: str
     """The ``ab`` sent."""
-    answer: Mapping[str, str]
+    answer: Mapping[str, str] = field(repr=False)
     """The challenge answer fields."""
 
 
@@ -283,6 +284,9 @@ class _ChallengeAnswer(NamedTuple):
     captcha_id: str | None = None
     captcha_answer: str | None = None
     login_id: str | None = None
+
+    def __repr__(self) -> str:
+        return f"_ChallengeAnswer(given={self.given})"
 
     @property
     def given(self) -> bool:
@@ -411,8 +415,8 @@ class CipherKeys:
     an ECIES CONN_INIT, ``rsa_private_key`` (the cloud's ``private_key``, base64 PKCS#8)
     an RSA one."""
 
-    ecc_private_key: str | None
-    rsa_private_key: str | None
+    ecc_private_key: str | None = field(repr=False)
+    rsa_private_key: str | None = field(repr=False)
 
 
 _COUNTRY_KEY: Final = "country"
@@ -4470,7 +4474,8 @@ class EufyCloudApi:
         asks it; a key once fetched is kept for the life of this object (the app asks
         again only when it holds none). ``region`` defaults to the lock's
         (:meth:`device_region`). Raises :class:`EmptyResponseError` when the cloud holds no
-        key, :class:`ProtocolError` for one that is not hex, and the call's typed errors.
+        key, :class:`LockKeyUnusableError` for one that is no hex or no P-256 point (not kept:
+        the next call asks again), and the call's typed errors.
         """
         held = self._lock_keys.get((device_sn, key_type))
         if held is not None:
@@ -4497,9 +4502,11 @@ class EufyCloudApi:
                 0, "the cloud holds no public key for the lock", endpoint=path, device_sn=device_sn
             )
         try:
-            key = bytes.fromhex(text)
-        except ValueError as exc:
-            raise ProtocolError("lock public key is not hex") from exc
+            key = crypto.lock_public_key(text, key_type)
+        except ProtocolError as exc:
+            raise LockKeyUnusableError(
+                f"{redact_serial(device_sn)}: {exc}", device_sn=device_sn
+            ) from exc
         self._lock_keys[(device_sn, key_type)] = key
         return key
 

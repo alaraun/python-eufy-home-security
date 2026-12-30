@@ -20,6 +20,7 @@ from eufy_home_security.exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     CommunicationError,
+    CurrentValueUnknownError,
     DeviceTimeoutError,
     EufySecurityError,
     HandshakeError,
@@ -63,6 +64,10 @@ def restore_logging() -> Iterator[None]:
         (AuthenticationError("bad password"), "check the e-mail and password"),
         (CloudApiError(26006, "nope"), "eufy cloud error: cloud error 26006"),
         (CommandNotAppliedError(1224), "station owner's"),
+        (
+            CurrentValueUnknownError(1298, "no mask on channel 1"),
+            "no mask on channel 1. Nothing was sent: the current value is not known.",
+        ),
         (CommandRejectedError(1253, -1), "the station refused: command 1253 rejected"),
         (AccountRejectedError(1253, -104), "shared with this account, or remove and add it again"),
         (StationUnreachableError("no reply"), "--local-port"),

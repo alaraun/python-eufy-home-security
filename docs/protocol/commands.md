@@ -461,7 +461,7 @@ unreadable, as the app shows it), the Standard distance
 `detection_radar_sensitivity_standard` and one setting per angle,
 `detection_radar_sensitivity_advanced_angle_a` … `_h` (each 1-5, applying in its mode;
 [models-schema.md § Member and zone reads](../reference/models-schema.md#member-and-zone-reads)).
-A distance write reads 2705 fresh before it merges, and refuses (`CommandNotAppliedError`,
+A distance write reads 2705 fresh before it merges, and refuses (`CurrentValueUnknownError`,
 nothing sent) when the station's answer does not report the device at all. Writes of 2705
 on one device run one after the other (a distance write holds it from its read to the
 reply), so two distance writes or a mode switch in flight cannot lose one.
@@ -1985,7 +1985,8 @@ confirmation has been reported on T8910 only.
 | Enter walk-test | 1350 command, sub-command 1613, `mValue3=0`, payload `{"channel": channel}` | Fresh 1612 work-mode notification with `workmode: 1` |
 | Exit walk-test | ECB channel/value scalar 1610, value `0` | Fresh 1612 work-mode notification with `workmode: 0` |
 
-The frame addresses the paired sensor's channel. Walk-test operation was tested in
+The frame addresses the paired sensor's channel; a scalar carries channels 0 to 50 and 255,
+any other raises `DeviceChannelError` before it is sent. Walk-test operation was tested in
 Disarmed, Home and Custom modes. It does not depend on the React to motion setting.
 
 Other station families remain uncharacterised.

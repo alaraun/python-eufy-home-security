@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from eufy_home_security.exceptions import LockReplyMismatchError, ProtocolError
 from eufy_home_security.lock_commands import LockAction, LockReply, LockResult, anker, frames
+from eufy_home_security.lock_commands.actions import LockDataError
 from eufy_home_security.p2p import crypto
 from eufy_home_security.testing import SYNTHETIC
 
@@ -245,9 +246,14 @@ def test_1930_cm_body_layout() -> None:
 
 
 def test_1930_cm_body_needs_a_two_byte_short_user_id() -> None:
-    for short in ("0a", "0a1b2c", "", None):
+    for short, words in (
+        ("0a", "2 bytes, got 1"),
+        ("0a1b2c", "2 bytes, got 3"),
+        ("", "leaves out"),
+        (None, "leaves out"),
+    ):
         user = anker.AnkerUser(admin_user_id=ADMIN, user_name="x", short_user_id=short)
-        with pytest.raises(ValueError, match="2 bytes"):
+        with pytest.raises(LockDataError, match=words):
             anker.cm_on_off_body(LockAction.LOCK, user, timestamp=NOW)
 
 
