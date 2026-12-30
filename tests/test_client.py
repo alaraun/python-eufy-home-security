@@ -4420,6 +4420,7 @@ def _populated_store() -> MemoryStore:
         "guard_event_ms": {SYNTHETIC.station_sn: int(now * 1000)},
     }
     doc["replaced"] = {"at": int(now)}
+    doc["refused_passwords"] = "synthetic-salt$synthetic-hash"
     doc["refresh_attempts"] = {"owner": now - 60}
     station = doc["stations"][SYNTHETIC.station_sn]
     station["key_refresh"] = now - 30

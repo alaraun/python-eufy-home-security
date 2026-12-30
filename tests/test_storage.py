@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import stat
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1193,3 +1195,101 @@ async def test_a_carried_time_ahead_of_the_clock_keeps_no_reading_out(
     assert cache.set_device_param(solo, 1101, "90", now - 5) is not refused
     (entry,) = cache.cached_devices() or []
     assert [p["param_value"] for p in entry["params"]] == ["87" if refused else "90"]
+
+
+# ── refused passwords ────────────────────────────────────────────────────────
+
+
+async def test_a_refused_password_is_stored_as_a_slow_salted_hash() -> None:
+    """One salt per document, so that a password is hashed once however many are refused."""
+    documents = []
+    for _ in range(2):
+        store = MemoryStore()
+        cache = SessionCache(store, SYNTHETIC.email)
+        await cache.async_load()
+        for password in ("one", "two", "one"):
+            await cache.async_refuse_password(password)
+        await cache.async_save()
+        assert store.data is not None
+        documents.append(store.data["refused_passwords"].split("$"))
+    (salt, one, two), (other_salt, *_) = documents
+    assert len(salt) == 32
+    assert salt != other_salt
+    for password, stored in (("one", one), ("two", two)):
+        slow = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600_000)
+        assert stored == slow.hex()
+
+
+async def test_a_given_password_is_hashed_once_and_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads: list[int] = []
+
+    def slow(*_args: object) -> bytes:
+        threads.append(threading.get_ident())
+        return b"hash"
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", slow)
+    store = MemoryStore()
+    cache = SessionCache(store, SYNTHETIC.email)
+    cache.given_password = "given"
+    await cache.async_load()
+    assert not cache.password_refused("given")
+    assert threads == []  # none was refused
+    await cache.async_refuse_password("other")
+    await cache.async_save()
+    after_restart = SessionCache(store, SYNTHETIC.email)
+    after_restart.given_password = "another"  # a password hashed in this process stays so
+    await after_restart.async_load()
+    assert len(threads) == 3
+    for held, given in ((cache, "given"), (after_restart, "another")):
+        assert [held.password_refused(given) for _ in range(3)] == [True] * 3
+        assert not held.password_refused("")
+    assert len(threads) == 3
+    assert threading.get_ident() not in threads
+
+
+@pytest.mark.parametrize("stored", [None, "", "salt", 5, ["salt"], {"a": 1}])
+async def test_a_record_of_refused_passwords_it_cannot_read_refuses_none(stored: object) -> None:
+    doc = {"version": CACHE_VERSION, "account": SYNTHETIC.email, "refused_passwords": stored}
+    cache = SessionCache(MemoryStore(doc), SYNTHETIC.email)
+    cache.given_password = "one"
+    await cache.async_load()
+    assert not cache.password_refused("one")
+    await cache.async_refuse_password("one")
+    assert cache.password_refused("one")
+
+
+async def test_a_password_with_a_byte_that_is_no_text_can_be_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(storage, "HASH_ROUNDS", 1)
+    cache = SessionCache(MemoryStore(), SYNTHETIC.email)
+    cache.given_password = "caf\udce9"
+    await cache.async_refuse_password("another")
+    await cache.async_save()
+    await cache.async_load()
+    assert not cache.password_refused("caf\udce9")
+    await cache.async_refuse_password("caf\udce9")
+    assert cache.password_refused("caf\udce9")
+    assert not cache.password_refused("caf")
+
+
+async def test_refused_passwords_stay_with_the_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over a change of the layout, not for another account nor once it is forgotten."""
+    monkeypatch.setattr(storage, "HASH_ROUNDS", 1)
+    store = MemoryStore()
+    cache = SessionCache(store, SYNTHETIC.email)
+    await cache.async_refuse_password("one")
+    await cache.async_save()
+    assert store.data is not None
+    old_layout = MemoryStore({**store.data, "version": CACHE_VERSION + 1})
+    for held, account, refused in (
+        (old_layout, SYNTHETIC.email, True),
+        (store, "other@example.com", False),
+    ):
+        cache = SessionCache(held, account)
+        await cache.async_load()
+        assert cache.password_refused("one") is refused
+    await async_forget_account(store)
+    assert "refused_passwords" not in store.data

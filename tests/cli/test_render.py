@@ -56,6 +56,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     DeviceTimeoutError,
     SessionReplacedError,
+    _PasswordUnsentError,
 )
 from eufy_home_security.models import FrameCipher, GuardMode, ValueSource
 from eufy_home_security.network import HostSource, LanPath
@@ -690,6 +691,12 @@ def test_event_lines() -> None:
             show_serials=False,
         )
         == "[03:04:05] cloud problem: SessionReplacedError: kicked  T8030***2345"
+    )
+    unsent = CloudProblem(error=_PasswordUnsentError("async_login(force=True)"))
+    assert render.render_event(unsent, now=NOW, show_serials=False) == (
+        "[03:04:05] cloud problem: eufy refused this password before, so it was not sent again: "
+        "correct $EUFY_PASSWORD if it is set, or send it once more with `eufy-security login`, "
+        "after stopping this command"
     )
     assert (
         render.render_event(

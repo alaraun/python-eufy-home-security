@@ -377,17 +377,20 @@ VERIFY_CODE_CODES: Final = frozenset(
 )
 # The login needs a captcha answer (a wrong one gets a new captcha).
 CAPTCHA_CODES: Final = frozenset({CloudCode.LOGIN_NEED_CAPTCHA, CloudCode.LOGIN_CAPTCHA_ERROR})
-# The credentials are wrong or the account cannot log in as it is.
-AUTH_FAILURE_CODES: Final = frozenset(
+# The password is wrong (or the e-mail, which the cloud does not tell apart).
+PASSWORD_REFUSED_CODES: Final = frozenset(
     {
-        CloudCode.EMAIL_NOT_REGISTERED,
         CloudCode.EMAIL_OR_PASSWORD_ERROR,
-        CloudCode.ACCOUNT_INACTIVATED,
         CloudCode.VERIFY_PASSWORD_ERROR,
-        CloudCode.EMAIL_UNACTIVATED,
         CloudCode.MEGA_EMAIL_OR_PASSWORD_ERROR,
     }
 )
+# The credentials are wrong or the account cannot log in as it is.
+AUTH_FAILURE_CODES: Final = PASSWORD_REFUSED_CODES | {
+    CloudCode.EMAIL_NOT_REGISTERED,
+    CloudCode.ACCOUNT_INACTIVATED,
+    CloudCode.EMAIL_UNACTIVATED,
+}
 
 
 class Throttle(NamedTuple):

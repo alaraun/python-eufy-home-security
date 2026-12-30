@@ -90,9 +90,12 @@ with `await eufy.async_discover(refresh=True)`. Keep the file private: after a
 successful login it also holds the account password, so later runs may pass `None`
 and still log in again by themselves when the session expires. `password` may also
 be an async callable: it is awaited only when a login really happens and no password
-is cached, so an interactive program can prompt just in time. A damaged cache file is
-moved aside to `<name>.corrupt` and the cache starts empty; one that cannot be read,
-moved aside or written (its permissions, a read-only or full disk) raises `StorageError`.
+is cached, so an interactive program can prompt just in time. A password eufy refused is
+not sent again by itself for the same login countries, also not by the next run:
+`AuthenticationError` says so. `async_login(force=True)` sends it once more,
+`async_reauthenticate(password)` another one. A damaged cache file is moved aside to
+`<name>.corrupt` and the cache starts empty; one that cannot be read, moved aside or
+written (its permissions, a read-only or full disk) raises `StorageError`.
 
 ## Arm, change a setting
 

@@ -34,6 +34,7 @@ from ..exceptions import (
     StationUnreachableError,
     UnsupportedConnInitError,
     UnsupportedError,
+    _PasswordUnsentError,
 )
 from . import render
 from .commands import COMMANDS, Context, Prompt
@@ -118,7 +119,8 @@ def describe_error(exc: EufySecurityError) -> str:
                 "a new session"
             )
         case AuthenticationError():
-            return f"the eufy cloud rejected the login ({exc}); check the e-mail and password"
+            rejected = f"the eufy cloud rejected the login ({exc}); check the e-mail and password"
+            return render.REFUSED_BEFORE if isinstance(exc, _PasswordUnsentError) else rejected
         case InviteCodeError():
             return f"{exc}: ask the inviter for the invitation's code"
         case CloudError():

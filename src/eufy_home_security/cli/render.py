@@ -11,7 +11,7 @@ from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Never, assert_never, cast
+from typing import TYPE_CHECKING, Any, Final, Never, assert_never, cast
 
 from .._logging import redact, redact_serial
 from ..devices.capabilities import profile_for_serial
@@ -51,6 +51,7 @@ from ..events import (
     StorageChanged,
     ZoomChanged,
 )
+from ..exceptions import _PasswordUnsentError
 from ..models import STATION_CHANNEL, GuardMode, ValueSource
 from ..network import HostSource, LanPath, PathWarning, suggest_local_ports
 from ..p2p._json import parse_json
@@ -1035,7 +1036,15 @@ def _on_serial(serial: str | None, show: bool, text: str) -> str:
     return f"{fmt_serial(serial, show)} {text}"
 
 
+REFUSED_BEFORE: Final = (
+    "eufy refused this password before, so it was not sent again: correct $EUFY_PASSWORD if it "
+    "is set, or send it once more with `eufy-security login`"
+)
+
+
 def _error_text(error: BaseException) -> str:
+    if isinstance(error, _PasswordUnsentError):
+        return f"{REFUSED_BEFORE}, after stopping this command"
     return f"{type(error).__name__}: {error}"
 
 

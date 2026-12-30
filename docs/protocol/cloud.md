@@ -276,9 +276,10 @@ country in use, or a try that names the country still reaches it.
 The login to a new country runs unattended: it asks for no e-mailed code and no captcha. One
 exception: while the login country in use is still asked for and has no usable session, a changed
 one's question is raised, as at a first login. With the one in use removed it is only reported,
-so every start goes on from the cached list; only a missing password (none stored, none given)
-raises `AuthenticationError` then, as for any account. What stopped the login is kept in
-`cloud.refused` and reported (`CloudStatus.countries_waiting`):
+so every start goes on from the cached list; only a missing password (none stored, none given
+that eufy did not refuse before for the same countries) raises `AuthenticationError` then, as
+for any account. What stopped the login is kept in `cloud.refused` and reported
+(`CloudStatus.countries_waiting`):
 
 | eufy's answer | `refusal` | asked again by the library |
 |---|---|---|
@@ -773,7 +774,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
 | re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
-| bad credentials | 22008, 26006, 26015, 26055, 26105, 26108 | stop and ask the user. Never log in again automatically: each failure counts toward the lock. On a verification-code answer: `LoginVerificationError`, the password kept (see Login challenges). |
+| bad credentials | 22008, 26006, 26015, 26055, 26105, 26108 | stop and ask the user. Never log in again automatically: each failure counts toward the lock. 26006, 26055 and 26108 name the password: the library remembers it (see [Caching and rate limits](#caching-and-rate-limits)); the others are about the account. On a verification-code answer: `LoginVerificationError`, the password kept (see Login challenges). |
 | challenge | 26050–26054, 26167, 100032, 100033 | see Login challenges |
 | throttled (requests) | 26145 `API_REQUEST_LIMIT`, 250999 `REQUEST_TOO_FAST` **[reported]**, HTTP 429 | hold off every call (1 h, or a longer `Retry-After`) |
 | throttled / locked (logins) | **100028 `MAX_LOGIN_LIMIT`** (hold off logins 2 h); 10019, 100056, 26053 (24 h) | hold off logins; a valid session keeps working |
@@ -842,6 +843,7 @@ per start.
 |---|---|---|
 | `openudid` | forever | a new value looks like a new device to the backend and orphans push registrations |
 | account password | until the cloud rejects it | a lost session (expiry, cache layout change) logs in again unattended |
+| each password the cloud named wrong, as a slow salted hash with the login countries and the `region` option asked for | until a login succeeds | a client given it again with the same ones, after a restart too, does not send it by itself; a login a person asks for does |
 | `key_ident`, `shared_key`, `auth_token`, the login answer's `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
 | per-station owner `admin_user_id` | until the sharing changes | every command needs it |
 | per-station `ecc_private_key` of the cipher the station names (`ciphers.<id>`), its RSA `private_key` when served (`rsa_ciphers.<id>`), that id (`cipher_id`), and a key override's key (`key_override`) | until the station is re-bound | several round trips behind a WAF, and may cost a login |

@@ -135,7 +135,8 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
 
     The e-mail comes from ``--email``, ``$EUFY_EMAIL`` or the session cache; the
     password from ``$EUFY_PASSWORD`` or a prompt that is only shown if a login
-    actually happens (a cached session needs none). ``--host`` applies to
+    actually happens (a cached session needs none); a typed one is sent even when eufy
+    refused it before, that of the environment only by ``login``. ``--host`` applies to
     ``station_sn`` only (see :func:`_pinned_station_serial`). An option the library
     refuses (a malformed e-mail, country code or local port) raises
     :class:`UsageError`.
@@ -150,12 +151,13 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
         )
 
     async def prompt_password() -> str:
+        eufy.cloud.by_user = True
         return await ctx.ask(f"eufy password for {email}: ", secret=True)
 
     hosts = {station_sn: ctx.args.host} if station_sn and ctx.args.host else None
     ports = {station_sn: ctx.args.local_port} if station_sn and ctx.args.local_port else None
     try:
-        return EufySecurity(
+        eufy = EufySecurity(
             ctx.http_session,
             email,
             ctx.env.get(ENV_PASSWORD) or prompt_password,
@@ -168,6 +170,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
         )
     except ValueError as err:
         raise UsageError(str(err)) from err
+    return eufy
 
 
 def select_station(stations: Sequence[Station], wanted: str | None, *, show: bool) -> Station:
@@ -283,6 +286,7 @@ async def cmd_login(ctx: Context) -> int:
     async with await open_account(ctx) as eufy:
         if not eufy.cache.loaded:
             await eufy.cache.async_load()
+        eufy.cloud.by_user = True  # a password eufy refused before is sent again
         # Running `login` is the user's decision to take the account back from another client,
         # else to replace each session eufy still refuses. The question never logs in.
         replaced = eufy.session_replaced
