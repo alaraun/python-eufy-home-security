@@ -862,11 +862,13 @@ async def test_only_a_refusal_without_a_100_makes_the_next_start_discover(
     script: str,
     discovers: bool,
 ) -> None:
-    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
     fake.call_reply = script
     session = make_session()
-    with pytest.raises((CallRefusedError, DeviceTimeoutError)):
-        await session.start()
+    with monkeypatch.context() as patch:
+        if script == "trying":  # the one the timeout ends
+            patch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+        with pytest.raises((CallRefusedError, DeviceTimeoutError)):
+            await session.start()
     fake.received.clear()
     fake.call_reply = "answer"
     await session.start()
@@ -2159,7 +2161,8 @@ async def test_stats_say_how_an_unanswered_attempt_ended(  # noqa: PLR0917
     codes: list[int],
     end: AttemptEnd,
 ) -> None:
-    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+    if end in (AttemptEnd.STATION_SILENT, AttemptEnd.NO_ANSWER):  # those the timeout ends
+        monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
     fake.call_reply = script
     session = make_session()
     with pytest.raises((CallRefusedError, DeviceTimeoutError)):
