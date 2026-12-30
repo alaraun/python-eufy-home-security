@@ -12,8 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import struct
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from typing import Any
 
 import pytest
@@ -29,7 +30,7 @@ from eufy_home_security.exceptions import (
     UnsupportedError,
 )
 from eufy_home_security.models import GuardMode
-from eufy_home_security.p2p.pppp import MsgType, encode_packet
+from eufy_home_security.p2p.pppp import DrwChunk, MsgType, encode_packet
 from eufy_home_security.p2p.session import (
     CommandIdentity,
     CommandOutcome,
@@ -47,8 +48,9 @@ from eufy_home_security.p2p.session.link import (
     StationLink,
 )
 from eufy_home_security.p2p.transport import SilentLinkError, Wake
-from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType
+from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType, encode_frame
 from eufy_home_security.testing import SYNTHETIC, FakeStation
+from tests.awaited_close import WAYS, Close
 from tests.p2p.test_session import Provider
 from tests.p2p.test_session_device_ping import HELD_SESSIONS, _connect_held, _HeldProvider
 
@@ -155,6 +157,13 @@ def _session(*, answer: bool = True) -> tuple[StationSession, FakeLink]:
     link = FakeLink(session, answer=answer)
     session._link = link
     return session, link
+
+
+def _bare_session() -> StationSession:
+    async def provider(**_: object) -> P2PCredentials:
+        raise AssertionError("no connect")
+
+    return StationSession(SYNTHETIC.station_sn, provider)
 
 
 def test_the_fake_link_is_a_station_link() -> None:
@@ -348,6 +357,101 @@ async def test_a_plain_frame_links_state_reaches_the_session_clear() -> None:
     assert any(isinstance(e, GuardModeChanged) for e in events)
 
 
+@pytest.mark.parametrize("held", ["supervisor", "link"])
+async def test_a_timeout_around_a_session_close_is_raised_once_it_is_closed(held: str) -> None:
+    session, link = _session()
+    await session.async_connect()
+    release = asyncio.Event()
+
+    async def supervising() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if held == "supervisor":
+                await release.wait()
+
+    async def close_link() -> None:
+        if held == "link":
+            await release.wait()
+        link.closes += 1
+
+    link.close = close_link  # type: ignore[method-assign]
+    session._supervisor = asyncio.create_task(supervising())
+    await asyncio.sleep(0)
+
+    async def bounded() -> None:
+        async with asyncio.timeout(0.01):
+            await session.async_close()
+
+    closing = asyncio.create_task(bounded())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    release.set()
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await closing
+    assert (link.drops[-1], link.closes) == ("closed by the client", 1)
+    assert session._supervisor is None
+
+
+@pytest.mark.parametrize("through", WAYS)
+async def test_a_session_close_awaited_in_its_supervisor_closes_the_link(
+    through: Callable[[Close], Coroutine[Any, Any, None]],
+) -> None:
+    session, link = _session()
+    await session.async_connect()
+
+    async def supervising() -> None:
+        await through(session.async_close)
+        raise AssertionError("the supervisor ran on")
+
+    task = session._supervisor = asyncio.create_task(supervising())
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert done
+    assert task.cancelled()
+    assert (link.drops[-1], link.closes) == ("closed by the client", 1)
+
+
+async def test_a_session_closes_its_link_when_every_task_is_cancelled() -> None:
+    """As when the loop ends: the wait for the supervisor is cut short, not the rest."""
+    session, link = _session()
+    await session.async_connect()
+    release = asyncio.Event()
+
+    async def supervising() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+
+    session._supervisor = asyncio.create_task(supervising())
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(session.async_close())
+    await asyncio.sleep(0)
+    for task in asyncio.all_tasks() - {asyncio.current_task()}:
+        task.cancel()
+    async with asyncio.timeout(2):
+        await asyncio.wait({closing})
+    assert closing.cancelled()
+    assert (link.drops[-1], link.closes) == ("closed by the client", 1)
+
+
+async def test_a_session_close_logs_the_error_that_ended_its_supervisor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=session_module.__name__)
+    session, link = _session()
+
+    async def broken() -> None:
+        raise RuntimeError("a bug in the idle check")
+
+    session._supervisor = asyncio.create_task(broken())
+    await asyncio.sleep(0)
+    await session.async_close()
+    assert link.closes == 1
+    assert "supervising failed: RuntimeError('a bug in the idle check')" in caplog.text
+
+
 async def test_closing_a_session_without_a_p2p_link_closes_its_link() -> None:
     session, link = _linked_session()
     await session.async_connect()
@@ -515,6 +619,59 @@ async def test_a_p2p_reconnect_ends_the_old_connections_requests_and_announcemen
         assert station.conn_inits == 2
     finally:
         await session.async_close()
+
+
+UNREAD_FRAME_ERRORS = [
+    ProtocolError("bad"),
+    ValueError("bad"),
+    KeyError("bad"),
+    IndexError("bad"),
+    TypeError("bad"),
+    AttributeError("bad"),
+    OverflowError("bad"),
+    struct.error("bad"),
+]
+
+
+def _failing_dispatch(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch, error: Exception, *failing: int
+) -> list[int]:
+    """``session`` raises ``error`` on the frame types ``failing``; the types it got."""
+    seen: list[int] = []
+
+    def dispatch(inbound: Inbound) -> None:
+        seen.append(inbound.type)
+        if inbound.type in failing:
+            raise error
+
+    monkeypatch.setattr(session, "_dispatch", dispatch)
+    return seen
+
+
+def _chunk(index: int, *types: int) -> DrwChunk:
+    return DrwChunk(0, index, b"".join(encode_frame(t, b"x", bytes(6)) for t in types))
+
+
+@pytest.mark.parametrize("error", UNREAD_FRAME_ERRORS, ids=lambda e: type(e).__name__)
+def test_a_frame_that_cannot_be_read_leaves_the_rest_of_its_chunk(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    session = _bare_session()
+    seen = _failing_dispatch(session, monkeypatch, error, 0x0400, 0x0402)
+    session._p2p._on_chunk(_chunk(0, 0x0400, 0x0401, 0x0400, 0x0402, 0x0403))
+    assert seen == [0x0400, 0x0401, 0x0400, 0x0402, 0x0403]
+    assert session.stats().dropped_undecodable == 3
+    lines = [r.getMessage().partition(": ")[2] for r in caplog.records]
+    assert lines == ["frame 0x0400 dropped", "frame 0x0402 dropped"]  # once per type
+    assert all(r.exc_info for r in caplog.records)
+
+
+def test_an_error_that_is_not_the_frames_is_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _bare_session()
+    seen = _failing_dispatch(session, monkeypatch, RuntimeError("no loop"), 0x0400)
+    with pytest.raises(RuntimeError, match="no loop"):
+        session._p2p._on_chunk(_chunk(0, 0x0400, 0x0401))
+    assert seen == [0x0400]
 
 
 async def test_a_session_teardown_closes_the_p2p_transport(station: FakeStation) -> None:

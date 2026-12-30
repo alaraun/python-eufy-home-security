@@ -9803,3 +9803,77 @@ async def test_a_split_write_looks_for_its_window_after_the_station_s_result(
     monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
     outcome = await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
     assert outcome is CommandOutcome.APPLIED
+
+
+class _ClosingStation:
+    """A station whose parts record their close; ``held`` waits for ``release`` first,
+    ``failing`` raises. ``shares``: its live calls run on the session's login."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        held: str = "",
+        failing: str = "",
+        shares: bool = False,
+    ) -> None:
+        self.closed: list[str] = []
+        self.release = asyncio.Event()
+        self._held, self._failing = held, failing
+
+        async def credentials(**_: Any) -> P2PCredentials:
+            raise AssertionError("no connect")
+
+        self.station = Station(STATION, StationSession(STATION.device_sn, credentials))
+        slot = property(lambda _station: SimpleNamespace() if shares else None)
+        monkeypatch.setattr(Station, "_rtc_slot", slot)
+        live = SimpleNamespace(close=functools.partial(self._close, "live calls"))
+        monkeypatch.setattr(self.station, "_rtc_live", live)
+        alarm, session = (functools.partial(self._close, n) for n in ("managed alarm", "session"))
+        monkeypatch.setattr(self.station._managed, "close", alarm)
+        monkeypatch.setattr(self.station.session, "async_close", session)
+        self.timer = asyncio.get_running_loop().call_later(60, lambda: None)
+        self.station._alarms.siren_expiry[0] = self.timer
+
+    async def _close(self, part: str) -> None:
+        if part == self._held:
+            await self.release.wait()
+        if part == self._failing and part not in self.closed:
+            self.closed.append(part)
+            raise RuntimeError(f"{part} did not close")
+        self.closed.append(part)
+
+
+@pytest.mark.parametrize("shares", [False, True])
+@pytest.mark.parametrize("held", ["managed alarm", "session", "live calls"])
+async def test_a_timeout_around_a_station_close_is_raised_once_it_is_closed(
+    monkeypatch: pytest.MonkeyPatch, held: str, shares: bool
+) -> None:
+    parts = _ClosingStation(monkeypatch, held=held, shares=shares)
+
+    async def bounded() -> None:
+        async with asyncio.timeout(0.01):
+            await parts.station.async_close()
+
+    closing = asyncio.create_task(bounded())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    parts.release.set()
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await closing
+    first = ["managed alarm", "live calls"] if shares else ["managed alarm"]
+    assert parts.closed == [*first, "session", "live calls"]
+    assert parts.timer.cancelled()
+
+
+@pytest.mark.parametrize("shares", [False, True])
+@pytest.mark.parametrize("failing", ["session", "live calls"])
+async def test_a_part_of_a_station_that_fails_to_close_leaves_no_other_open(
+    monkeypatch: pytest.MonkeyPatch, failing: str, shares: bool
+) -> None:
+    parts = _ClosingStation(monkeypatch, failing=failing, shares=shares)
+    with pytest.raises(RuntimeError, match=f"{failing} did not close"):
+        await parts.station.async_close()
+    assert set(parts.closed) == {"managed alarm", "session", "live calls"}
+    assert parts.timer.cancelled()

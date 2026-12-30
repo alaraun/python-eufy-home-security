@@ -74,6 +74,12 @@ from .talkback import CommandSender, RtcAudioSender, RtcTalkback, Speakers
 
 _LOGGER = logging.getLogger(__name__)
 
+SIGN_IN_TIMEOUT: Final = 60.0
+"""How long an open waits for a signaling client that is logged in: its own sign-in or
+re-login, and before it those of the opens ahead (library bound). It covers one lost packet
+in each step of a sign-in: DISCOVER's whole wait and the longest first wait of LOGIN's two
+requests. The CALL, and so the wake-up of a battery camera, comes after it. Not counted is
+the end of the streams the open's own re-login hangs up first (:data:`RELOGIN_HANGUP`)."""
 STOP_TIMEOUT: Final = 5.0
 """How long closing a stream waits for the device's answer to the live stop (library
 bound; the call is hung up either way)."""
@@ -464,7 +470,8 @@ class RtcLiveOpener:
         ``encrypted`` says whether the station seals the frames, ``sealed`` whether it seals
         commands with a body (:func:`~..devices.rtc_routes.seals_commands`). Raises what the login
         or the re-login after a 480 (:class:`~..exceptions.SignalingError`,
-        :class:`~..exceptions.DeviceTimeoutError`, :class:`~..exceptions.ProtocolError`,
+        :class:`~..exceptions.DeviceTimeoutError`, also after :data:`SIGN_IN_TIMEOUT` with the
+        wait for another open's, :class:`~..exceptions.ProtocolError`,
         :class:`OSError` for a socket), :func:`~.media_call.open_media_call` and :func:`start_live`
         raise; :class:`~..exceptions.MissingDependencyError` without the ``rtc`` extra;
         :class:`~..exceptions.CommunicationError` once :meth:`close` ran.
@@ -516,13 +523,15 @@ class RtcLiveOpener:
         """One open. When another open replaced the client or logs it in again before this
         one's calls were up, it runs once more on the client the opener then has:
         ``answer_by`` (the loop's clock), the end of the answer timeout that was running,
-        then bounds the wait for that client and every CALL."""
+        then bounds the wait for that client, in place of :data:`SIGN_IN_TIMEOUT`, and
+        every CALL."""
         loop = asyncio.get_running_loop()
+        sign_in_by = loop.time() + SIGN_IN_TIMEOUT if answer_by is None else answer_by
         try:
-            async with asyncio.timeout_at(answer_by):
-                client = await self._acquire()
+            async with asyncio.timeout_at(sign_in_by) as bound:
+                client = await self._acquire(bound if answer_by is None else None)
         except TimeoutError as exc:
-            if answer_by is None or isinstance(exc, CommunicationError):
+            if isinstance(exc, CommunicationError):
                 raise  # the login's own
             raise DeviceTimeoutError("the RTC live signaling did not log in in time") from exc
         call_ends: float | None = None
@@ -724,7 +733,9 @@ class RtcLiveOpener:
         task.add_done_callback(self._closing.discard)
         task.add_done_callback(log_failure(_LOGGER, what))
 
-    async def _acquire(self) -> SignalingClient:
+    async def _acquire(self, bound: asyncio.Timeout | None = None) -> SignalingClient:
+        """The client, logged in. ``bound`` stands still while the streams a re-login hangs
+        up first end."""
         async with self._lock:
             client = self._client
             if client is None or self._lost:
@@ -735,11 +746,13 @@ class RtcLiveOpener:
                 client = await self._login()
                 self._client, self._lost, self._relogin = client, False, False
             elif self._relogin:
-                client = await self._log_in_again(client)
+                client = await self._log_in_again(client, bound)
             self._users += 1
             return client
 
-    async def _log_in_again(self, client: SignalingClient) -> SignalingClient:
+    async def _log_in_again(
+        self, client: SignalingClient, bound: asyncio.Timeout | None
+    ) -> SignalingClient:
         """End the streams still on ``client``, then log it in again after a 480 at the
         eufy app's pace with at most one reset; returns the client that logged in. A
         failure (raised) or a cancel closes the client: the next open signs in anew. The
@@ -756,7 +769,14 @@ class RtcLiveOpener:
             return fresh
 
         try:
-            await self._hang_up(client)
+            if bound is None or (ends := bound.when()) is None:
+                await self._hang_up(client)
+            else:
+                clock = asyncio.get_running_loop().time
+                left = ends - clock()
+                bound.reschedule(None)
+                await self._hang_up(client)
+                bound.reschedule(clock() + left)
             client = await self._failover.relogin(client, renew)
         except BaseException:
             self._relogin = False
@@ -862,6 +882,7 @@ class RtcLiveOpener:
 __all__ = [
     "ENCRYPTING_STATIONS",
     "RELOGIN_HANGUP",
+    "SIGN_IN_TIMEOUT",
     "STREAM_NUMBER_FIRST",
     "STREAM_NUMBER_LAST",
     "LiveCommand",

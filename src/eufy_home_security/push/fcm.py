@@ -29,12 +29,14 @@ around on the event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import secrets
 import time
 from base64 import urlsafe_b64encode
 from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -63,6 +65,7 @@ from ..exceptions import (
     RateLimitedError,
 )
 from ..p2p._json import parse_json
+from ..rtc._tasks import caller_waits, cancel_awaitable
 from ..storage import SessionCache
 from . import const
 from .decode import body_field, decode_payload, decode_push, is_security_push
@@ -594,11 +597,15 @@ class PushListener:
 
     async def async_stop(self) -> None:
         """Stop supervising and listening, and persist the dedupe state."""
+        await caller_waits()
         supervisor, self._supervisor = self._supervisor, None
+        lock: AbstractAsyncContextManager[None] = self._lock
         if supervisor is not None:
-            supervisor.cancel()
-            await asyncio.wait({supervisor})
-        async with self._lock:
+            if cancel_awaitable(supervisor):
+                await asyncio.wait({supervisor})
+            else:  # it waits for this stop within a restart, so it holds the lock
+                lock = contextlib.nullcontext()
+        async with lock:
             await self._stop_client()
             if self._state_loaded:
                 await self._save_state()

@@ -11,6 +11,7 @@ import ssl
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,8 +41,10 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.push import const as push_const
 from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.push.fcm import PushListener, _EufyFcmPushClient, _fcm_config
+from eufy_home_security.rtc._tasks import run_to_end
 from eufy_home_security.storage import CACHE_VERSION, MemoryStore, SessionCache
 from eufy_home_security.testing import SYNTHETIC
+from tests.awaited_close import WAYS, Close
 from tests.json_depth import past_the_bound
 
 from .conftest import (
@@ -581,6 +584,52 @@ async def test_listening_transitions_are_reported(
     assert len(starts) == 2
 
 
+@pytest.mark.parametrize("through", WAYS)
+async def test_a_stop_awaited_in_a_restart_ends_the_listener(
+    fake_cloud: FakeCloud,
+    cache: SessionCache,
+    sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    through: Callable[[Close], Coroutine[Any, Any, None]],
+) -> None:
+    """The restart's token upload logs in, and the password callable closes the client."""
+    started: list[Any] = []
+    reports: list[bool] = []
+
+    async def dies_at_once(self: Any) -> None:
+        started.append(self)
+
+    async def upload_that_stops(_token: str) -> None:
+        await through(lambda: run_to_end(listener.async_stop(), fcm_module._LOGGER, "stopping"))
+        reports.append(True)  # not reached: the restart ends with the stop
+
+    monkeypatch.setattr("firebase_messaging.FcmPushClient.start", dies_at_once)
+    with aioresponses() as mock:
+        install_google_mocks(mock)
+        async with aiohttp.ClientSession() as session:
+            listener = PushListener(
+                cast(EufyCloudApi, fake_cloud),
+                cache,
+                _ignore_event,
+                session=session,
+                on_listening=lambda running, _error: reports.append(running),
+            )
+            await listener.async_start()
+            supervisor = listener._supervisor
+            assert supervisor is not None
+            listener._seen["a span"] = int(time.time())
+            monkeypatch.setattr(fake_cloud, "async_register_push_token", upload_that_stops)
+            done, _ = await asyncio.wait({supervisor}, timeout=2)
+            assert done
+            assert supervisor.cancelled()
+            assert len(started) == 1
+            assert (listener._client, listener._supervisor) == (None, None)
+            assert not listener._lock.locked()
+            assert reports == [True, False, False]  # up, found stopped, stopped
+            assert "a span" in cache.section("push")["seen_spans"]
+            assert await cast(MemoryStore, cache._store).async_load() is not None
+
+
 async def test_supervisor_leaves_a_healthy_client_alone(
     fake_cloud: FakeCloud, cache: SessionCache, sleeps: list[float]
 ) -> None:
@@ -589,12 +638,14 @@ async def test_supervisor_leaves_a_healthy_client_alone(
         async with aiohttp.ClientSession() as session:
             listener = _listener(fake_cloud, cache, session, [])
             await listener.async_start()
-            client = listener._client
+            client, supervisor = listener._client, listener._supervisor
+            assert supervisor is not None
             for _ in range(50):
                 await _real_sleep(0)
             assert listener._client is client
             assert listener.running
             await listener.async_stop()
+            assert supervisor.done()
     assert set(sleeps) == {push_const.SUPERVISE_INTERVAL}
 
 

@@ -105,6 +105,7 @@ from ...exceptions import (
 )
 from ...models import STATION_CHANNEL, E2EKey, E2EKeyType, GuardMode
 from ...recordings import RecordingRef
+from ...rtc._tasks import cancel_and_reap, run_to_end
 from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
 from ..clip import ClipWriter, MediaClip, SectionCallback
@@ -1386,15 +1387,18 @@ class StationSession:
                 )
 
     async def async_close(self) -> None:
-        """Stop supervising and close the session for good."""
+        """Stop supervising and close the session for good. A cancel of the caller does not
+        cut it short: it is raised once the session is closed."""
+        await run_to_end(self._close(), _LOGGER, f"{self._log_name}: closing the session")
+
+    async def _close(self) -> None:
         self._closed = True
         self._param_state.cancel_push_timer()
         if self._supervisor is not None:
-            self._supervisor.cancel()
-            # A supervisor that died on an unexpected error holds it here; closing must
-            # not re-raise someone else's failure.
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._supervisor
+            what = f"{self._log_name}: supervising"
+            # Only a cancel of every task (the loop ends) lands here: the link still closes.
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancel_and_reap([self._supervisor], _LOGGER, what)
             self._supervisor = None
         self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
         answer, self._device_ping_task = self._device_ping_task, None  # cancelled by the teardown

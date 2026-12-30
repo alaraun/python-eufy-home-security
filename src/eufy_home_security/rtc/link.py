@@ -45,7 +45,7 @@ from ..models import FrameCipher
 from ..p2p.crypto import FRAME_PLAIN
 from ..p2p.messages import decode_json_payload
 from ..p2p.session import _DATA_ANSWER_TYPES, CommandIdentity
-from ..p2p.session.core import Inbound, _receipt_error
+from ..p2p.session.core import FRAME_READ_ERRORS, Inbound, _receipt_error
 from ..p2p.session.keys import SessionKeys
 from ..p2p.session.link import CommandRoute, LinkHost, LinkStats
 from ..p2p.session.stats import count_capped
@@ -549,7 +549,12 @@ class RtcLink:
             return
         now = asyncio.get_running_loop().time()
         for raw in conn.streams[message.msg_type].feed(message.payload, now):
-            self._on_frame(conn, channel, raw)
+            try:
+                self._on_frame(conn, channel, raw)
+            except FRAME_READ_ERRORS:  # the connection and the frames behind it go on
+                self._health.dropped_undecodable += 1
+                if self._throttle.should_log(("unread-frame", raw.type)):
+                    _LOGGER.exception("%s: WebRTC frame 0x%04x dropped", self._log_name, raw.type)
 
     def _on_frame(self, conn: _Connection, channel: int, raw: Frame) -> None:
         if channel == COMMAND_CHANNEL and raw.type == HEARTBEAT_TYPE:

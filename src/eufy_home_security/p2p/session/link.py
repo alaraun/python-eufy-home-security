@@ -79,7 +79,7 @@ from ..netif import async_local_networks
 from ..pppp import DrwChunk, is_lan_address
 from ..transport import ConnectPath, PPPPTransport, Wake
 from ..xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
-from .core import FrameDecoder, Inbound, Matcher
+from .core import FRAME_READ_ERRORS, FrameDecoder, Inbound, Matcher
 from .keys import SessionKeys
 from .recorder import LinkStep
 from .stats import ConnInitShape, HealthCounters, KeyProbe
@@ -1085,7 +1085,12 @@ class P2PLink:
             self._decoders[chunk.channel] = StreamDecoder(first_index=None)
             return
         for frame in frames:
-            self._session._dispatch(Inbound(chunk.channel, frame, self._session))
+            try:
+                self._session._dispatch(Inbound(chunk.channel, frame, self._session))
+            except FRAME_READ_ERRORS:  # the rest of the chunk still counts
+                self._health.dropped_undecodable += 1
+                if self._throttle.should_log(("unread-frame", frame.type)):
+                    _LOGGER.exception("%s: frame 0x%04x dropped", self._log_name, frame.type)
 
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         """The JSON object of a frame :meth:`StationSession._decode_json` lets through."""

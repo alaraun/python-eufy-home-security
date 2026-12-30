@@ -1002,6 +1002,43 @@ async def test_only_a_command_message_answers_the_heartbeat(
     assert seen == [(link_mod.NOTIFY_CHANNEL, 0x0473)]
 
 
+@pytest.mark.parametrize("reads", [True, False])
+async def test_only_an_error_of_reading_a_frame_leaves_the_connection_up(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reads: bool,
+) -> None:
+    """Three frames in one message, the first of which raises, then another message."""
+    caplog.set_level(logging.ERROR, logger=link_mod.__name__)
+    session = make()
+    await session.async_get_params()
+    before = session.stats().dropped_undecodable
+    seen: list[int] = []
+    lost: list[Exception] = []
+
+    def dispatch(inbound: Inbound) -> None:
+        seen.append(inbound.type)
+        if inbound.type == 0x0400:
+            raise KeyError("value") if reads else RuntimeError("no loop")
+
+    monkeypatch.setattr(session, "_dispatch", dispatch)
+    monkeypatch.setattr(session, "_on_lost", lost.append)
+    for types in ((0x0400, 0x0401, 0x0400), (0x0402,)):
+        data = b"".join(encode_frame(t, bytes(4), bytes(6)) for t in types)
+        fake.device_channels[-1].send_nowait(data, msg_type=DataMsgType.COMMAND)
+    await _wait_until(lambda: 0x0402 in seen or bool(lost))
+    dropped = session.stats().dropped_undecodable - before
+    lines = [r.getMessage().partition(": ")[2] for r in caplog.records]
+    if reads:
+        assert (seen, lost, dropped) == ([0x0400, 0x0401, 0x0400, 0x0402], [], 2)
+        assert lines == ["WebRTC frame 0x0400 dropped"]
+    else:
+        assert (seen, len(lost), dropped) == ([0x0400], 1, 0)
+        assert lines == ["the WebRTC reader failed"]
+
+
 async def test_the_rtcp_route_is_refused(make: Callable[..., StationSession]) -> None:
     session = make()
     await session.async_connect()

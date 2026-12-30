@@ -123,8 +123,8 @@ class SessionStats:
     :attr:`state_frames_by_encryption`."""
     dropped_undecodable: int
     """Non-media frames dropped undecoded: GCM authentication failure, a malformed ECB
-    body, a body that is not a JSON object, or a DRW stream reset. Command receipts
-    are never counted here."""
+    body, a body that is not a JSON object, a DRW stream reset, or a frame (media
+    included) whose reading raised. Command receipts are never counted here."""
     receipts_by_code: Mapping[str, int]
     """Command receipts and results by code: on a GCM session the channel-0 receipts
     (not ciphertext, whatever their data area;

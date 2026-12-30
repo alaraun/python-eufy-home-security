@@ -52,7 +52,7 @@ from ..media import (
 )
 from ..messages import CMD_START_REALTIME_MEDIA
 from ..talkback import _LIVE_AAC_ELD, _NO_AAC_LC, _OPEN_LIVE_VIEW
-from ..xzyh import FrameType
+from ..xzyh import MAX_FRAME_LEN, FrameType
 from .recorder import CommandResult
 from .stats import MEDIA_SHAPE_RECORDS, MediaCounters, count_capped
 from .wake import WakeBackoff
@@ -69,6 +69,10 @@ _LOGGER = logging.getLogger(__name__)
 
 MEDIA_QUEUE_FRAMES = 250
 """Frames (video and audio together) held for a slow reader before new ones are dropped."""
+
+MEDIA_PICTURE_BYTES = MAX_FRAME_LEN
+"""The largest picture joined from several records; one that grows past it is dropped and
+video resumes at the next keyframe. The largest keyframe measured has 402 kB."""
 
 MEDIA_OTHER_CAMERA_FRAMES = 25
 """A live stream fails when this many frames of another camera arrive before its own."""
@@ -136,8 +140,9 @@ class MediaStream:
     out. Empty NAL units are removed from the joined frame. A keyframe-flagged part joins
     a held keyframe only; after another frame it is a keyframe that did not decode. A part
     whose frame already went out (audio filled the hold) is dropped and video is skipped
-    to the next keyframe, so no delivered video frame lacks a start code. Audio arriving
-    meanwhile is queued behind the held frame, and records dropped before decoding
+    to the next keyframe, so no delivered video frame lacks a start code; so is a frame
+    that grows past :data:`MEDIA_PICTURE_BYTES`. Audio arriving meanwhile is queued
+    behind the held frame, and records dropped before decoding
     (another camera's, another stream's) leave it held, so a frame waits for the next
     decoded video record. When video is lost while a P-frame is held, the P-frame may
     miss its rest and is dropped with the video up to the next keyframe; a held keyframe
@@ -246,7 +251,8 @@ class MediaStream:
         """The codec the last keyframe's video header named."""
         self._held: MediaFrame | None = None
         """The latest video frame, not yet queued: a continuation record may follow."""
-        self._held_parts: list[bytes] = []
+        self._held_parts: list[bytes | bytearray] = []
+        """The held frame's first record, then every later part of it in one buffer."""
         self._held_audio: list[MediaFrame] = []
         """Audio that arrived while a video frame was held, queued after it."""
         self._last_video_at: float | None = None
@@ -448,7 +454,7 @@ class MediaStream:
             self._log_summary()
             self._closed = True
         self._frames.clear()
-        self._held = None
+        self._held, self._held_parts = None, []
         self._held_audio = []
         self._key_wait = None
         if self._key_task is not None:
@@ -626,8 +632,7 @@ class MediaStream:
             if frame is not None and frame.kind is MediaKind.VIDEO:
                 part = not frame.data.startswith(ANNEX_B_STARTS)
                 if part and self._joins_held(frame):
-                    self._continue_held(frame)
-                    return "continuation"
+                    return self._continue_held(frame)
                 self._release_held()  # any other decoded video record ends the hold
             if part and frame is not None and frame.is_keyframe:
                 outcome = "not_annex_b"
@@ -759,22 +764,41 @@ class MediaStream:
             and (held.is_keyframe or not part.is_keyframe)
         )
 
-    def _continue_held(self, part: MediaFrame) -> None:
+    def _continue_held(self, part: MediaFrame) -> str:
         """Join a record that does not start with a start code to the held frame: the
-        rest of its picture."""
+        rest of its picture. A picture that passes :data:`MEDIA_PICTURE_BYTES` with it is
+        dropped, with the video up to the next keyframe. Returns the record's outcome."""
         counters = self._session._media_counters
         if part.is_keyframe:
             counters.keyframe_continuations += 1
         else:
             counters.pframes_without_start_code += 1
-        self._held_parts.append(part.data)
+        if sum(map(len, self._held_parts)) + len(part.data) > MEDIA_PICTURE_BYTES:
+            self._need_keyframe = True
+            self._lagging = False
+            self._drop_held()
+            if self._throttle.should_log("picture-too-large"):
+                _LOGGER.warning(
+                    "media (cmd %d ch%d): dropping a picture of more than %d bytes; "
+                    "video resumes at the next keyframe",
+                    self.command,
+                    self.channel,
+                    MEDIA_PICTURE_BYTES,
+                )
+            return "part_dropped"
+        if len(self._held_parts) == 1:
+            self._held_parts.append(bytearray())
+        self._held_parts[1] += part.data
+        return "continuation"
 
     def _drop_held_pframe(self) -> None:
-        """Drop a held P-frame when video is lost: the lost record may be its rest. The
-        audio held behind it is queued; a held keyframe is kept."""
-        held = self._held
-        if held is None or held.is_keyframe:
-            return
+        """Drop a held P-frame when video is lost: the lost record may be its rest. A held
+        keyframe is kept."""
+        if self._held is not None and not self._held.is_keyframe:
+            self._drop_held()
+
+    def _drop_held(self) -> None:
+        """Drop the held frame; the audio held behind it is queued."""
         self._held, self._held_parts = None, []
         self._frames.extend(self._held_audio)
         self._held_audio = []
