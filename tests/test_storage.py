@@ -701,6 +701,109 @@ async def test_a_failed_scheduled_save_is_logged_not_raised(
     assert not cache.cancel_scheduled_save()  # tried once, not for ever
 
 
+class _GatedStore(_CountingStore):
+    """Each write waits for ``gate``; ``started`` counts the writes begun."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.gate = asyncio.Event()
+        self.started = 0
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.started += 1
+        await self.gate.wait()
+        await super().async_save(data)
+
+
+async def _loaded(store: Store) -> SessionCache:
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    return cache
+
+
+async def test_a_closed_cache_writes_nothing_until_it_is_reopened() -> None:
+    store = _CountingStore()
+    cache = await _loaded(store)
+    cache.schedule_save(3600)
+    await cache.async_close()
+    assert (store.saves, cache.closed) == (1, True)
+    assert not cache.cancel_scheduled_save()
+    cache.schedule_save(3600)
+    assert not cache.cancel_scheduled_save()
+    with pytest.raises(StorageError):
+        await cache.async_save()
+    await cache.async_close()
+    assert store.saves == 1
+
+    await cache.async_reopen()
+    await cache.async_save()
+    cache.schedule_save(0)
+    await asyncio.sleep(0.01)
+    assert store.saves == 3
+    await cache.async_close()
+    assert store.saves == 4
+
+
+async def test_a_close_waits_for_a_save_under_way_and_refuses_those_behind_it() -> None:
+    store = _GatedStore()
+    cache = await _loaded(store)
+    before = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0)
+    closes = [asyncio.create_task(cache.async_close()) for _ in range(2)]
+    await asyncio.sleep(0)
+    behind = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0.01)
+    assert store.started == 1
+    assert not any(task.done() for task in (before, *closes, behind))
+    store.gate.set()
+    await asyncio.gather(before, *closes)
+    with pytest.raises(StorageError):
+        await behind
+    assert store.saves == 2
+
+
+@pytest.mark.parametrize("cut", ["failed", "cancelled"])
+async def test_a_second_close_writes_what_the_first_could_not(cut: str) -> None:
+    store = _GatedStore(fail=cut == "failed")
+    cache = await _loaded(store)
+    closing = asyncio.create_task(cache.async_close())
+    await asyncio.sleep(0)
+    if cut == "cancelled":
+        closing.cancel()
+    store.gate.set()
+    with pytest.raises(OSError if cut == "failed" else asyncio.CancelledError):
+        await closing
+    with pytest.raises(StorageError, match="closed"):
+        await cache.async_save()
+    store.fail = False
+    assert store.data is None
+    await cache.async_close()
+    assert store.data is not None
+
+
+async def test_closing_a_cache_never_loaded_writes_nothing() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_close()
+    with pytest.raises(StorageError):
+        await cache.async_save()
+    assert store.saves == 0
+
+
+async def test_a_call_begun_during_the_last_save_does_not_reopen_the_cache() -> None:
+    store = _GatedStore()
+    cache = await _loaded(store)
+    closing = asyncio.create_task(cache.async_close())
+    await asyncio.sleep(0)
+    await cache.async_reopen()
+    store.gate.set()
+    await closing
+    assert cache.closed
+    assert store.saves == 1
+    await cache.async_reopen()
+    assert not cache.closed
+
+
 async def test_save_before_load_merges_over_the_stored_document() -> None:
     store = MemoryStore(
         {

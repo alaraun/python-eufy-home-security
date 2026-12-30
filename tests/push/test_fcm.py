@@ -708,6 +708,23 @@ async def test_delivery_state_is_saved_later_and_on_stop() -> None:
     assert list(saves[-1]["push"]["seen_spans"]) == ["s1"]
 
 
+async def test_a_stop_that_ends_after_the_clients_close_saves_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = MemoryStore()
+    cache = SessionCache(store, SYNTHETIC.email)
+    await cache.async_load()
+    listener = _bare_listener(cache, [])
+    listener._on_message({"type": "30", "span_id": "s1", "payload": ""}, "p1", None)
+    await cache.async_close()
+    assert store.data is not None
+    assert list(store.data["push"]["seen_spans"]) == ["s1"]
+    store.data = None
+    await listener.async_stop()
+    assert store.data is None
+    assert "not saved" not in caplog.text
+
+
 async def test_dedupe_falls_back_to_persistent_id() -> None:
     events: list[SecurityEvent] = []
     listener = _bare_listener(_throwaway_cache(), events)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -134,7 +136,12 @@ from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.push.decode import decode_push
 from eufy_home_security.rtc._tasks import cancel_and_wait
 from eufy_home_security.station import Station
-from eufy_home_security.storage import CACHE_SECTIONS, CACHE_VERSION, MemoryStore
+from eufy_home_security.storage import (
+    CACHE_SECTIONS,
+    CACHE_VERSION,
+    MemoryStore,
+    async_forget_account,
+)
 from eufy_home_security.testing import (
     SYNTHETIC,
     FakeCloud,
@@ -4294,7 +4301,8 @@ async def test_a_cancelled_close_whose_save_fails_ends_cancelled(
     caplog.set_level(logging.DEBUG, logger=client_module.__name__)
     parts = ClosingClient("station A")
     eufy = await parts.start()
-    monkeypatch.setattr(eufy.cache, "async_save", AsyncMock(side_effect=StorageError("disk full")))
+    failing = AsyncMock(side_effect=StorageError("disk full"))
+    monkeypatch.setattr(eufy.cache._store, "async_save", failing)
     closing = asyncio.create_task(eufy.async_close())
     async with asyncio.timeout(2):
         await parts.entered.wait()
@@ -4328,7 +4336,7 @@ async def test_a_close_logs_the_error_that_ended_the_refresh_and_stops_the_rest(
 @pytest.mark.parametrize("held", ["refresh", "push", "station A", "save"])
 async def test_a_second_close_ends_what_an_interrupted_one_left(held: str) -> None:
     """Every task cancelled, as when the loop ends: the part under way is cut short, the
-    close goes on with the rest, and the next one ends that part."""
+    close goes on with the rest, and the next one ends that part. Only one close saves."""
     parts = ClosingClient(held)
     eufy = await parts.start()
     closing = asyncio.create_task(eufy.async_close())
@@ -4346,7 +4354,7 @@ async def test_a_second_close_ends_what_an_interrupted_one_left(held: str) -> No
     if held == "refresh":  # its task is gone with the cancel
         ends.insert(0, held)
     assert sorted(ends) == sorted(CLOSE_PARTS[:-1])
-    assert parts.ended[-1] == "save"
+    assert parts.ended.count("save") == 1
     assert eufy.stations == {}
 
 
@@ -4361,7 +4369,7 @@ async def test_a_second_close_during_a_close_does_not_wait_for_the_first() -> No
         assert parts.ended == ["refresh", "push", "unsubscribe", "save"]
         parts.release.set()
         await closing
-    assert parts.ended[4:] == ["station A", "station B", "save"]
+    assert parts.ended[4:] == ["station A", "station B"]  # nothing saved after a close returned
 
 
 async def test_a_close_started_inside_an_event_callback_has_begun_when_it_returns() -> None:
@@ -4381,6 +4389,91 @@ async def test_a_close_started_inside_an_event_callback_has_begun_when_it_return
     async with asyncio.timeout(2):
         await closes[0]
     assert parts.ended == CLOSE_PARTS
+
+
+async def test_a_start_still_running_at_the_close_asks_and_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its push part ends after the close; its local part would refresh the list for a
+    lock no station serves, now and on its interval."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_self: StubPush) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(StubPush, "async_start", held)
+    cloud = FakeCloud(devices=[wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store, cloud_state_refresh=0.01)
+        await eufy.async_discover()
+        starting = asyncio.create_task(eufy.async_start())
+        await entered.wait()
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten, asked = copy.deepcopy(store.data), len(cloud.calls)
+        release.set()
+        await starting
+        await asyncio.sleep(0.05)
+        assert store.data == forgotten
+        assert len(cloud.calls) == asked
+        await eufy.async_close()
+        assert store.data == forgotten
+
+
+async def test_a_refresh_still_loading_model_data_at_the_close_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client with a lock and no station loads that data before it asks the cloud."""
+    cloud = FakeCloud(devices=[wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    entered, release = threading.Event(), threading.Event()
+
+    def held(_codes: object) -> None:
+        entered.set()
+        release.wait(5)
+
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store)
+        await eufy.async_discover()
+        monkeypatch.setattr("eufy_home_security.client.load_device_data", held)
+        refresh = asyncio.create_task(eufy.async_refresh_cloud_state())
+        await asyncio.to_thread(entered.wait, 5)
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten = copy.deepcopy(store.data)
+        release.set()
+        await asyncio.wait({refresh})
+        assert store.data == forgotten
+        assert isinstance(refresh.exception(), StorageError)
+
+
+async def test_a_station_read_still_running_at_the_close_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cloud refresh that follows the read lists the account's lock again."""
+    cloud = FakeCloud(devices=[station_device(), camera_device(), wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_station: Station, *, wake: bool = False) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(Station, "async_update", held)
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store)
+        (station,) = await eufy.async_discover()
+        reading = asyncio.create_task(station.async_get_config(refresh=True))
+        await entered.wait()
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten = copy.deepcopy(store.data)
+        release.set()
+        await asyncio.wait({reading})
+        assert store.data == forgotten
+        assert isinstance(reading.exception(), StorageError)
 
 
 async def test_a_close_whose_save_fails_writes_nothing_later() -> None:

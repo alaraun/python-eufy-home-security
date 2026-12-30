@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -65,7 +66,8 @@ class Mega(FakeMega):
         self.answer: dict[str, str] = {}
         self.offline = False
         self.call_hook: Callable[[str], object] = lambda _endpoint: None
-        """Called with the endpoint of each request before its delay."""
+        """Called with the endpoint of each request before its delay; an awaitable it
+        returns holds the request."""
 
     def _delayed(
         self, endpoint: str, callback: Callable[..., CallbackResult], region: str = ""
@@ -73,7 +75,8 @@ class Mega(FakeMega):
         answer = super()._delayed(endpoint, callback, region)
 
         async def cb(url: str, **kwargs: Any) -> Any:
-            self.call_hook(endpoint)
+            if inspect.isawaitable(held := self.call_hook(endpoint)):
+                await held
             return await answer(url, **kwargs)
 
         return cb
