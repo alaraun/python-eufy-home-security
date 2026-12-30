@@ -59,8 +59,9 @@ automatically, so do not add this repository to HACS.
   the broker.
 
 Pure `asyncio` on `aiohttp`, `cryptography`, `firebase-messaging` and `protobuf`: no
-Node.js bridge, no add-on, no threads (the optional MQTT extra's `aiomqtt` runs its
-broker connect step, name lookup to TLS handshake, in the event loop's executor).
+Node.js bridge, no add-on. Everything runs on the event loop but for a small thread per
+P2P session that only sends keepalives, work handed to worker threads (files, model data,
+name lookups), and the optional MQTT extra's broker connect step up to its TLS handshake.
 
 ## Status
 

@@ -104,6 +104,13 @@ the modulus a 256-character hex string the 401 blob opens to. A private call's c
 key (16 of `[0-9A-Za-z]`) and IV (12), and its ICE username (5 ice-chars) and password
 (23), are random strings. The LOGIN key exchange is **[verified]**; the rest is **[app]**.
 
+This protects little against someone who can record the packets. The packet id is in the
+header, which is not encrypted, and overwrites the last 10 of the 16 characters, so 6
+characters of the session key are all that is secret, the same 6 for every packet of a
+login: few enough to try them all. Who finds them reads what the login sealed, the
+station identity and the keys of its calls included. The protocol sets the key this way;
+a client cannot send anything stronger.
+
 ## Sequence
 
 What the client sends is built in `rtc/signaling.py`; `rtc/client.py` runs the

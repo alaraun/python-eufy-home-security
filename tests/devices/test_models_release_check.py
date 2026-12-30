@@ -273,7 +273,8 @@ def _latest_tag() -> str | None:
     if git is None:
         return None
     result = subprocess.run(
-        [git, "describe", "--tags", "--abbrev=0"],
+        # HEAD^: a run on a pushed tag has that tag, whose keys are recorded only after it.
+        [git, "describe", "--tags", "--abbrev=0", "HEAD^"],
         cwd=ROOT,
         capture_output=True,
         text=True,

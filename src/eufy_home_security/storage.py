@@ -9,7 +9,8 @@ unattended.
 The library never decides *where* that lives. It takes a :class:`Store` — anything
 with ``async_load()`` / ``async_save(data)``. Home Assistant's
 ``homeassistant.helpers.storage.Store`` already has exactly that shape and can be
-passed in directly; :class:`JsonFileStore` serves the CLI and scripts, and
+passed in directly, created with ``private=True`` (its default file is readable by every
+user of the host); :class:`JsonFileStore` serves the CLI and scripts, and
 :class:`MemoryStore` serves tests.
 """
 

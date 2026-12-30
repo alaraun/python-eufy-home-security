@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:  # release.yml, before it publishes
 
 permissions:
   contents: read
@@ -86,6 +87,6 @@ jobs:
       - run: uv run --no-project python scripts/check_dist.py --dist dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: dist-ci  # not `dist`: a release run calls this workflow and uploads its own
           path: dist/
           if-no-files-found: error

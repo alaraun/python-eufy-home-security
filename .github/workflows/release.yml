@@ -69,6 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      artifact-id: ${{ steps.dist.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,15 +87,29 @@ jobs:
           test "v$version" = "$TAG" || { echo "tag $TAG != project version $version"; exit 1; }
       - run: uv build --no-sources
       - run: uv run --no-project python scripts/check_dist.py --dist dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
 
+  # The same checks a pull request passes, on the commit that is released: the release PR
+  # itself gets no CI run (see the top), and the push run of main does not hold this one.
+  checks:
+    needs: release-please
+    if: >-
+      !cancelled() && (github.ref_type == 'tag'
+      || needs.release-please.outputs.release_created == 'true')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   publish:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: [build, checks]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success'
+      && needs.checks.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -103,7 +119,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          # by id: any job of the run, the called checks too, can replace an artifact by name
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist/
       # Uploads the verified files unchanged and signs PEP 740 attestations for them (default
       # on); `uv publish` would only upload attestations some other step had produced.
@@ -126,5 +143,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          awk -v v="## ${TAG#v}" '$0 == v {on = 1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          # The heading is `## 0.1.0` or `## [0.1.0](compare link) (date)`.
+          awk -v v="${TAG#v}" '
+            /^## / {if (on) exit; on = $2 == v || index($2, "[" v "](") == 1; next} on
+          ' CHANGELOG.md > notes.md
+          grep -q . notes.md || { echo "CHANGELOG.md has no notes for $TAG"; exit 1; }
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
