@@ -53,7 +53,7 @@ from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc import media_command as media_command_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
-from eufy_home_security.rtc.client import CallEvent, SignalingClient
+from eufy_home_security.rtc.client import DISCOVER_WAITS, CallEvent, SignalingClient
 from eufy_home_security.rtc.codec import BodyType, Header, MessageType
 from eufy_home_security.rtc.command import CommandCipher, is_sealed
 from eufy_home_security.rtc.ice import IceAgent
@@ -74,7 +74,7 @@ from eufy_home_security.rtc.rtcp_channel import STATION_APP_NAME, FrameType
 from eufy_home_security.rtc.rtcp_channel import decode_frame as decode_cc
 from eufy_home_security.rtc.rtcp_channel import encode_frame as encode_cc
 from eufy_home_security.rtc.sdp import SdpInfo
-from eufy_home_security.rtc.signaling import CallEventKind
+from eufy_home_security.rtc.signaling import CallEventKind, login_retry_delays
 from eufy_home_security.testing import SYNTHETIC, short_timeouts
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import (
@@ -88,6 +88,7 @@ from eufy_home_security.testing.rtc_media import (
 
 from .test__tasks import converts_its_cancel
 from .test_media_call import DEVICE, IV, KEY, OTHER_SDP, StubSignaling, offer, open_call, pair
+from .test_session import _Largest
 
 OPEN_BODY = json.dumps({"cmd": 1003, "mChannel": 3, "payload": {"streamtype": 2}}).encode()
 OPEN = LiveCommand(1350, OPEN_BODY)
@@ -1326,6 +1327,73 @@ async def test_a_cancel_while_a_relogin_ends_the_streams_drops_the_client(
         await opener.close()
 
 
+async def test_the_sign_in_bound_stands_still_while_a_relogin_ends_the_streams(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The streams take longer to end than the bound: the open goes on, and what is left of
+    the bound still ends a re-login that gets no answer."""
+    monkeypatch.setattr(live_call_mod, "SIGN_IN_TIMEOUT", 0.4)
+    opener = fake_opener(station)
+    loop = asyncio.get_running_loop()
+
+    class Slow(Aborted):
+        async def abort(self, error: BaseException) -> None:
+            await asyncio.sleep(0.6)
+            opener._streams.clear()
+
+    def hold_a_stream() -> None:
+        client = opener._client
+        assert client is not None
+        opener._streams[cast("Any", Slow())] = client
+
+    try:
+        async with asyncio.timeout(10):
+            await refuse(opener, station, "unavailable", 480)
+            hold_a_stream()
+            await (await open_live(opener)).aclose()
+            opener._failover._relogin_at = None  # the next re-login goes out at once
+            await refuse(opener, station, "unavailable", 480)
+            opener._failover._relogin_at = None
+            hold_a_stream()
+            station.drop_logins = 99
+            began = loop.time()
+            with pytest.raises(DeviceTimeoutError, match="did not log in in time"):
+                await open_live(opener)
+            assert 0.95 < loop.time() - began < 1.5
+            assert current(opener) is None
+    finally:
+        await opener.close()
+
+
+async def test_a_restarted_open_counts_the_end_of_the_streams(station: FakeRtcServer) -> None:
+    """Its time is what is left of the answer timeout of the call it lost."""
+    opener = fake_opener(station)
+
+    class Held(Aborted):
+        async def abort(self, error: BaseException) -> None:
+            await asyncio.Event().wait()
+
+    try:
+        async with asyncio.timeout(5):
+            await refuse(opener, station, "unavailable", 480)
+            client = opener._client
+            assert client is not None
+            opener._streams[cast("Any", Held())] = client
+            with pytest.raises(DeviceTimeoutError, match="did not log in in time"):
+                await opener._open(
+                    3,
+                    open_command=lambda _msg_id: OPEN,
+                    stop_command=STOP,
+                    encrypted=True,
+                    sealed=True,
+                    first_frame_timeout=1,
+                    answer_by=asyncio.get_running_loop().time() + 0.2,
+                )
+            opener._streams.clear()
+    finally:
+        await opener.close()
+
+
 async def test_an_open_during_the_480s_hang_up_logs_in_again_first(
     station: FakeRtcServer,
 ) -> None:
@@ -2199,6 +2267,97 @@ async def test_a_login_that_times_out_by_itself_keeps_its_error_on_the_second_st
             await drop_client(opener)
             with pytest.raises(DeviceTimeoutError, match="answer to LOGIN"):
                 await waiting
+    finally:
+        await opener.close()
+
+
+def test_the_sign_in_bound_covers_a_lost_packet_in_each_step() -> None:
+    first_login_wait = login_retry_delays(_Largest())[0]  # type: ignore[arg-type]
+    slowest = sum(DISCOVER_WAITS) + 2 * first_login_wait
+    assert 0 <= live_call_mod.SIGN_IN_TIMEOUT - slowest <= 5
+    assert live_call_mod.SIGN_IN_TIMEOUT > 2 * failover_mod.RELOGIN_WAIT
+
+
+async def test_an_unanswered_sign_in_ends_at_its_bound_and_the_next_open_signs_in(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(live_call_mod, "SIGN_IN_TIMEOUT", 0.3)
+    station.drop_logins = 99
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(DeviceTimeoutError, match="did not log in in time"):
+                await open_live(opener)
+            assert asyncio.all_tasks() == {asyncio.current_task()}
+            assert current(opener) is None
+            station.drop_logins = 0
+            async with await open_live(opener) as stream:
+                await anext(stream)
+    finally:
+        await opener.close()
+
+
+async def test_an_open_behind_another_ones_sign_in_counts_its_own_time(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second open's time runs while the first one signs in: it signs in itself only
+    for what is left of it."""
+    monkeypatch.setattr(live_call_mod, "SIGN_IN_TIMEOUT", 0.8)
+    station.drop_logins = 99
+    opener = fake_opener(station)
+    loop = asyncio.get_running_loop()
+
+    async def took() -> float:
+        began = loop.time()
+        with pytest.raises(DeviceTimeoutError, match="did not log in in time"):
+            await open_live(opener)
+        return loop.time() - began
+
+    try:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(took())
+            await asyncio.sleep(0.4)
+            second = await took()
+            assert first.done()
+    finally:
+        await opener.close()
+    assert 0.75 < second < 1.1  # 1.2 when its time began after the first one's
+    assert len(sent(station, MessageType.LOGIN)) == 2
+
+
+async def test_a_cancelled_sign_in_lets_the_next_open_sign_in_at_once(
+    station: FakeRtcServer,
+) -> None:
+    station.drop_logins = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            leaving = asyncio.create_task(open_live(opener))
+            while not sent(station, MessageType.LOGIN):
+                await asyncio.sleep(0.01)
+            waiting = asyncio.create_task(open_live(opener))
+            await asyncio.sleep(0.05)
+            leaving.cancel()
+            async with await waiting as stream:
+                await anext(stream)
+            assert leaving.cancelled()
+    finally:
+        await opener.close()
+
+
+async def test_the_sign_in_bound_leaves_out_the_wait_for_the_camera(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A camera that answers its CALL late (a battery camera wakes first)."""
+    monkeypatch.setattr(live_call_mod, "SIGN_IN_TIMEOUT", 0.3)
+    loop = asyncio.get_running_loop()
+    call = station._call
+    monkeypatch.setattr(station, "_call", lambda *args: loop.call_later(0.6, call, *args))
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            async with await open_live(opener) as stream:
+                await anext(stream)
     finally:
         await opener.close()
 

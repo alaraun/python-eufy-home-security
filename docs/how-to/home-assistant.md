@@ -3163,7 +3163,10 @@ lost one is placed again by itself, so a stream closed once it is back
 sends its stop there. An open waits up to 20 s for its answer or its first
 picture, or on the data call 15 s for its answer (a T8223 or T8224 behind a
 T8025, or on its own up to firmware 3.3.7.5 or 3.4.7.5, whose open rides
-it), signing in and placing the calls apart. On its own such a device's
+it), signing in and placing the calls apart. Behind a HomeBase the sign-in, with
+the wait for another open's, ends after 60 s with `DeviceTimeoutError`; the next
+open signs in anew. Live views that end first because the station refused a call
+(480) can add 64 s to it. On its own such a device's
 open first waits up to 60 s more for a data call lost meanwhile, and fails
 with `CommunicationError` when the live call ends during that wait. Once an
 open succeeded, the first picture may take 20 s on every model. A live or

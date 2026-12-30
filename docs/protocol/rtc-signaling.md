@@ -928,7 +928,14 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
 
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
   client per station shared by its live calls (signed in as in [Session](#session) step 1),
-  closed with the last stream. The live CALL takes the [server failover](#server-failover)
+  closed with the last stream. An open waits at most 60 s for that client, its own sign-in
+  or re-login and those of the opens ahead together, else `DeviceTimeoutError` (the
+  library's own bound; a session's sign-in has none beyond its LOGIN retries). Not counted
+  is the time the streams take to end that its own re-login hangs up first: up to 64 s when
+  their TURN server does not answer. An open behind that one counts it, and so does an open
+  that starts again on a new login (below). The CALL, which wakes a battery camera, comes
+  after the sign-in.
+  The live CALL takes the [server failover](#server-failover)
   over the servers the station's live calls learnt, and one the station leaves unanswered
   for 10 s is [placed anew](#unanswered-call). When another open replaces the signaling
   client under an open that still waits for the station (a lost socket, the reset after a
@@ -1095,13 +1102,13 @@ asked while an image's own call runs opens after that call ends (waited for at m
 keyframe, closed or hung up, leaves the image to the next choice (another open view, else
 its own call). The library bounds the image (`DeviceTimeoutError` past each bound): its
 own call gets `RTC_IMAGE_CALL_TIMEOUT` (290 s) from its start to its keyframe, above the
-sum of its steps' bounds (a slow but working sign-in of 60 s or the re-login after a 480
+sum of its steps' bounds (the sign-in of at most 60 s or the re-login after a 480
 of at most 18 s, the station's data call and the live call at 60 s answer, 5 s candidate
 gather and 20 s ICE each, the data call's 8 s for its first message, the 20 s open, the
 20 s first frame and the fresh-keyframe window), and cuts what has no short bound of its
-own (the owner id's cloud read, the LOGIN retries, another open's sign-in or data call,
-a second data call the open places when the first one ended before it); its live stop
-follows (5 s at most). The whole image gets
+own (the owner id's cloud read, the end of the live views a re-login hangs up, another
+open's data call, a second data call the open places when the first one ended before it);
+its live stop follows (5 s at most). The whole image gets
 `RTC_LIVE_IMAGE_TIMEOUT` (580 s): one wait for a view still opening, one keyframe tap on
 an open view and the own call with its stop, each at its own bound, so views that keep
 ending before their keyframe end it too. The hang-up after a bound is local, except that

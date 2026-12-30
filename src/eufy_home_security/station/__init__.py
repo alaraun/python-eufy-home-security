@@ -370,11 +370,12 @@ old) and follow it with a fresh one about 0.2 s later."""
 RTC_IMAGE_CALL_TIMEOUT: Final = 290.0
 """Seconds a live call a live image opens for itself may take from its start to its
 keyframe, then :class:`~..exceptions.DeviceTimeoutError` (library bound, above the sum of
-its steps' bounds: a slow but working sign-in or the re-login after a 480, the station's
+its steps' bounds: the sign-in or the re-login after a 480, the station's
 data call where the open rides it, the live call's answer, candidates and ICE, the open,
 the first frame and the fresh-keyframe window). It also cuts the steps without a short
-bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
-or data call, and a second data call the open places when the first one ended before it.
+bound of their own: the owner id's cloud read, the end of the live views a re-login hangs
+up, another open's data call, and a second one the open places when the first one ended
+before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
 RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
