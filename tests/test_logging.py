@@ -96,6 +96,14 @@ def test_an_invitations_sealed_code_is_masked() -> None:
     assert sealed[:-4] not in str(Payload({"invites": [{"encrypted_data": sealed}]}))
 
 
+def test_a_rejected_dsk_is_masked_in_its_request() -> None:
+    body = {"device_dsks": [{"invalid_dsk": "TESTDSKTESTDSK", "category": "c"}], "invalid_dsks": {}}
+    assert json.loads(str(Payload(body))) == {
+        "device_dsks": [{"invalid_dsk": str(Secret("TESTDSKTESTDSK")), "category": "c"}],
+        "invalid_dsks": {},
+    }
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [

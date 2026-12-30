@@ -72,6 +72,7 @@ from ..exceptions import (
 from ..p2p._json import parse_json
 from ..storage import INSTALL_IDS_KEY, SessionCache
 from . import arming, const, crypto
+from ._redirects import async_request
 from .arming import ArmingGroupList, ArmingGroupLog, ArmingGroupMember
 from .const import DSK_REFRESH_MARGIN
 from .models import (
@@ -5298,10 +5299,9 @@ class EufyCloudApi:
         import aiohttp  # noqa: PLC0415 - deferred so a cache-only run never imports it
 
         _LOGGER.debug("→ GET %s headers=%s", path, Payload(headers))
-        timeout = aiohttp.ClientTimeout(total=const.HTTP_TIMEOUT_SECONDS)
         started = time.monotonic()
         try:
-            async with self._http().get(url, headers=headers, timeout=timeout) as resp:
+            async with async_request(self._http(), url, headers) as resp:
                 status = resp.status
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
@@ -5319,17 +5319,17 @@ class EufyCloudApi:
         """POST ``body`` to ``url`` (``shown`` is what the debug log prints of it).
 
         Returns ``(HTTP status, Retry-After seconds, response text, monotonic start)``.
-        Raises :class:`CommunicationError` when no answer arrives (a client error or the
-        timeout) and :class:`ProtocolError` for an answer that is not text.
+        Raises :class:`CommunicationError` when no answer arrives (a client error, the
+        timeout, a redirect off eufy's https hosts: :func:`~._redirects.async_request`) and
+        :class:`ProtocolError` for an answer that is not text.
         """
         import aiohttp  # noqa: PLC0415 - deferred so a cache-only run never imports it
 
         _LOGGER.debug("→ POST %s headers=%s body=%s", url, Payload(headers), Payload(shown))
         _WIRE.debug("POST %s body %s", url, body)
-        timeout = aiohttp.ClientTimeout(total=const.HTTP_TIMEOUT_SECONDS)
         started = time.monotonic()
         try:
-            async with self._http().post(url, headers=headers, data=body, timeout=timeout) as resp:
+            async with async_request(self._http(), url, headers, data=body) as resp:
                 status = resp.status
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
@@ -5579,10 +5579,11 @@ class EufyCloudApi:
         """The bytes of a picture URL the cloud named: a face record's ``face_url``, a
         push's https ``pic_url``. One GET, at most :data:`~.const.PICTURE_MAX_BYTES`.
 
-        To eufy's own hosts (:data:`~.const.PICTURE_AUTH_DOMAINS`) the request carries
+        To eufy's own hosts (:func:`~.const.is_eufy_host`) the request carries
         ``region``'s session token and ``gtoken``, as the eufy app's image loader does,
-        when a session is held or cached (never a login); any other host gets no
-        credential. ``region`` defaults to :attr:`region`. The URL is never logged.
+        when a session is held or cached (never a login); any other host, one the
+        request is redirected to included, gets no credential. ``region`` defaults to
+        :attr:`region`. The URL is never logged.
 
         Raises :class:`~.exceptions.UnsupportedError` for a URL that is not https,
         :class:`~.exceptions.CloudApiError` (code = the HTTP status) for a refusal,
@@ -5595,8 +5596,9 @@ class EufyCloudApi:
         host = parsed.hostname or ""
         if parsed.scheme != "https" or not host:
             raise UnsupportedError("a picture URL must be https")
-        headers = {"app-name": const.APP_NAME, "model-type": const.MODEL_TYPE}
-        if any(host == d or host.endswith(f".{d}") for d in const.PICTURE_AUTH_DOMAINS):
+        plain = {"app-name": const.APP_NAME, "model-type": const.MODEL_TYPE}
+        headers = dict(plain)
+        if const.is_eufy_host(host):
             try:
                 identity = await self._ensure_session(region or self.region, login=False)
             except NoCachedSessionError:
@@ -5605,10 +5607,9 @@ class EufyCloudApi:
                 headers["x-auth-token"] = identity.auth_token
                 if identity.user_id:
                     headers["gtoken"] = crypto.gtoken(identity.user_id)
-        timeout = aiohttp.ClientTimeout(total=const.HTTP_TIMEOUT_SECONDS)
         limit = const.PICTURE_MAX_BYTES
         try:
-            async with self._http().get(url, headers=headers, timeout=timeout) as resp:
+            async with async_request(self._http(), url, headers, foreign_headers=plain) as resp:
                 status = resp.status
                 body = bytearray()
                 if status == 200:
