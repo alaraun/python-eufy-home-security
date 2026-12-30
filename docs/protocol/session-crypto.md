@@ -269,6 +269,17 @@ These RSA handshakes leave the session with nothing beyond the static key:
   the station's state under any of the three, since the session key authenticates no
   more than the static key does. `SecurityEvent.authenticated` stays False for their
   pushes, and `session_ecb` is never set.
+- **A station that had a key of its own before** (GCM, or an RSA key other than the static key):
+  `EufySecurity` remembers that per station (`stations.<serial>.had_own_key`, never the key) and
+  logs one WARNING when its session later runs under the static key. The session itself is the
+  same: nothing is refused, delayed or sent differently. It is logged once per client until a
+  session has its own key again, and once more after a restart; `SessionStats.own_key_lost` says
+  the same. When the cloud could not be asked for the key (a failed fetch, then its cooldown),
+  `StationSession.own_key` is None and nothing is logged until a later connect gets the cloud's
+  answer. An RSA station that names a new cipher right after a change of owner can be warned
+  about once by mistake, while the owner list may not be fetched again yet: the cloud is then
+  asked under the old owner. A change from GCM to an RSA key of its own is no loss. Judged on
+  the station's main session, once it answered a parameter read.
 - Whether the T84A1 wraps exactly its static key is inferred from the logged key tails
   (2 bytes, two sessions); the comparison runs on the full key. None of these cases is
   verified on hardware.

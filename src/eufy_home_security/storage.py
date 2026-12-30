@@ -112,6 +112,8 @@ KEPT_PARAMS_KEY: Final = "kept_params"
 _LINK_PATH = "link_path"
 # Per-station flag beside it: that link needed a punch because the LAN reply was blocked.
 _LAN_REPLY_BLOCKED = "lan_reply_blocked"
+# Per-station flag: a session of the station had a key of its own (never the key).
+_HAD_OWN_KEY = "had_own_key"
 # Per-station key of the key override (SessionCache.set_key_override).
 _KEY_OVERRIDE = "key_override"
 # ``cloud.mqtt``: each login scope's MQTT certificate and the device set it was asked for.
@@ -264,6 +266,7 @@ class SessionCache:
                                    "dsk": {"key": "…", "expiration": <epoch s>},
                                    "link_path": "lan" | "rendezvous",
                                    "lan_reply_blocked": true,
+                                   "had_own_key": true,
                                    "presets": {"<camera serial>": [{...}, …]}}},
          "refresh_attempts": {"owner": <epoch s>},
          "throttle": {"requests": <epoch s>, "login": {"<region>": <epoch s>},
@@ -733,6 +736,17 @@ class SessionCache:
         flag = entry.pop(_LAN_REPLY_BLOCKED, None)
         path = entry.pop(_LINK_PATH, None)
         return flag is not None or path is not None
+
+    def had_own_key(self, serial: str) -> bool:
+        """Whether a session of ``serial`` once ran under a key of its own."""
+        return self.station(serial).get(_HAD_OWN_KEY) is True
+
+    def note_own_key(self, serial: str) -> bool:
+        """Remember that a session of ``serial`` ran under a key of its own; whether that is
+        news."""
+        news = not self.had_own_key(serial)
+        self.station(serial)[_HAD_OWN_KEY] = True
+        return news
 
     # ── device list ──────────────────────────────────────────────────────────
 

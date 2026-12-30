@@ -750,6 +750,9 @@ class StationSession:
         """Timed-out 1308 requests whose reply may still arrive: (path, expiry)."""
         self._health = HealthCounters()
         self._last_error_name: str | None = None
+        self.own_key_lost = False
+        """See :attr:`SessionStats.own_key_lost`; set by the client, which remembers the
+        station's earlier sessions."""
         self._media_counters = MediaCounters()
         self._supervisor: asyncio.Task[None] | None = None
         self._device_ping_task: asyncio.Task[None] | None = None
@@ -860,6 +863,13 @@ class StationSession:
         station's frames under every encryption type (clear, 1, 2), and none of its
         pushes is authenticated."""
         return self._keys.static_key_session
+
+    @property
+    def own_key(self) -> bool | None:
+        """Whether the session runs under a key of its own: True for a GCM session and an
+        RSA one with its own key, False for a :attr:`static_key_session`. None without a
+        link, over WebRTC, and while the cloud could not be asked for the missing key."""
+        return self._keys.own_key
 
     @property
     def state_authenticated(self) -> bool | None:
@@ -1252,6 +1262,7 @@ class StationSession:
             key_probe=link.key_probe,
             key_override=link.key_override,
             static_key_session=self.static_key_session,
+            own_key_lost=self.own_key_lost,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
             media_pframes_without_start_code=media.pframes_without_start_code,
