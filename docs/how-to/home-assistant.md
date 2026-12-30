@@ -1166,13 +1166,47 @@ them all that is built from the station's parameters: `StationStateChanged`,
 `StationConfigChanged`, `MotionActivity`, `DetectedEventsCounted` and
 `RecordedEventsCounted`. `DeviceOnlineChanged` with `source` `PUSH` can come from a local
 push that is not authenticated. So can the confirmation of an arm, a siren, a lock command
-or a door command. None of these events says which key it came under. A `LockStateChanged`
-or `GarageDoorChanged` with `source` `CLOUD` is the device list's (TLS); a lock's `PUSH`
-and `LOCK` can be either (a push from the cloud or the station, a report over MQTT or the
+or a door command. A `LockStateChanged` or `GarageDoorChanged` with `source` `CLOUD` is the
+device list's (TLS); a lock's `PUSH` and `LOCK` can be either (a push from the cloud or the station, a report over MQTT or the
 station), and `COMMAND` is this client's own command. `stats().state_authenticated` says
-whether the station's state has come under a key only the session holds (see
-`docs/protocol/session-crypto.md`). `SecurityEvent` delivers every camera push and says
-where it came from:
+whether any of the station's state has come under a key only the session holds (see
+`docs/protocol/session-crypto.md`), not whether a given change did.
+
+**The change's own flag.** `AlarmChanged`, `AlarmDelayChanged` and `GuardModeChanged` carry
+`authenticated`, for the frame or push behind that change:
+
+| behind the change | `authenticated` |
+|---|---|
+| a P2P frame under GCM | True |
+| a parameter dump or notify under an RSA session's own key | True |
+| an alarm, alarm-delay or mode-report frame of an RSA session | False: its encryption has no tag, so any bytes decrypt to some state |
+| a P2P frame in clear or under the static key (any frame of a `static_key_session`) | False |
+| a cloud push; the device list's copy of the guard mode | True (TLS) |
+| `SCHEDULE` reported or pushed alone, without the mode in force | False, whatever carried it |
+| an alarm ended by a change to a disarmed mode | that `GuardModeChanged`'s |
+| the result of this client's own arm, when no mode report of the station came before it | False |
+
+On `GuardModeChanged` the flag speaks for the mode in force (`active_mode`), not for the
+selected one (`mode`): the mode in force is what ends an alarm. It takes no part in equality,
+and an object built without it says False. The other events named above carry no such flag: a
+lock, a door, a device's own alarm, a parameter.
+
+**False is common and no sign of a forgery.** A genuine change reads False when the
+station reports `SCHEDULE` alone after a user selected it; for every alarm, alarm-delay
+and mode-report frame of an RSA session; and for an arm of your own that no mode report
+preceded.
+
+- Use it to say the truth about a change, for example as an attribute of the alarm event or
+  in the log.
+- **Do not ignore an alarm's end, or wait for a second one, because it is False.** The
+  library has ended the alarm by then, so an authenticated end that follows is a repeat and
+  emits nothing: the alarm would stay on in Home Assistant. A genuine station can send its
+  state under the static key too, for example before the session's first parameter read.
+- True proves origin, not freshness: a recorded frame can be sent again within the session.
+- A repeat never changes the flag: `station.last_alarm.authenticated` stays as it was when
+  the alarm started or ended. The other fields of `last_alarm` are the last report's.
+
+`SecurityEvent` delivers every camera push and says where it came from:
 
 | `event.frame_cipher` | `event.authenticated` | meaning |
 |---|---|---|
@@ -1181,8 +1215,9 @@ where it came from:
 | `FrameCipher.ECB`, `event.session_ecb` | `True` | a P2P push under an RSA session's key (legacy firmware) |
 | `None` | `True` | a cloud push (TLS) |
 
-- Let only an authenticated event drive a security decision: clearing TRIGGERED,
-  setting `changed_by`, attributing an arm to a keypad or fob.
+- Let only an authenticated `SecurityEvent` drive a security decision: clearing TRIGGERED
+  (`AlarmChanged` ends it whatever its flag, see above), setting `changed_by`, attributing
+  an arm to a keypad or fob.
 - Show an unauthenticated detection as a detection, but never let it change the alarm
   state.
 - `authenticated` proves origin, not freshness: a GCM frame can be replayed within a
@@ -1392,7 +1427,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
   (verified), `KEYPAD` or `HOMEBASE` when a stop named one, `duration_s` the tone's
   length over P2P. `at` is when the library saw the change (UTC, aware: the time to show
   as "triggered at"), `event_time` the time an alarm push carries itself (the station's
-  trigger time where its payload names one), None for a P2P frame or a disarm. A cloud-only station gets no end when the alarm times out: expect it
+  trigger time where its payload names one), None for a P2P frame or a disarm.
+  `authenticated` says whether the frame or push behind the change proves it ("Which events
+  to trust" above). A cloud-only station gets no end when the alarm times out: expect it
   to stay triggered until a stop or disarm, or end it on a timer of your own. The same
   state is on the station: `station.alarming` (bool) and `station.last_alarm` (the last
   `AlarmChanged`, None before any), already set when a subscriber receives the event, so

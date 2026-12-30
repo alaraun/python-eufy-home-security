@@ -40,7 +40,8 @@ applies per channel (``docs/protocol/events.md`` § Device alarm state).
 Arming and disarming also send ``[0, 0]`` tone and siren frames on each channel. The
 station sends these frames under GCM, and some under the static key (the light frame
 after an ECB 1400 write, 16 bytes); the session takes them under any encryption, as the
-eufy app does, and only GCM or an RSA session's own key authenticates them.
+eufy app does. Only GCM proves one: ECB has no tag, so under an RSA session's own key any
+16 bytes decrypt to some event type.
 
 The light frame's value is filed into the camera's param 1400, as the eufy app files it,
 until the next dump (or write, or light frame) replaces it. Right after an ECB 1400
@@ -117,14 +118,17 @@ class AlarmFrame:
         confirmation."""
         return self.alarm_on if by_type else self.alarm_state
 
-    def alarm_change(self, station_sn: str, *, at: datetime) -> AlarmChanged | None:
+    def alarm_change(
+        self, station_sn: str, *, at: datetime, authenticated: bool = False
+    ) -> AlarmChanged | None:
         """The alarm state an alarm-tone frame (1201) reports; None for other frames.
 
         An event type that :attr:`alarm_on` reads on starts the alarm (``duration_s``
         from the seconds, None when 0); any other ends it, an
         :class:`~..events.AlarmStopSource` (16 from the app) naming its source. ``at``
-        is when the frame arrived (the frame carries no time of its own). Emit it only on
-        a transition: arming sends ``[0, 0]`` on every channel.
+        is when the frame arrived (the frame carries no time of its own), ``authenticated``
+        whether it came under GCM. Emit it only on a transition: arming sends ``[0, 0]`` on
+        every channel.
         """
         if self.param_id != FrameType.ALARM_TONE_NOTIFY:
             return None
@@ -143,12 +147,15 @@ class AlarmFrame:
             duration_s=(seconds or None) if alarming else None,
             stop_source=stop,
             at=at,
+            authenticated=authenticated,
         )
 
-    def delay_change(self, station_sn: str, *, at: datetime) -> AlarmDelayChanged | None:
+    def delay_change(
+        self, station_sn: str, *, at: datetime, authenticated: bool = False
+    ) -> AlarmDelayChanged | None:
         """The alarm delay an alarm-delay frame (1164) reports, by :attr:`alarm_state`:
         a start with the seconds left, an end, or None (no state; any other frame).
-        ``at`` is when the frame arrived."""
+        ``at`` and ``authenticated`` as for :meth:`alarm_change`."""
         state = self.alarm_state if self.param_id == FrameType.ALARM_DELAY_NOTIFY else None
         if state is None:
             return None
@@ -159,6 +166,7 @@ class AlarmFrame:
             alarm_type=self.values[0] or None,
             seconds=self.seconds_left if state else None,
             at=at,
+            authenticated=authenticated,
         )
 
 

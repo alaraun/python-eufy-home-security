@@ -228,6 +228,7 @@ class ParamState:
             stamps,
             source=EventSource.CLOUD,
             origin_kind=ParamOrigin.CLOUD,
+            authenticated=True,  # over TLS from eufy's servers
         )
         self.complete_dump(None)
         return len(fresh)
@@ -241,7 +242,9 @@ class ParamState:
         )
         self._apply_values(block, values, "local write", ParamOrigin.LOCAL_WRITE, at)
 
-    def apply_notify(self, channel: int, values: Mapping[int, str]) -> None:
+    def apply_notify(
+        self, channel: int, values: Mapping[int, str], *, authenticated: bool = False
+    ) -> None:
         """Merge the values of a parameter notify about ``channel`` (the frame's device).
 
         On a standalone device a notify about one of its paired devices' channels is that
@@ -253,7 +256,7 @@ class ParamState:
             None,
         )
         block = channel if own is None or channel in self.paired_channels else own
-        self._apply_values(block, values, "notify", ParamOrigin.NOTIFY)
+        self._apply_values(block, values, "notify", ParamOrigin.NOTIFY, authenticated=authenticated)
 
     def _apply_values(
         self,
@@ -262,6 +265,8 @@ class ParamState:
         origin: str,
         kind: ParamOrigin,
         at: float | None = None,
+        *,
+        authenticated: bool = False,
     ) -> None:
         """Merge ``values`` of the dump block labelled ``block``, dated ``at`` (default now);
         signal the listeners."""
@@ -277,7 +282,13 @@ class ParamState:
             },
             aliases=self._block_aliases,
         )
-        self.merge_dump(dump, origin, time.time() if at is None else at, origin_kind=kind)
+        self.merge_dump(
+            dump,
+            origin,
+            time.time() if at is None else at,
+            origin_kind=kind,
+            authenticated=authenticated,
+        )
         self.notify_dump_listeners()
 
     def ingest_dump(self, dump: ParamDump, obj: Mapping[str, Any]) -> None:
@@ -301,11 +312,13 @@ class ParamState:
         *,
         source: EventSource = EventSource.P2P,
         origin_kind: ParamOrigin | None = None,
+        authenticated: bool = False,
     ) -> None:
         """Merge ``dump`` into the held parameters: emit each change, then the guard modes.
 
         ``stamps`` date values by parameter id (a cloud snapshot); others date from ``now``.
-        ``origin_kind`` marks the values as not a dump's (:attr:`param_origins`). A change is
+        ``origin_kind`` marks the values as not a dump's (:attr:`param_origins`);
+        ``authenticated`` goes on the guard-mode change they make. A change is
         a held value that moved; a notify's first value of a parameter is one too, since
         the station sent it because it moved.
         """
@@ -369,7 +382,7 @@ class ParamState:
                 )
         mode, active = dump.guard_mode, dump.active_mode
         if mode is not None or active is not None:
-            self.set_modes(mode, active, source=source)
+            self.set_modes(mode, active, source=source, authenticated=authenticated)
 
     def take_alarm_value(self, channel: int, param_id: int, new: str | None) -> None:
         """File an alarm frame's value as the station's own; emit ParamChanged when it moved."""
@@ -483,8 +496,10 @@ class ParamState:
         active: GuardMode | int | None,
         *,
         source: EventSource = EventSource.P2P,
+        authenticated: bool = False,
     ) -> None:
-        """Apply the modes the station reported; emit :class:`GuardModeChanged` on a change."""
+        """Apply the modes the station reported; emit :class:`GuardModeChanged` on a change,
+        ``authenticated`` when the origin is proven and named the mode in force."""
         before = (self._guard_mode, self._active_mode)
         if not self.apply_modes(mode, active) or self._guard_mode is None:
             return
@@ -498,5 +513,7 @@ class ParamState:
                 active_mode=self._active_mode,
                 source=source,
                 origin=GuardModeOrigin.REPORT,
+                # SCHEDULE alone leaves the mode in force as an earlier frame set it.
+                authenticated=authenticated and (active is not None or mode != GuardMode.SCHEDULE),
             )
         )
