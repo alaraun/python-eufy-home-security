@@ -83,6 +83,17 @@ def security_host(region: str) -> str:
     return _SECURITY_HOSTS[check_region(region)]
 
 
+#: eufy's own domains; every cloud host above is in one of them.
+EUFY_DOMAINS: Final = ("eufylife.com", "eufy.com")
+
+
+def is_eufy_host(host: str) -> bool:
+    """Whether ``host`` is one of eufy's own, which may get the account's headers: a
+    request redirected there, and a picture URL (the eufy app's image loader sends the
+    token there too). Any other host (a signed storage URL) gets none."""
+    return any(host == d or host.endswith(f".{d}") for d in EUFY_DOMAINS)
+
+
 # ── MegaCrypto keys ──────────────────────────────────────────────────────────
 
 # The eufy.com ("basic") realm preset: encrypts the client public key of the
@@ -177,9 +188,6 @@ ARMING_GROUP_LOGS_PATH: Final = "/v3/house/get_guard_logs"
 # The cloud's face records by AI face id, security realm (see docs/protocol/events.md
 # § Push pictures).
 FACES_BY_IDS_PATH: Final = "/v3/aiassis/get_faces_by_ids"
-#: Hosts whose picture URLs get the session's token and ``gtoken``, as the eufy app's
-#: image loader sends them; any other host (a signed storage URL) gets no credential.
-PICTURE_AUTH_DOMAINS: Final = ("eufylife.com", "eufy.com")
 #: The largest picture a URL fetch reads; a longer body is refused.
 PICTURE_MAX_BYTES: Final = 8 * 1024 * 1024
 

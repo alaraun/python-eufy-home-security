@@ -37,6 +37,11 @@ Code: `src/eufy_home_security/cloud/crypto.py` (pure primitives),
 - `POST mega-{region}-pr.eufy.com/passport/estimate_domain` names a country's cluster;
   the library uses it to find the home region of the login country (see
   [Login country](#login-country)).
+- A redirect is followed as `aiohttp` does (the tenth in a row fails), but the account's
+  headers and body go only to https on the same host, `*.eufy.com` or `*.eufylife.com`. A
+  signed call (the login and the key exchanges included) redirected anywhere else is not
+  followed and fails as an unreachable cloud does (`CommunicationError`, naming the host).
+  No redirect by eufy has been seen **[open]**.
 
 ## Request envelope (MegaCrypto)
 
@@ -580,8 +585,9 @@ record is left out. Not yet seen live: no captured push has carried a face id.
 `EufyCloudApi.async_fetch_picture(url)` downloads such a picture (and a push's https
 `pic_url`): one GET with `app-name` and `model-type`; on eufy's own hosts
 (`*.eufylife.com`, `*.eufy.com`) also the session's `x-auth-token` and `gtoken`, as the
-app's image loader sends on every picture request; elsewhere no credential. https only,
-at most 8 MiB.
+app's image loader sends on every picture request; elsewhere no credential, also when
+eufy's host redirects there. The URL must be https; a redirect to plain http is followed
+without a credential. At most 8 MiB.
 
 ## Arming groups
 
