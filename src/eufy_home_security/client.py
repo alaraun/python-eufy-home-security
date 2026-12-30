@@ -2961,6 +2961,9 @@ class EufySecurity:
                     active_mode=active,
                     source=admitted.source,
                     origin=GuardModeOrigin.PUSH,
+                    # SCHEDULE alone leaves the mode in force as an earlier frame set it.
+                    authenticated=admitted.authenticated
+                    and (admitted.mode is not None or mode != GuardMode.SCHEDULE),
                 )
             )
 
@@ -2969,7 +2972,9 @@ class EufySecurity:
         self._bus.emit(event)
         in_force = event.mode if event.active_mode is None else event.active_mode
         if isinstance(in_force, GuardMode) and in_force.is_disarmed:
-            alarm = self._alarms.disarmed(event.station_sn, event.source)
+            alarm = self._alarms.disarmed(
+                event.station_sn, event.source, authenticated=event.authenticated
+            )
             if alarm is not None:
                 self._emit_alarm(alarm)
 

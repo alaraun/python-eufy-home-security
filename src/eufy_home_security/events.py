@@ -1287,6 +1287,13 @@ class GuardModeChanged:
     ``source`` is the channel that delivered it, ``origin`` what it was taken from: the
     station's own state (``REPORT``; with ``source`` P2P a live report) or an arming
     push (``PUSH``, either channel).
+
+    ``authenticated`` speaks for the mode in force, not for the selected one: True when a
+    frame or push of proven origin (:attr:`AlarmChanged.authenticated`; a parameter dump or
+    notify also under an RSA session's own key, the cloud's copy too) named it, as a mode in
+    force or by selecting a mode other than SCHEDULE. False when SCHEDULE was reported
+    alone, since the mode in force is then the one held before; for a ``0x047F`` report of an
+    RSA session; and for the result of this client's own arm. Not part of equality.
     """
 
     station_sn: str
@@ -1294,6 +1301,7 @@ class GuardModeChanged:
     source: EventSource
     active_mode: GuardMode | int | None = None
     origin: GuardModeOrigin = GuardModeOrigin.REPORT
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1319,6 +1327,13 @@ class AlarmChanged:
     equality. ``event_time`` is the time the change carries itself (UTC): an alarm
     push's :attr:`SecurityEvent.event_time_ms`, the station's trigger time where the
     push's payload names one; None for a P2P frame or a disarm, which carry none.
+
+    ``authenticated`` says whether the frame or push behind this change proves its origin
+    and the state: True for a P2P frame under GCM and for a cloud push; a disarm that ended
+    the alarm passes on its own (:attr:`GuardModeChanged.authenticated`). False means it
+    could be forged, not that it is: a genuine station can send its state under the static
+    key, and the alarm frames of an RSA session always read False. True proves origin, not
+    freshness: a recorded frame can be sent again within the session. Not part of equality.
     """
 
     station_sn: str
@@ -1330,6 +1345,7 @@ class AlarmChanged:
     stop_source: AlarmStopSource | None = None
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
     event_time: datetime | None = None
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1349,6 +1365,7 @@ class AlarmDelayChanged:
     that moved, and the alarm's tone frame its channel once the alarm starts.
 
     ``at`` is when the library saw the frame (UTC, the host clock); not part of equality.
+    ``authenticated``: the frame came under GCM (:attr:`AlarmChanged.authenticated`).
     """
 
     station_sn: str
@@ -1359,6 +1376,7 @@ class AlarmDelayChanged:
     seconds: int | None = None
     """Seconds until the alarm sounds, on a start."""
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2053,8 +2071,9 @@ class AlarmTracker:
 
     * :meth:`report` takes an :class:`AlarmChanged` from a station session (the
       station's alarm frames, taken under any encryption: one in clear or under the
-      static key proves nothing about its origin): applied at once, stamped with the
-      host clock;
+      static key proves nothing about its origin, see :attr:`AlarmChanged.authenticated`):
+      applied at once, stamped with the host clock. One that repeats the known state changes
+      nothing, whatever it proves;
     * :meth:`push` turns an ALARM push into an :class:`AlarmChanged`, or None. A push
       that is unauthenticated, older than :data:`ALARM_PUSH_MAX_AGE_SECONDS`, or older
       than the station's last transition (a late trigger after the alarm ended) is
@@ -2107,14 +2126,24 @@ class AlarmTracker:
             stop_source=None if alarming else _enum_or_none(AlarmStopSource, event.alarm_type),
             at=_utc_ms(now),
             event_time=None if event.event_time_ms is None else _utc_ms(event.event_time_ms),
+            authenticated=event.authenticated,
         )
 
-    def disarmed(self, station_sn: str, source: EventSource) -> AlarmChanged | None:
-        """End the station's alarm on a disarm; None when none was on."""
+    def disarmed(
+        self, station_sn: str, source: EventSource, *, authenticated: bool = False
+    ) -> AlarmChanged | None:
+        """End the station's alarm on a disarm, whose ``authenticated`` the end takes; None
+        when none was on."""
         now = self._now_ms()
         if not self._apply(station_sn, False, now):
             return None
-        return AlarmChanged(station_sn=station_sn, alarming=False, source=source, at=_utc_ms(now))
+        return AlarmChanged(
+            station_sn=station_sn,
+            alarming=False,
+            source=source,
+            at=_utc_ms(now),
+            authenticated=authenticated,
+        )
 
     def _apply(self, station_sn: str, alarming: bool, at_ms: int) -> bool:
         if self.alarming(station_sn) == alarming:

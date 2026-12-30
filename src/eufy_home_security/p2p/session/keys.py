@@ -102,6 +102,12 @@ class SessionKeys:
             and frame_encryption(frame.subheader) == FRAME_SESSION_ECB
         )
 
+    def under_own_key(self, frame: Frame) -> bool:
+        """Whether a decoded ``frame`` names a key only the session holds: GCM, or an RSA
+        session's own key (:meth:`session_ecb_frame`). The latter has no tag: it proves the
+        origin of a body that parses as JSON, not of a binary one, which any block gives."""
+        return frame.cipher == FrameCipher.GCM or self.session_ecb_frame(frame)
+
     def session_key_frame(self, frame: Frame) -> bool:
         """Whether ``frame`` is ECB under an RSA session's key: encryption type 2, or
         type 1 on a static-key session, where both name the same key."""

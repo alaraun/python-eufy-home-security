@@ -337,9 +337,9 @@ one cipher per session silently loses part of the traffic.
 ### Station state under any encryption **[declared, app]**
 
 The library takes station state as the eufy app does: parameter dumps (`0x044F`),
-guard-mode reports (`0x047F`) and alarm frames (`0x04B1`, `0x04B2`, `0x0578`) count under
-whatever encryption they arrive, on every session type. Each is decoded with the key its
-tag and encryption type name, then used like any other state: parameter reads, change
+guard-mode reports (`0x047F`) and alarm frames (`0x04B1`, `0x04B2`, `0x0578`, `0x048C`)
+count under whatever encryption they arrive, on every session type. Each is decoded with the
+key its tag and encryption type name, then used like any other state: parameter reads, change
 events, the arm result and read-back, and the siren confirmation.
 
 | session | frame | decoded with |
@@ -363,13 +363,28 @@ and an RSA session's frames under its own key, are sealed under a key only the s
 holds. They authenticate the origin but not freshness: station → client frames carry no
 seq, so a frame can be replayed within the same session.
 
+ECB has no tag. A body nobody sealed still decrypts to some bytes under an RSA session's own
+key: as a dump or notify it does not parse as JSON and is dropped, as an alarm frame or a
+mode report it reads as some event type or mode. Such a binary frame therefore proves nothing
+on an RSA session. Neither does ECB protect the order of blocks: blocks recorded in the
+session could be put together anew, in JSON too.
+
+A genuine station uses the static key too. In one session a HomeBase 3 sent the light frame
+(`0x0578`) under it until the session's first parameter read and under GCM after that
+([hardware-verification.md](../reference/hardware-verification.md)). So a frame under the
+static key is unproven, not forged.
+
+- `AlarmChanged`, `AlarmDelayChanged` and `GuardModeChanged` carry `authenticated` for the
+  frame or push behind the change: True under GCM, and for a dump or notify under an RSA
+  session's own key; False for the binary frames of an RSA session
+  ([events.md](events.md#alarm-lifecycle)).
 - `SessionStats.state_frames_by_encryption` counts the state frames taken, by encryption:
   on an RSA session `"clear"`, `"type1"`, `"type2"` or `"other"`; on a GCM session
   `"gcm"` or `"ecb"`.
-- `SessionStats.state_authenticated` (information only) is True once state came under a
-  key only the session holds, False while it came only in clear or under the static key
-  (always on a [static-key RSA session](#static-key-rsa-sessions-declared-app)), None
-  before any state.
+- `SessionStats.state_authenticated` (information only) is True once state of any kind, a
+  binary frame included, came under a key only the session holds, False while it came only
+  in clear or under the static key (always on a
+  [static-key RSA session](#static-key-rsa-sessions-declared-app)), None before any state.
 - State in clear, or under the static key on a session that holds a key of its own, is
   logged at INFO once per session, frame type and encryption, naming the station:
   `station state 0x044f arrived under the fixed key (unauthenticated), taken as the eufy

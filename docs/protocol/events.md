@@ -273,7 +273,9 @@ The enum members carry this grading in code (`PushMessageType.evidence`,
 also arrives under the static key (16 bytes) right after an ECB 1400 write, reading 0
 whether the write switched the light on or off in every observed run; it is filed into
 param 1400, as the eufy app files the light notify, and the write's own value replaces it
-once the write's result arrives (after these frames), until the next dump. What that 0
+once the write's result arrives (after these frames), until the next dump. It has also come
+under the static key unasked, before the session's first parameter read
+([session-crypto.md](session-crypto.md#station-state-under-any-encryption-declared-app)). What that 0
 means is not established. The subheader's byte 2 is the channel (255 = the station). Bodies
 are u32le values.
 
@@ -330,8 +332,9 @@ a consumer expires its pending state a little after `seconds` (a grace of about 
 exactly at it.
 
 The session caches the alarm type as param 1164 of the frame's channel (`ParamChanged`)
-and emits `AlarmDelayChanged(station_sn, delaying, channel, alarm_type, seconds, at)` with
-that channel: a start for every frame that starts a countdown (a second trigger restarts
+and emits `AlarmDelayChanged(station_sn, delaying, channel, alarm_type, seconds, at,
+authenticated)` with that channel, `authenticated` saying whether the frame came under GCM:
+a start for every frame that starts a countdown (a second trigger restarts
 it), an end only after a start. An alarm that starts (`AlarmChanged`) ends the delay
 without an end event; a disarm in time ends it as the station reports it. The library
 does not infer the triggering device.
@@ -408,10 +411,15 @@ result), None without one. It comes from the library, not from a frame, and is a
 ### Alarm lifecycle
 
 `AlarmChanged(station_sn, alarming, channel, event_type, duration_s, stop_source,
-source, at, event_time)` is the alarm's state, from both channels. `at` is when the
-library saw the change (UTC, the host clock; not part of equality), `event_time` the
-push's own time (`SecurityEvent.event_time_ms`), None for a tone frame or a disarm. `EufySecurity` passes both through
-one account-wide `AlarmTracker` (`events.py`), so each alarm is one start and one end.
+source, at, event_time, authenticated)` is the alarm's state, from both channels. `at` is
+when the library saw the change (UTC, the host clock; not part of equality), `event_time` the
+push's own time (`SecurityEvent.event_time_ms`), None for a tone frame or a disarm.
+`authenticated` (not part of equality) says whether the frame or push behind the change
+proves its origin and the state
+([session-crypto.md](session-crypto.md#station-state-under-any-encryption-declared-app)):
+True for a tone frame under GCM and for a cloud push, False for any other tone frame (all of
+an RSA session's), and for a disarm the flag of its `GuardModeChanged`. `EufySecurity`
+passes both through one account-wide `AlarmTracker` (`events.py`), so each alarm is one start and one end.
 `Station.alarming` and `Station.last_alarm` hold the station's current state, set before
 the event is emitted:
 
@@ -427,6 +435,9 @@ the event is emitted:
   trigger (3 and 25) and of an app stop (on the camera's channel and on 255).
 - A push more than 300 s old, or older than the station's last transition (a late
   trigger arriving after the alarm ended), is ignored; so is an unauthenticated push.
+- A tone frame is applied under any encryption, an end included. One that repeats the state
+  emits nothing and leaves `Station.last_alarm.authenticated` as it was, whatever it proves
+  itself; the other fields of `last_alarm` become the repeat's.
 - The `SecurityEvent` of each alarm push is still delivered, with `alarm_phase`.
 - **Cloud only:** an alarm that times out sends no push, so without a P2P session it
   stays on until a stop push or a disarm.
@@ -561,6 +572,14 @@ them per station:
   from the last one emitted for that station. A change seen on both channels is emitted once, with the
   source of the channel that delivered it first; the `SecurityEvent` of each arming
   push that passes is still delivered.
+- **`GuardModeChanged.authenticated`** speaks for the mode in force, not for the selected
+  one. It is True when a frame or push of proven origin named that mode: a `0x047F` report
+  under GCM, a dump or notify under GCM or an RSA session's own key, a push that sets a mode,
+  the cloud's copy of the parameters. A selected mode other than `SCHEDULE` names it too. It is
+  False when `SCHEDULE` came alone (param 1224 without 1151, or a push without `mode`): the
+  mode in force is then the one held before, from any frame. It is False for the result of
+  this client's own arm (a station's report that comes before it has made the change
+  already).
 - **`GuardModeChanged.origin`** says which of the two it came from:
   `GuardModeOrigin.REPORT` (the station's own state, over P2P or as the device list's
   copy of its parameters) or `GuardModeOrigin.PUSH` (an arming push, cloud or P2P,

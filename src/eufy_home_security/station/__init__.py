@@ -2186,7 +2186,9 @@ class Station:
     @property
     def last_alarm(self) -> AlarmChanged | None:
         """The last :class:`~..events.AlarmChanged` for this station (its channel, event
-        type, duration or stop source); None before any."""
+        type, duration or stop source); None before any. A repeat of the state replaces
+        all but ``authenticated``: that speaks for the state, as the change that set it did,
+        the other fields are the last report's."""
         return self._alarms.alarm
 
     def note_alarm(self, change: AlarmChanged) -> None:
@@ -2194,13 +2196,17 @@ class Station:
 
         The station records its own session's at once; :class:`~..client.EufySecurity`
         records the ones its tracker makes from a push or a disarm before emitting
-        them. A change for another station is ignored. A transition is also a
+        them. A change for another station is ignored; one that repeats the state keeps the
+        ``authenticated`` the state was set with (:attr:`last_alarm`). A transition is also a
         :class:`~..events.DeviceAlarmChanged` for every device here whose alarm is the
         station's tone (:meth:`device_alarm_on`).
         """
         if change.station_sn != self.serial:
             return
-        was = self._alarms.alarm is not None and self._alarms.alarm.alarming
+        held = self._alarms.alarm
+        was = held is not None and held.alarming
+        if held is not None and held.alarming == change.alarming:
+            change = replace(change, authenticated=held.authenticated)
         self._alarms.alarm = change
         if change.alarming != was:
             self._alarms.emit_device_alarms(

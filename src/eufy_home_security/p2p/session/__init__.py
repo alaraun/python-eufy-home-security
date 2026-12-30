@@ -4166,7 +4166,9 @@ class StationSession:
             value = inbound.alarm_mode()
             _LOGGER.debug("%s: alarm-mode report %s", self._log_name, value)
             if value is not None:
-                self._note_mode_report(as_guard_mode(value))
+                self._note_mode_report(
+                    as_guard_mode(value), authenticated=inbound.frame.cipher == FrameCipher.GCM
+                )
         elif inbound.type in ALARM_FRAME_VALUES and inbound.channel != 0:
             # On the request channel a frame of this type is a command's result (an ECB
             # light write's), not the station's state.
@@ -4296,7 +4298,9 @@ class StationSession:
             )
         if notify.values:
             self._take_state(frame)
-            self._param_state.apply_notify(channel, notify.values)
+            self._param_state.apply_notify(
+                channel, notify.values, authenticated=self._keys.under_own_key(frame)
+            )
 
     def _note_storage(self, obj: Mapping[str, Any]) -> bool:
         """Keep a storage record (asked for or pushed); whether ``obj`` was one.
@@ -4349,7 +4353,12 @@ class StationSession:
             return
         dump = ParamDump()
         self._param_state.ingest_dump(dump, obj)
-        self._param_state.merge_dump(dump, "read" if self._probing else "unsolicited", time.time())
+        self._param_state.merge_dump(
+            dump,
+            "read" if self._probing else "unsolicited",
+            time.time(),
+            authenticated=self._keys.under_own_key(inbound.frame),
+        )
         now = time.monotonic()
         straggler = self._probe_ended_at is not None and now - self._probe_ended_at < PARAM_SETTLE
         if not self._probing and not straggler and self._reprobe_at is None:
@@ -4396,8 +4405,9 @@ class StationSession:
                     and not waiter.done()
                 ):
                     waiter.set_result(None)
-        at = datetime.now(UTC)
-        change = alarm.alarm_change(self.serial, at=at)
+        # GCM only: ECB has no tag, so any block decrypts to some alarm type.
+        at, authenticated = datetime.now(UTC), frame.cipher == FrameCipher.GCM
+        change = alarm.alarm_change(self.serial, at=at, authenticated=authenticated)
         if change is not None:
             for alarming, future in self._tone_waiters:
                 if alarming == change.alarming and not future.done():
@@ -4408,7 +4418,7 @@ class StationSession:
                 self._delaying = False  # the delay ran out into the alarm
             _LOGGER.debug("%s: alarm %s", self._log_name, "on" if change.alarming else "off")
             self._bus.emit(change)
-        delay = alarm.delay_change(self.serial, at=at)
+        delay = alarm.delay_change(self.serial, at=at, authenticated=authenticated)
         if delay is not None and (delay.delaying or self._delaying):
             self._delaying = delay.delaying
             _LOGGER.debug(
@@ -4418,7 +4428,7 @@ class StationSession:
             )
             self._bus.emit(delay)
 
-    def _note_mode_report(self, value: GuardMode | int) -> None:
+    def _note_mode_report(self, value: GuardMode | int, *, authenticated: bool = False) -> None:
         """A ``0x047F`` report: the effective mode.
 
         Outside Schedule (or before the selection is known) the selected mode is the
@@ -4431,11 +4441,11 @@ class StationSession:
         """
         arming = self._arming_to
         if arming is GuardMode.SCHEDULE:
-            self._param_state.set_modes(GuardMode.SCHEDULE, value)
+            self._param_state.set_modes(GuardMode.SCHEDULE, value, authenticated=authenticated)
         elif self._param_state.guard_mode != GuardMode.SCHEDULE or value == arming:
-            self._param_state.set_modes(value, value)
+            self._param_state.set_modes(value, value, authenticated=authenticated)
         else:
-            self._param_state.set_modes(None, value)
+            self._param_state.set_modes(None, value, authenticated=authenticated)
             if self._reprobe_at is None:
                 self._reprobe_at = time.monotonic() + UNSOLICITED_REPROBE_DELAY
         if not self._param_state.dump_carries_mode():
@@ -4453,7 +4463,7 @@ class StationSession:
         """
         encryption = self._keys.state_encryption(frame)
         self._health.state_frames[encryption] += 1
-        if frame.cipher == FrameCipher.GCM or self._keys.session_ecb_frame(frame):
+        if self._keys.under_own_key(frame):
             self._state_authenticated = True
             return
         if self._state_authenticated is None:
