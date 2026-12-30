@@ -132,7 +132,7 @@ class _Sent:
     """A command as built: what goes on the wire and how its answer reads."""
 
     command: int
-    payload: Mapping[str, object] | str
+    payload: Mapping[str, object] | str = field(repr=False)
     head: Mapping[str, object] | None = None
     read: Callable[[Mapping[str, Any]], LockReply] | None = None
     """The through-data answer's reader; None when the station's result is the answer."""

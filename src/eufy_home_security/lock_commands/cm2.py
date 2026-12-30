@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from cryptography.hazmat.primitives import hashes
@@ -85,7 +85,7 @@ class Cm2User:
     (:meth:`~..cloud.models.CloudDevice.station_user_id`), the account's nickname and the
     member's ``short_user_id`` (hex text; absent or empty sends an empty entry)."""
 
-    user_id: str
+    user_id: str = field(repr=False)
     user_name: str
     short_user_id: str | None = None
 
@@ -167,13 +167,13 @@ class Cm2Request:
     """A built 1940 request: the payload to send and what its answer is read with."""
 
     serial: str
-    payload: dict[str, object]
-    """The P2P 1940 payload object."""
-    key: bytes
+    payload: dict[str, object] = field(repr=False)
+    """The P2P 1940 payload object; its ``time`` gives an HKDF request's key away."""
+    key: bytes = field(repr=False)
     """The AES key of the request."""
     time_value: int
     hkdf: bool
-    user_id: str
+    user_id: str = field(repr=False)
     command: int = P2P_COMMAND
 
 

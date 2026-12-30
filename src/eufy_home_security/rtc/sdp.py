@@ -41,6 +41,7 @@ import string
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any, Final
 
 from .._logging import redact
@@ -253,10 +254,10 @@ class CompactOffer:
     """The device's compact offer of a private media call."""
 
     ice_ufrag: str | None
-    ice_pwd: str | None
+    ice_pwd: str | None = dataclass_field(repr=False)
     audio_ssrc: int | None
     video_ssrc: int | None
-    fields: Mapping[str, Any]
+    fields: Mapping[str, Any] = dataclass_field(repr=False)
     """Every field as received (``sg``, ``sgc`` are not interpreted)."""
 
     @classmethod

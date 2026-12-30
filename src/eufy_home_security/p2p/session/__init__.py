@@ -49,7 +49,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from ipaddress import IPv4Network
@@ -449,9 +449,9 @@ class P2PCredentials(CommandIdentity):
     which a station answering with the RSA CONN_INIT needs; None when not held.
     """
 
-    ecc_private_key: str
+    ecc_private_key: str = field(repr=False)
     cipher_id: int = CIPHER_ID_P2P
-    rsa_private_key: str | None = None
+    rsa_private_key: str | None = field(default=None, repr=False)
 
 
 class WakeProvider(Protocol):

@@ -266,7 +266,7 @@ class _LoginRequest:
     """The password wrap."""
     ab: str
     """The ``ab`` sent."""
-    answer: Mapping[str, str]
+    answer: Mapping[str, str] = field(repr=False)
     """The challenge answer fields."""
 
 
@@ -284,6 +284,9 @@ class _ChallengeAnswer(NamedTuple):
     captcha_id: str | None = None
     captcha_answer: str | None = None
     login_id: str | None = None
+
+    def __repr__(self) -> str:
+        return f"_ChallengeAnswer(given={self.given})"
 
     @property
     def given(self) -> bool:
@@ -412,8 +415,8 @@ class CipherKeys:
     an ECIES CONN_INIT, ``rsa_private_key`` (the cloud's ``private_key``, base64 PKCS#8)
     an RSA one."""
 
-    ecc_private_key: str | None
-    rsa_private_key: str | None
+    ecc_private_key: str | None = field(repr=False)
+    rsa_private_key: str | None = field(repr=False)
 
 
 _COUNTRY_KEY: Final = "country"

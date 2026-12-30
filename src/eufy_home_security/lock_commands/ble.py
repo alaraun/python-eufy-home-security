@@ -28,7 +28,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from ..exceptions import LockReplyMismatchError, ProtocolError
@@ -113,7 +113,7 @@ class Ble1911Request:
 
     plain: dict[str, object]
     blob: str
-    key: bytes
+    key: bytes = field(repr=False)
     station_sn: str
     command: int = COMMAND_1911
 

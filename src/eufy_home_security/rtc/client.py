@@ -104,7 +104,7 @@ class CallEvent:
 
     kind: CallEventKind
     header: Header
-    payload: Mapping[str, Any]
+    payload: Mapping[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,11 +137,11 @@ class Call:
     offer: SdpInfo | None = field(default=None, repr=False)
     """The client's own ``sdp_info`` of a private CALL; None on any other."""
     events: asyncio.Queue[CallEvent] = field(default_factory=lambda: asyncio.Queue(MAX_CALL_EVENTS))
-    turn: Mapping[str, Any] | None = None
+    turn: Mapping[str, Any] | None = field(default=None, repr=False)
     """The TURN relay of the CALL 100 or 200 (``turn_addr``, ``turn_port``, ...)."""
     device_request_id: Any = None
     """The ``request_id`` of the device's 200, echoed in the client's INFO."""
-    answer: Mapping[str, Any] | None = None
+    answer: Mapping[str, Any] | None = field(default=None, repr=False)
     """The attachment of the device's first CALL 200."""
     ended: bool = False
     answered: asyncio.Event = field(default_factory=asyncio.Event)

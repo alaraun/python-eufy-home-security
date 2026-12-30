@@ -28,7 +28,7 @@ import base64
 import json
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from cryptography.hazmat.primitives import serialization
@@ -143,7 +143,7 @@ class Anker1961Request:
 
     payload: str | dict[str, object]
     key: str | None
-    aes_key: bytes = b""
+    aes_key: bytes = field(default=b"", repr=False)
     command: int = COMMAND_1961
 
     def payload_info(self, *, account_id: str, channel: int) -> dict[str, object]:
@@ -219,7 +219,7 @@ class Anker1930Request:
 
     serial: str
     payload: dict[str, object]
-    key: bytes
+    key: bytes = field(repr=False)
     command: int = COMMAND_1930
 
 
