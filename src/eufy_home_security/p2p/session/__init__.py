@@ -2449,8 +2449,9 @@ class StationSession:
         (:class:`CommandUnsupportedError` for -103, a command it takes in no scalar
         form; :class:`AccountRejectedError` for -104), or
         :class:`CommandNotAppliedError` / :class:`DeviceTimeoutError` when no result came
-        back. A ``channel`` or account id the frame cannot carry raises
-        :class:`ValueError` before anything is sent, like any out-of-domain argument.
+        back. A ``channel`` the frame cannot carry raises :class:`DeviceChannelError` (a
+        :class:`ValueError` too), an account id it cannot carry :class:`ValueError`, before
+        anything is sent, like any out-of-domain argument.
         """
         started = time.monotonic()
         timeout = _or(timeout, result_timeout(command))

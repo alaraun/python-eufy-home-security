@@ -56,6 +56,7 @@ from ..exceptions import (
     EufySecurityError,
     InviteCodeError,
     KeyExchangeRefusedError,
+    LockKeyUnusableError,
     LoginChallengeError,
     LoginLimitedError,
     LoginRefusedError,
@@ -4470,7 +4471,8 @@ class EufyCloudApi:
         asks it; a key once fetched is kept for the life of this object (the app asks
         again only when it holds none). ``region`` defaults to the lock's
         (:meth:`device_region`). Raises :class:`EmptyResponseError` when the cloud holds no
-        key, :class:`ProtocolError` for one that is not hex, and the call's typed errors.
+        key, :class:`LockKeyUnusableError` for one that is no hex or no P-256 point (not kept:
+        the next call asks again), and the call's typed errors.
         """
         held = self._lock_keys.get((device_sn, key_type))
         if held is not None:
@@ -4497,9 +4499,11 @@ class EufyCloudApi:
                 0, "the cloud holds no public key for the lock", endpoint=path, device_sn=device_sn
             )
         try:
-            key = bytes.fromhex(text)
-        except ValueError as exc:
-            raise ProtocolError("lock public key is not hex") from exc
+            key = crypto.lock_public_key(text, key_type)
+        except ProtocolError as exc:
+            raise LockKeyUnusableError(
+                f"{redact_serial(device_sn)}: {exc}", device_sn=device_sn
+            ) from exc
         self._lock_keys[(device_sn, key_type)] = key
         return key
 

@@ -109,6 +109,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     ConfigChangedError,
     DeviceBusyError,
+    DeviceChannelError,
     DeviceTimeoutError,
     LiveStreamLimitError,
     PinProtectedKeyError,
@@ -9591,6 +9592,48 @@ async def test_motion_test_mode_loopback(fake: FakeStation) -> None:
         assert (1610, 16, 0) in fake.ecb_received
     finally:
         await hub.async_close()
+
+
+async def test_motion_test_mode_exit_on_a_channel_its_scalar_cannot_carry(
+    fake: FakeStation,
+) -> None:
+    """The exit's scalar carries channels up to 50; nothing is sent for a higher one."""
+    for channel, error in ((50, None), (51, DeviceChannelError)):
+        hub = _loopback_motion_hub(fake)
+        hub.sub_devices = tuple(dataclasses.replace(d, channel=channel) for d in hub.sub_devices)
+        fake.params[channel] = dict(fake.params[16])
+        fake.motion_test_channels.add(channel)
+        fake.ecb_received.clear()
+        try:
+            if error is None:
+                await hub.async_set_motion_test_mode(SENSOR_SN, False)
+                assert fake.ecb_received == [(1610, 50, 0)]
+                continue
+            with pytest.raises(error) as raised:
+                await hub.async_set_motion_test_mode(SENSOR_SN, False)
+        finally:
+            await hub.async_close()
+        assert isinstance(raised.value, UnsupportedError)
+        assert fake.ecb_received == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("own_bound", [True, False], ids=["slow", "times-out"])
+async def test_motion_test_mode_that_never_connects_is_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, own_bound: bool
+) -> None:
+    """Nothing went out, so the station refused nothing."""
+    hub = _motion_test_hub()
+
+    async def connect() -> None:
+        if own_bound:
+            await asyncio.sleep(30)
+        raise DeviceTimeoutError("no handshake")
+
+    monkeypatch.setattr(hub.session, "async_connect", connect)
+    words = "not sent within 0.05 s" if own_bound else "no handshake"
+    with pytest.raises(DeviceTimeoutError, match=words):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
 
 
 @pytest.mark.parametrize("enabled", [True, False])

@@ -2252,7 +2252,11 @@ Entry and exit were tested by a contributor on T8910 behind HomeBase 2.
 - `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
 - `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
 
-Both operations require a fresh matching 1612 work-mode report.
+Both operations require a fresh matching 1612 work-mode report. `timeout` covers the
+connect, the send and that report: `DeviceTimeoutError` when it ran out before the command
+went out, `CommandNotAppliedError` when no report followed the command. A sensor the cloud
+lists on a channel above 50 cannot be sent the exit (`DeviceChannelError`, an
+`UnsupportedError` and a `ValueError`; nothing was sent).
 This confirmation has been reported on T8910 only.
 Operation was tested in Disarmed, Home and Custom modes, independently of the
 React to motion setting.
@@ -2474,8 +2478,9 @@ path and return the `LockState` once the lock reports the asked state, never on 
 acknowledgement ([protocol/locks.md](../protocol/locks.md#commands)). Before sending they
 raise `GuestAccessError` (the account is a guest of the lock), `UnsupportedError` (no
 route the library sends, no member record for the lock in the cloud's device list, no
-cloud user id before the first login, or a lock paired to a station the inclusion leaves
-out), `MqttAccountRequiredError` (an MQTT lock: call
+cloud user id before the first login, a member record, account name or public key the
+command cannot be built from, which the message names without its value, or a lock paired
+to a station the inclusion leaves out), `MqttAccountRequiredError` (an MQTT lock: call
 `eufy.use_mqtt(account)` with the account's `EufyMqttAccount`), `CommunicationError`
 (the account runs no connection for the lock now: not started, starting or stopped),
 `ServedByOtherAccountError` (another account of this Home Assistant serves the lock,
@@ -4957,6 +4962,8 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
+| `LockKeyUnusableError` (a `ProtocolError` and an `UnsupportedError`) | the cloud's public key of a lock is malformed: nothing was sent. `raise ServiceValidationError` as for any other `UnsupportedError` of a lock command. The key is not kept, so the next command works once the cloud's record is corrected |
+| `DeviceChannelError` (an `UnsupportedError` and a `ValueError`) | the cloud lists the device on a channel above 50, which this command's frame cannot carry (a scalar setting, a quick response, the end of a walk test): nothing was sent. Catch it before `ValueError` where that means an invalid value |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it (also on a login or a captcha answer, which the library sends once more under a new key exchange first). Not a reauth and not a kick-out: no login reached eufy and none helps by itself. In a config flow show it as a cloud error, not a new captcha picture. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |

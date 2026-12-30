@@ -35,12 +35,14 @@ from ..exceptions import LockReplyMismatchError, ProtocolError
 from ..p2p._json import json_int
 from .actions import (
     LockAction,
+    LockDataError,
     LockReply,
     LockResult,
     cbc_decrypt,
     cbc_encrypt,
     hex_bytes,
     serial_iv,
+    utf8,
 )
 from .frames import tlv
 
@@ -65,11 +67,11 @@ _BLOCK: Final = 16
 
 def station_lock_key(admin_user_id: str, station_sn: str) -> bytes:
     """The AES-128 key of a 1911 blob, from the owner's 40-character user id and
-    the 16-character station serial. Another length raises :class:`ValueError`: it would
+    the 16-character station serial. Another length raises :class:`LockDataError`: it would
     still give a key, one the lock ignores without a word."""
-    owner, station = admin_user_id.encode(), station_sn.encode()
+    owner, station = utf8(admin_user_id, "owner's user id"), utf8(station_sn, "station serial")
     if len(owner) != _ADMIN_ID_LEN or len(station) != _STATION_SN_LEN:
-        raise ValueError(
+        raise LockDataError(
             "a 1911 key needs a 40-character admin id and a 16-character station serial, "
             f"got {len(owner)} and {len(station)}"
         )
@@ -89,13 +91,13 @@ def on_off_body(action: LockAction, short_user_id: str, nickname: str, *, timest
     whole characters within 255 bytes, the length field's bound)."""
     short = hex_bytes(short_user_id, "short user id")
     if len(short) != _SHORT_USER_ID_LEN:
-        raise ValueError(f"a 1911 short user id must be 2 bytes, got {len(short)}")
+        raise LockDataError(f"a 1911 short user id must be 2 bytes, got {len(short)}")
     return tlv(
         [
             short,
             bytes([1 if action is LockAction.LOCK else 0]),
             (timestamp & 0xFFFF_FFFF).to_bytes(4, "little"),
-            nickname.encode()[:0xFF].decode(errors="ignore").encode(),
+            utf8(nickname, "account's name")[:0xFF].decode(errors="ignore").encode(),
         ]
     )
 

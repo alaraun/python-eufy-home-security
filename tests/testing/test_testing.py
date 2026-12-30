@@ -35,6 +35,7 @@ from eufy_home_security.storage import MemoryStore
 from eufy_home_security.testing import (
     SYNTHETIC,
     FakeCloud,
+    FakeLock,
     FakeStation,
     build_eufy_security,
     warm_store,
@@ -293,7 +294,8 @@ async def test_a_region_without_a_device_list_answers_a_null_list() -> None:
 
 
 async def test_the_fake_cloud_serves_a_lock_public_key_once_then_none() -> None:
-    cloud = FakeCloud(lock_public_keys={("T8520P2000000001", 2): bytes(range(64))})
+    held = FakeLock(serial="T8520P2000000001", channel=1).public_keys()[("T8520P2000000001", 2)]
+    cloud = FakeCloud(lock_public_keys={("T8520P2000000001", 2): held})
     eufy = await _warm_cloud_client(cloud)
     try:
         key = await eufy.cloud.async_get_lock_public_key("T8520P2000000001", 2)
@@ -302,7 +304,7 @@ async def test_the_fake_cloud_serves_a_lock_public_key_once_then_none() -> None:
             await eufy.cloud.async_get_lock_public_key("T8520P2000000001", 3)
     finally:
         await eufy.async_close()
-    assert key == again == bytes(range(64))
+    assert key == again == held
     assert cloud.calls == ["public_key:T8520***0001", "public_key:T8520***0001"]  # type 2, then 3
 
 

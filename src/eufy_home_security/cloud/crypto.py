@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from ..exceptions import ProtocolError
-from .const import LOGIN_SERVER_PUBLIC_KEY
+from .const import LOCK_KEY_ECC, LOGIN_SERVER_PUBLIC_KEY
 
 _IV_LEN = 16
 _P256_UNCOMPRESSED_HEX_LEN = 130
@@ -127,6 +127,22 @@ def load_public_key(point_hex: str) -> ec.EllipticCurvePublicKey:
         )
     except ValueError as exc:
         raise ProtocolError(f"key exchange: invalid server public key: {exc}") from exc
+
+
+def lock_public_key(text: str, key_type: int) -> bytes:
+    """A lock's public key of ``key_type`` from the cloud's hex: ``X || Y`` for
+    :data:`~.const.LOCK_KEY_ECC`, else a SEC1 point. :class:`ProtocolError` when it is no
+    hex or no P-256 point."""
+    try:
+        key = bytes.fromhex(text)
+    except ValueError:
+        raise ProtocolError("the lock's public key is not hex") from None
+    point = b"\x04" + key if key_type == LOCK_KEY_ECC else key
+    try:
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+    except ValueError:
+        raise ProtocolError("the lock's public key is not a P-256 point") from None
+    return key
 
 
 @dataclass(frozen=True, slots=True)

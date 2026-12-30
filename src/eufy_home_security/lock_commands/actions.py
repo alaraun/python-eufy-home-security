@@ -15,6 +15,17 @@ API_ON_OFF: Final = 6018
 """The app's api number of lock/unlock; 1940 and 1930 payloads carry it as ``apiCommand``."""
 
 _BLOCK: Final = 16
+_FIELD_MAX: Final = 0xFF
+"""The longest value of a body entry, whose length is one byte."""
+
+
+class LockDataError(ValueError):
+    """A value a command is built from (the account's and the lock's cloud records, the host
+    clock) is missing or malformed. The message names the value and never shows it.
+
+    Another :class:`ValueError` of a builder is a caller's mistake.
+    :func:`~.control.building` turns this one into the typed refusal of a command.
+    """
 
 
 class LockAction(IntEnum):
@@ -49,11 +60,11 @@ def serial_iv(serial: str) -> bytes:
     """The AES IV every lock form uses: the serial's UTF-8 bytes zero-padded to 16.
 
     The app uses a 16-byte or longer serial whole; AES needs exactly 16, so a longer one
-    raises :class:`ValueError`, as does an empty one.
+    raises :class:`LockDataError`, as does an empty one.
     """
-    raw = serial.encode()
+    raw = utf8(serial, "lock serial")
     if not raw or len(raw) > _BLOCK:
-        raise ValueError(f"lock serial must be 1..16 bytes, got {len(raw)}")
+        raise LockDataError(f"lock serial must be 1..16 bytes, got {len(raw)}")
     return raw.ljust(_BLOCK, b"\0")
 
 
@@ -79,10 +90,31 @@ def cbc_decrypt(blob: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def hex_bytes(text: str, what: str) -> bytes:
-    """``text`` as hex, the app's way (an odd length gains a leading 0); ValueError if not hex."""
+    """``text`` as hex, the app's way (an odd length gains a leading 0); LockDataError when it
+    is not hex or too long for a body entry."""
     if len(text) % 2:
         text = "0" + text
     try:
-        return bytes.fromhex(text)
-    except ValueError as exc:
-        raise ValueError(f"{what} is not hex: {text!r}") from exc
+        raw = bytes.fromhex(text)
+    except ValueError:
+        raise LockDataError(f"the {what} is not hex") from None
+    return _entry_value(raw, what)
+
+
+def utf8(text: str, what: str) -> bytes:
+    """``text`` as UTF-8; LockDataError when it has none (half a surrogate pair)."""
+    try:
+        return text.encode()
+    except UnicodeEncodeError:
+        raise LockDataError(f"the {what} is not valid text") from None
+
+
+def utf8_entry(text: str, what: str) -> bytes:
+    """:func:`utf8` of a body entry's value; LockDataError also when it is too long for one."""
+    return _entry_value(utf8(text, what), what)
+
+
+def _entry_value(raw: bytes, what: str) -> bytes:
+    if len(raw) > _FIELD_MAX:
+        raise LockDataError(f"the {what} is {len(raw)} bytes, a lock command holds {_FIELD_MAX}")
+    return raw

@@ -817,6 +817,17 @@ class MqttAccountRequiredError(UnsupportedError):
     :meth:`~.client.EufySecurity.use_mqtt`. Raised before anything is sent."""
 
 
+class LockKeyUnusableError(ProtocolError, UnsupportedError):
+    """The cloud's public key of a lock is no key: not hex, or no point of the curve. The
+    lock takes no command wrapped to it, so none is sent. The key is not kept: the next
+    command asks the cloud again."""
+
+
+class DeviceChannelError(UnsupportedError, ValueError):
+    """The cloud lists the device on a channel that the frame of this command cannot carry;
+    nothing was sent. A ``ValueError`` too."""
+
+
 class ServedByOtherAccountError(UnsupportedError):
     """Another account of the process serves the device (see
     :class:`~.identity.StationClaims`), so this client sends it nothing; raised before

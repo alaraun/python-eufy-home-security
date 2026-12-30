@@ -32,7 +32,7 @@ from ..devices._history_verb_data import HB3_GROUP, NO_LOCAL_EVENTS, QUERY_EVENT
 from ..devices.history_filter import native_camera_history_filter
 from ..devices.types import DeviceKind, model_for_serial
 from ..events import is_station_recording_path
-from ..exceptions import ProtocolError, UnsupportedError
+from ..exceptions import DeviceChannelError, ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode
 from . import crypto
 from ._json import json_int, loads_json, raw_decode_json
@@ -838,11 +838,12 @@ def ecb_scalar_body(
     (255 = station); the account id is what the station authorises against.
 
     Raises :class:`UnsupportedError` for a command outside these families (the app never
-    sends it this way), :class:`ValueError` for a channel outside 0..50/255 or an account
-    id that is not ASCII or does not fit the 128-byte NUL-terminated field.
+    sends it this way), :class:`DeviceChannelError` (a :class:`ValueError` too) for a
+    channel outside 0..50/255, :class:`ValueError` for an account id that is not ASCII or
+    does not fit the 128-byte NUL-terminated field.
     """
     if not (0 <= channel <= 50 or channel == STATION_CHANNEL):
-        raise ValueError(f"ECB scalar channel must be 0..50 or 255, got {channel}")
+        raise DeviceChannelError(f"ECB scalar channel must be 0..50 or 255, got {channel}")
     try:
         acct = account_id.encode("ascii")
     except UnicodeEncodeError:

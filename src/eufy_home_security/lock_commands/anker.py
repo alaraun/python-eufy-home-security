@@ -16,7 +16,8 @@ lock's public key (frame version 18), or the app's own P-256 public key when the
 an ECDH secret with the lock's ECDH key (version 20, the first 16 bytes of the shared
 x-coordinate). The frame travels hex in ``{"apiCommand", "lock_payload", "seq_num"}``.
 
-Builders raise :class:`ValueError` on an argument outside its domain; the answer readers
+Builders raise :class:`~.actions.LockDataError` for a missing or malformed value of the cloud
+records, :class:`ValueError` for another argument outside its domain; the answer readers
 raise :class:`~eufy_home_security.exceptions.ProtocolError` (or its subclass
 :class:`~eufy_home_security.exceptions.LockReplyMismatchError`) and nothing else.
 """
@@ -39,12 +40,15 @@ from . import frames
 from .actions import (
     API_ON_OFF,
     LockAction,
+    LockDataError,
     LockReply,
     LockResult,
     cbc_decrypt,
     cbc_encrypt,
     hex_bytes,
     serial_iv,
+    utf8,
+    utf8_entry,
 )
 
 COMMAND_1961: Final = 1961
@@ -84,11 +88,19 @@ class AnkerUser:
 def parse_lock_public_key(raw: bytes) -> ec.EllipticCurvePublicKey:
     """The lock's P-256 public key from its 64 bytes ``X || Y`` (the cloud's hex, decoded)."""
     if len(raw) != _PUBLIC_KEY_LEN:
-        raise ValueError(f"lock public key must be 64 bytes, got {len(raw)}")
+        raise LockDataError(f"the lock's public key must be 64 bytes, got {len(raw)}")
     try:
         return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + raw)
     except ValueError as exc:
-        raise ValueError("lock public key is not a P-256 point") from exc
+        raise LockDataError("the lock's public key is not a P-256 point") from exc
+
+
+def parse_lock_ecdh_public_key(raw: bytes) -> ec.EllipticCurvePublicKey:
+    """The lock's ECDH public key from its SEC1 point (the cloud's hex, decoded)."""
+    try:
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+    except ValueError as exc:
+        raise LockDataError("the lock's ECDH public key is not a P-256 point") from exc
 
 
 def gson_json(obj: Mapping[str, object]) -> str:
@@ -163,7 +175,8 @@ def build_1961_request(
     public = parse_lock_public_key(lock_public_key)
     key = _aes_key(aes_key)
     body = _on_off_object(action, user) | {"seq_num": seq_num}
-    sealed = cbc_encrypt(gson_json(body).encode(), key, serial_iv(serial))
+    text = utf8(gson_json(body), "account's name or user id")
+    sealed = cbc_encrypt(text, key, serial_iv(serial))
     wrapped = _ecies(key.hex().upper().encode(), public, ecies_iv, ephemeral)
     return Anker1961Request(
         payload=base64.b64encode(sealed).decode(), key=wrapped.hex(), aes_key=key
@@ -183,15 +196,19 @@ def parse_1961_result(code: int) -> LockReply:
 
 def cm_on_off_body(action: LockAction, user: AnkerUser, *, timestamp: int) -> bytes:
     """The cm on/off body of the 1930 form; ``timestamp`` is the Unix time in seconds."""
-    short = hex_bytes(user.short_user_id or "", "short user id")
+    if not user.short_user_id:
+        raise LockDataError(
+            "a 1930 command needs the lock member's short user id, which the device list leaves out"
+        )
+    short = hex_bytes(user.short_user_id, "short user id")
     if len(short) != _SHORT_USER_ID_LEN:
-        raise ValueError(f"a cm short user id must be 2 bytes, got {len(short)}")
+        raise LockDataError(f"a 1930 short user id must be 2 bytes, got {len(short)}")
     return frames.tlv(
         [
             short,
             bytes([int(action)]),
             (timestamp & 0xFFFF_FFFF).to_bytes(4, "little"),
-            user.user_name.encode(),
+            utf8_entry(user.user_name, "account's name"),
         ]
     )
 
@@ -230,12 +247,7 @@ def build_1930_request(
         raise ValueError("give one of lock_public_key and lock_ecdh_public_key, not both")
     body = cm_on_off_body(action, user, timestamp=timestamp)
     if lock_ecdh_public_key is not None:
-        try:
-            peer = ec.EllipticCurvePublicKey.from_encoded_point(
-                ec.SECP256R1(), lock_ecdh_public_key
-            )
-        except ValueError as exc:
-            raise ValueError("lock ECDH public key is not a P-256 point") from exc
+        peer = parse_lock_ecdh_public_key(lock_ecdh_public_key)
         own = ephemeral if ephemeral is not None else ec.generate_private_key(ec.SECP256R1())
         key = own.exchange(ec.ECDH(), peer)[:_AES_KEY_LEN]
         key_field = own.public_key().public_bytes(
