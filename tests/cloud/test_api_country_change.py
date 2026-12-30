@@ -14,6 +14,7 @@ import pytest
 
 from eufy_home_security import (
     CountryRefusal,
+    CountryRefusedError,
     CountryStatus,
     EufySecurity,
     LoginChallengeError,
@@ -1064,7 +1065,218 @@ async def test_a_password_only_the_new_country_refuses_can_still_be_given(
         assert (run.error, run.listed) == (None, {"EE"})
         assert run.waiting[new].refusal is REFUSED_AS[answer]
     assert account.doc["password"] == SYNTHETIC.password
-    assert account.mega.abs == ([new] if answer == "password" else [])
+    assert account.mega.abs == []
+
+
+async def test_a_waiting_country_gets_no_password_it_refused_by_itself(account: Account) -> None:
+    """Two refused ones, one of them right for the country in use; then a third one."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer = {"CH": "password", "EE": "password"}
+    for password in (SYNTHETIC.password, "typo"):
+        with pytest.raises(AuthenticationError):
+            await account.client(["CH"]).async_reauthenticate(password, scope="eu:CH")
+    account.mega.answer["EE"] = ""
+    account.forget_logins()
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password)
+    assert account.mega.abs == ["EE"]
+    assert (await account.start("CH")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    assert account.mega.abs == ["EE"]
+
+    account.mega.answer["CH"] = "password"
+    with pytest.raises(AuthenticationError):
+        await account.client(["CH"]).async_reauthenticate("second typo", scope="eu:CH")
+    account.forget_logins()
+    await account.client(["CH"]).async_reauthenticate("second typo", scope="eu")
+    assert (await account.start("CH")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    assert account.mega.abs == ["EE"]
+
+    account.mega.answer["CH"] = ""
+    account.forget_logins()
+    await account.client(["CH"]).async_reauthenticate("third", scope="eu")
+    assert (await account.start("CH")).listed == {"CH"}
+    assert account.mega.abs == ["EE", "CH"]
+
+
+@pytest.mark.parametrize("after", [["CH", "DE"], ["CH", "EE"], ["EE", "CH"]], ids="+".join)
+async def test_a_refused_password_is_not_sent_again_for_another_list_of_countries(
+    account: Account, after: list[str]
+) -> None:
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    assert (await account.start("CH")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    account.forget_logins()
+    for countries in (after, ["EE"], ["CH"], after):
+        run = await account.start(*countries)
+        assert "CH" not in account.mega.abs
+        assert "CH" not in countries or run.waiting["CH"].refusal is CountryRefusal.PASSWORD
+
+
+async def test_a_try_sends_a_refused_password_again(account: Account) -> None:
+    """It is asked for; what the country refused before stays known after it."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    with pytest.raises(CountryRefusedError):
+        await account.client(["EE"]).async_try_countries(["CH"])
+    assert account.mega.abs == ["CH", "CH"]
+    account.forget_logins()
+    assert (await account.start("CH", "EE")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    assert account.mega.abs == []
+
+
+async def test_a_refused_password_is_not_sent_again_in_place_of_a_lapsed_session(
+    account: Account,
+) -> None:
+    """The changed country goes first then, as a first login does; nobody asked for it."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    _end(account, "EE", "lapsed")
+    account.forget_logins()
+    run = await account.start("CH", "EE")
+    assert (run.error, account.mega.abs) == (None, ["EE"])
+
+
+async def test_a_refused_password_is_not_sent_to_the_country_back_as_an_extra_one(
+    account: Account,
+) -> None:
+    """It waited to become the login country; as an extra one it is in use, its session over."""
+    await account.set_up("EE", "CH")
+    _end(account, "CH", "lapsed")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH", "EE")
+    account.forget_logins()
+    run = await account.start("EE", "CH")
+    assert isinstance(run.error, AuthenticationError)
+    assert account.mega.abs == []
+    assert account.doc["password"] == SYNTHETIC.password
+
+
+async def test_a_typed_password_is_not_sent_where_it_was_refused_before(account: Account) -> None:
+    """From a client that prompts for it, for the login of the country in use."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.forget_logins()
+
+    async def typed() -> str:
+        return SYNTHETIC.password
+
+    eufy = EufySecurity(
+        account.http, SYNTHETIC.email, typed, store=account.store, country=["CH", "EE"]
+    )
+    await eufy.async_login()
+    assert account.mega.abs == ["EE"]
+
+
+@pytest.mark.parametrize("countries", [["CH"], ["EE", "CH"]], ids="+".join)
+async def test_a_login_with_a_scope_sends_a_refused_password_again(
+    account: Account, countries: list[str]
+) -> None:
+    await account.set_up("EE", "CH")
+    _end(account, "CH", "lapsed")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH", "EE")
+    account.forget_logins()
+    with pytest.raises(AuthenticationError):
+        await account.client(countries).async_login(scope="eu:CH")
+    assert account.mega.abs == ["CH"]
+
+
+async def test_another_password_given_is_sent_to_a_waiting_country(account: Account) -> None:
+    """Also while the refused one is cached, and the refused one when a person asks for it."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    account.forget_logins()
+    for number, (password, by_user) in enumerate(
+        [(SYNTHETIC.password, False), (SYNTHETIC.password, True), ("another", False)]
+    ):
+        account.cloud.pop("refused", None)
+        eufy = account.client(["CH"], password)
+        eufy.cloud.by_user = by_user
+        await eufy.async_login()
+        assert account.mega.abs == ["CH"] * number
+
+
+async def test_a_password_the_country_takes_after_all_is_no_longer_refused(
+    account: Account,
+) -> None:
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    account.mega.answer.clear()
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password, scope="eu:CH")
+    await account.start("EE")
+    del account.cloud["sessions"]["eu:CH"]
+    account.forget_logins()
+    assert (await account.start("CH")).listed == {"CH"}
+    assert account.mega.abs == ["CH"]
+
+
+async def test_a_refusal_about_the_account_is_asked_again_for_another_list(
+    account: Account,
+) -> None:
+    """Eufy did not say that the password is wrong."""
+    await account.set_up("EE")
+    account.mega.error_bodies["login"] = [(200, {"code": int(const.CloudCode.ACCOUNT_INACTIVATED)})]
+    assert (await account.start("CH")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    account.forget_logins()
+    await account.start("CH", "EE")
+    assert account.mega.abs == ["CH"]
+
+
+async def test_a_login_refused_for_another_reason_is_sent_again_for_another_list(
+    account: Account,
+) -> None:
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "body"
+    await account.start("CH")
+    account.forget_logins()
+    await account.start("CH")
+    assert account.mega.abs == []
+    await account.start("CH", "EE")
+    assert account.mega.abs == ["CH"]
+
+
+async def test_a_refused_password_stays_known_when_the_turn_passes_back(account: Account) -> None:
+    """A typo the country in use refuses, between two logins with the same password."""
+    await account.set_up("EE")
+    _end(account, "EE", "lapsed")
+    account.doc["password"] = None
+    account.mega.answer = {"CH": "password", "EE": "password"}
+    for password, scope in ((SYNTHETIC.password, "eu:CH"), ("typo", "eu")):
+        with pytest.raises(AuthenticationError):
+            await account.client(["CH"]).async_reauthenticate(password, scope=scope)
+    account.mega.answer["EE"] = ""
+    account.forget_logins()
+    await account.client(["CH"]).async_reauthenticate(SYNTHETIC.password, scope="eu")
+    assert (await account.start("CH")).waiting["CH"].refusal is CountryRefusal.PASSWORD
+    assert account.mega.abs == ["EE"]
+
+
+@pytest.mark.parametrize("answer", ["captcha", "login", "body"])
+async def test_a_refused_password_stays_known_after_another_refusal(
+    account: Account, answer: str
+) -> None:
+    """The login with another password is stopped for another reason, which ends later."""
+    await account.set_up("EE")
+    account.mega.answer["CH"] = "password"
+    await account.start("CH")
+    account.mega.answer["CH"] = answer
+    with pytest.raises(EufySecurityError):
+        await account.client(["CH"]).async_reauthenticate("another", scope="eu:CH")
+    assert (await account.start("CH")).waiting["CH"].refusal is REFUSED_AS[answer]
+    account.forget_logins()
+    account.cloud["refused"]["eu:CH"].pop("until", None)
+    await account.start("CH", rescan=True)
+    run = await account.start("CH", "EE")
+    assert run.waiting["CH"].refusal is CountryRefusal.PASSWORD
+    assert account.mega.abs == []
 
 
 @pytest.mark.parametrize("answer", ["login", "password"])

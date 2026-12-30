@@ -285,25 +285,26 @@ for any account. What stopped the login is kept in `cloud.refused` and reported
 |---|---|---|
 | the login refused (HTTP 401) | `login` | after the wait of a refused login: 6 h, 12 h, then 24 h |
 | the login refused with a body code | `login` | at a rescan, except the first one after the refusal by the same client; or after another change of the extra countries |
-| the e-mail or password refused (a credential body code) | `password` | no: after a login with another password, or another change of the extra countries |
+| the e-mail or password refused (a credential body code) | `password` | no: not with a password this country named wrong, whatever changes; with another one once a country in use accepted it |
 | the login passed, its session refused | `session` | after the same wait; never when the login needed a code |
 | a code or captcha question | `verify_code`, `captcha` | no: a login with someone to answer it |
 | no cluster named | `no_cluster` | with the next lookup |
 | none (no network, a hold-off, a spent login budget) | none | as soon as a login may be sent |
 
 A password a waiting country refuses is not dropped from the cache: the countries in use log in
-with it, and it can be right. A session another client took over does not set the
-session-replaced latch when a waiting country met it. `async_reauthenticate(password,
-scope=<region>:<country>)` sends another password to the waiting country and puts it in use;
-refused there, it changes nothing stored. Without a `scope` a reauthentication goes to the
-changed login country until eufy refused that one, then to the login country in use, so a
-password only the new country refuses can still be stored. With no password stored a removed
-login country in use that refuses it too passes the turn back to the new one. A country in use
-as an extra one can wait too, to become the login country: with its session lapsed and its login
-refused, its devices stay listed, and no call for one of them logs in again. A list fetched
-meanwhile names the waiting scope in `refused` or `not_asked`. A running client takes an added
-country with a later device list, and a changed login country with its next `async_login()`,
-since that changes the region of every station.
+with it, and it can be right. `cloud.refused_passwords` keeps a slow salted hash of it for that
+country, so that no login nobody asked for sends it there again. A session another client took
+over does not set the session-replaced latch when a waiting country met it.
+`async_reauthenticate(password, scope=<region>:<country>)` sends another password to the
+waiting country and puts it in use; refused there, only its hash is stored. Without a `scope` a
+reauthentication goes to the changed login country until eufy refused that one, then to the
+login country in use, so a password only the new country refuses can still be stored. With no
+password stored a removed login country in use that refuses it too passes the turn back to the
+new one. A country in use as an extra one can wait too, to become the login country: with its
+session lapsed and its login refused, its devices stay listed, and no call for one of them logs
+in again. A list fetched meanwhile names the waiting scope in `refused` or `not_asked`. A
+running client takes an added country with a later device list, and a changed login country
+with its next `async_login()`, since that changes the region of every station.
 
 **Trying countries.** `EufySecurity.async_try_countries()` does the same for countries that are
 not asked for yet, and puts none of them in use. A country in use is asked for its list on its

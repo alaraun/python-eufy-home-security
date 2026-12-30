@@ -707,7 +707,8 @@ class EufySecurity:
         scope: str | None = None,
     ) -> None:
         """Log in (reusing a cached session unless ``force``). A password eufy refused before
-        for the same countries is sent again only with ``force`` or an answer.
+        for the same countries is sent again only with ``force`` or an answer; one a waiting
+        country refused also with that country's ``scope``.
 
         Raises ``LoginChallengeError`` for 2FA/captcha: call again with the answer
         (``async_new_captcha`` fetches another captcha picture without a login);
