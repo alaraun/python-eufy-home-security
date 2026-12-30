@@ -695,8 +695,9 @@ class DeviceListScopes(ScopeCoverage):
     (:attr:`~eufy_home_security.EufySecurity.device_list_scopes`).
 
     ``answered``: the list has the scope's answer. ``failed``: asked without a login, and the
-    cloud no longer accepts its session. ``not_asked``: no usable session, and the fetch was
-    not to log in. ``refused``: the cloud refused its login
+    cloud no longer accepts its session; also the scope of a country not asked for any more
+    whose list failed. ``not_asked``: no usable session, and the fetch was not to log in there.
+    ``refused``: the cloud refused its login
     (:meth:`~.api.EufyCloudApi.refused_regions`). ``suspended``: its last device list was
     empty, so it has no device in this one. A changed country that is not in use yet
     (:attr:`~.status.CloudStatus.countries_waiting`) is in ``refused`` when eufy refused it,

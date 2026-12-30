@@ -321,7 +321,8 @@ the integration is the device list:
 - `eufy.device_list_source` says how the last list was obtained: `"fetched"` (every scope
   asked answered now; `eufy.device_list_scopes`, below, names the others), `"cache"` (the
   cached list, covering every scope in use), `"fallback"` (the cached list after a refresh
-  the cloud did not answer) or `"unsent"` (every scope suspended, nothing asked). Every one
+  the cloud did not answer) or `"unsent"` (nothing asked: every scope is suspended, or is a
+  removed country's without a session). Every one
   of them holds only devices of the scopes in use, so a removed country's devices are gone
   from each (but for the exception above); a cleanup that must also see devices eufy
   stopped listing waits for `"fetched"`.
@@ -448,13 +449,16 @@ served, by its code, as a `CountryStatus`:
 | field | meaning |
 |---|---|
 | `scope` | what `async_login(force=True, scope=…)` and `async_reauthenticate(password, scope=…)` log in to it with; None while eufy has named no cluster for it |
-| `refusal` | a `CountryRefusal`: `login` (eufy refuses the login), `session` (the login passed, its session is refused), `verify_code` or `captcha` (a question nobody answered; nothing was e-mailed), `no_cluster` (eufy does not know the country); None: not tried yet (no network, a hold-off, a spent login budget) |
+| `refusal` | a `CountryRefusal`: `login` (eufy refuses the login), `password` (eufy refuses the account's e-mail or password for this country; the stored password is kept and can be right), `session` (the login passed, its session is refused), `verify_code` or `captcha` (a question nobody answered; nothing was e-mailed), `no_cluster` (eufy does not know the country); None: not tried yet (no network, a hold-off, a spent login budget) |
 | `next_login_in` | seconds until the library may try again by itself, None when it does not |
 
 Read it after each setup and each `DeviceListFetched`, and show one notice per account while
 it is not empty: name the country, say that the countries before it stay in use, and give the
 reason. For `verify_code` and `captcha` offer a sign-in with that `scope` and ask for the code
-there; for the others offer the country choice, and say when the library tries again. Sign in
+there. For `password` say that eufy refused the password for this country, not that the password
+is wrong, and offer `async_reauthenticate(password, scope=…)`: a right one puts the country in
+use, a refused one changes nothing. For the others offer the country choice, and say when the
+library tries again. Sign in
 on the entry's own client, or unload the entry first: a loaded client writes its own copy of
 the store when it closes, and the session of a second client beside it is lost, the code used.
 Reload the entry after a sign-in: a changed login country gives every station another
@@ -468,8 +472,21 @@ The device list holds the devices of the countries in use, all of them, so a cle
 deletes nothing of theirs; `eufy.device_list_scopes.left_out` names the waiting ones. Once the
 new countries are in use, the devices of a country no longer named leave the list. The one case
 that raises: with no usable session of the login country in use, a changed one that asks for a
-code raises its `LoginChallengeError`, as a first login does. A session of a country in use that
-eufy refuses raises as without a change.
+code raises its `LoginChallengeError`, as a first login does, when the one in use stays in the
+list. A session of a country in use that eufy refuses raises as without a change.
+
+A removed country is never signed in to by the library: while a new one waits, its session serves
+until it ends. Then its devices stay listed as they were listed last and work locally, but get
+nothing new from the cloud (device state, snapshots, keys), until the new country is in use or the
+old one is chosen again. `regions[<its scope>].session_state` other than `usable` tells it: say so
+in the notice then, instead of that everything works as before.
+
+With the login country removed, the account always starts from the cached list, whatever eufy
+answers the new one. The one error left is `AuthenticationError` when no password is stored and
+the removed country's session ended: start the reauth, as for any account. Without a `scope` it
+tries the new country first. When eufy refuses that one, the same password entered once more goes
+to the country in use, is stored, and the entry starts. That country can ask for its code then.
+When it refuses the login too, the next password goes to the new country again.
 
 For the integration:
 

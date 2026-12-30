@@ -29,6 +29,7 @@ from eufy_home_security.cloud.models import CloudDevice, CloudInvite, DeviceList
 from eufy_home_security.cloud.status import CountryRefusal, CountryStatus
 from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
+    AuthenticationError,
     LoginChallengeError,
     QuickResponseUnsupportedError,
     SessionRejectedError,
@@ -114,6 +115,9 @@ class StubCloud:
         return ["eu"]
 
     def refused_regions(self) -> list[str]:
+        return []
+
+    def suspended_regions(self) -> list[str]:
         return []
 
     def regions_to_list(self) -> list[str]:
@@ -208,13 +212,19 @@ def _bound_client(port: int) -> type[client_module.EufySecurity]:
     return Bound
 
 
-async def run(argv: list[str], tmp_path: Any, prompt: Callable[[str], str] | None = None) -> int:
+async def run(
+    argv: list[str],
+    tmp_path: Any,
+    prompt: Callable[[str], str] | None = None,
+    secret_prompt: Callable[[str], str] = input,
+    password: str = "pw",  # noqa: S107
+) -> int:
     args = parse_args(
         [*argv[:0], "--email", SYNTHETIC.email, "--store", str(tmp_path / "cache.json"), *argv]
     )
     # XDG_CONFIG_HOME keeps every default path inside tmp_path.
-    env = {"EUFY_PASSWORD": "pw", "XDG_CONFIG_HOME": str(tmp_path)}
-    async with Context(args, env=env, prompt=prompt or input) as ctx:
+    env = {"EUFY_PASSWORD": password, "XDG_CONFIG_HOME": str(tmp_path)}
+    async with Context(args, env=env, prompt=prompt or input, secret_prompt=secret_prompt) as ctx:
         return await commands.COMMANDS[args.command](ctx)
 
 
@@ -1065,6 +1075,81 @@ async def test_login_asks_for_no_answer_the_budget_would_refuse(
     assert "country XX is not in use: eufy wants an e-mailed code" in told
     late = f"with an e-mailed code takes 2 logins, and {3 - max(spent.values())} of the 3 allowed"
     assert (late in told) is not asked
+
+
+@pytest.mark.parametrize("refusal", [CountryRefusal.PASSWORD, None])
+@pytest.mark.parametrize("given", ["right", "wrong", ""])
+async def test_login_asks_another_password_for_a_country_that_refused_the_stored_one(  # noqa: PLR0917
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    given: str,
+    refusal: CountryRefusal | None,
+) -> None:
+    """Or that was not tried, as none is stored. With a code after it when eufy wants one;
+    Enter leaves the country as it is."""
+    status = CountryStatus(scope="eu:CH", refusal=refusal, next_login_in=None)
+    waiting = {"CH": status}
+    monkeypatch.setattr(StubCloud, "waiting", waiting)
+    sent: list[tuple[str, str | None, str | None]] = []
+
+    async def reauthenticate(self: StubCloud, password: str, **kwargs: Any) -> None:
+        sent.append((password, kwargs["scope"], kwargs.get("verify_code")))
+        if password == "wrong":
+            raise AuthenticationError("refused")
+        if not kwargs.get("verify_code"):
+            raise LoginChallengeError("verify_code", login_id="L1", region="eu:CH")
+        waiting.clear()
+
+    monkeypatch.setattr(StubCloud, "async_reauthenticate", reauthenticate, raising=False)
+    code = await run(
+        ["login"],
+        tmp_path,
+        prompt=lambda _q: "123456",
+        secret_prompt=lambda _q: given,
+        password="pw" if refusal else "",
+    )
+    assert code == (0 if given == "right" else EXIT_ERROR)
+    asked: dict[str, list[str | None]] = {"right": [None, "123456"], "wrong": [None], "": []}
+    assert sent == [(given, "eu:CH", answer) for answer in asked[given]]
+    told = "country CH is not in use: eufy " + (
+        "refuses the e-mail or password for it" if refusal else "could not be asked yet"
+    )
+    assert (told in capsys.readouterr().err) is (given != "right")
+
+
+@pytest.mark.parametrize(
+    ("scope", "refusal", "stored", "password"),
+    [
+        ("eu:CH", None, "stored", ""),
+        ("eu:CH", None, None, "given"),
+        (None, None, None, ""),
+        ("eu:CH", CountryRefusal.LOGIN, None, ""),
+    ],
+)
+async def test_login_asks_no_password_for_a_waiting_country(  # noqa: PLR0917
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str | None,
+    refusal: CountryRefusal | None,
+    stored: str | None,
+    password: str,
+) -> None:
+    """One is stored or given, no scope is known that a login could go to, or eufy refused
+    the login for another reason."""
+    status = CountryStatus(scope=scope, refusal=refusal, next_login_in=None)
+    monkeypatch.setattr(StubCloud, "waiting", {"CH": status})
+    monkeypatch.setattr("eufy_home_security.storage.SessionCache.password", stored)
+    asked: list[str] = []
+
+    def answer(question: str) -> str:
+        asked.append(question)
+        return ""
+
+    await run(["login"], tmp_path, secret_prompt=answer, password=password)
+    assert asked == []
 
 
 async def test_events_and_image(

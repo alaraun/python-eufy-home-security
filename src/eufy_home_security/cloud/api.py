@@ -48,6 +48,7 @@ from ..exceptions import (
     CipherKeyMissingError,
     CipherUnavailableError,
     CloudApiError,
+    CloudError,
     CommunicationError,
     EmptyResponseError,
     EufySecurityError,
@@ -323,8 +324,8 @@ class _SessionExpiredError(SessionRejectedError):
     """The server no longer accepts the auth token (one re-login is allowed)."""
 
 
-def _no_session_error(region: str, err: _SessionExpiredError) -> NoCachedSessionError:
-    """The error of a call that may not log in when the cloud answers its session expired."""
+def _no_session_error(region: str, err: CloudError) -> NoCachedSessionError:
+    """The error of a call that may not log in when the cloud answers its session ended."""
     return NoCachedSessionError(
         f"the {region} cloud session is no longer accepted ({err}); not logging in"
     )
@@ -652,8 +653,15 @@ class EufyCloudApi:
 
     @property
     def user_id(self) -> str | None:
-        """This account's own cloud user id (the login answer's ``user_id``), once logged in."""
-        return next((i.user_id for i in self._identities.values() if i.user_id), None)
+        """This account's own cloud user id (the login answer's ``user_id``), once logged in;
+        of a removed country in use (:meth:`_removed_scopes`) also without a live session."""
+        held = next((i.user_id for i in self._identities.values() if i.user_id), None)
+        if held is None:
+            for scope in self._removed_scopes():
+                kept = self._cache.cloud_sessions().get(scope, {}).get("user_id")
+                if isinstance(kept, str) and kept:
+                    return kept
+        return held
 
     @property
     def user_name(self) -> str:
@@ -807,10 +815,14 @@ class EufyCloudApi:
         every scope whose login was not refused (:meth:`refused_regions`) and, without
         ``scan_regions``, not suspended. A ``region`` override leaves out the other
         region and the extra countries homed there. A waiting country in use as an extra one
-        is asked only on a session eufy accepted: :meth:`_change_countries` logs in to it."""
-        waiting = self._waiting_scopes()
+        is asked only on a session eufy accepted: :meth:`_change_countries` logs in to it. One
+        of :meth:`_removed_scopes` is asked only on a usable session."""
+        waiting, removed = self._waiting_scopes(), self._removed_scopes()
         scopes = [
-            r for r in self.login_scopes() if r not in waiting or self._accepted_session_cached(r)
+            r
+            for r in self.login_scopes()
+            if (r not in waiting or self._accepted_session_cached(r))
+            and (r not in removed or self._usable_session_cached(r))
         ]
         if rescan:
             return scopes
@@ -965,7 +977,9 @@ class EufyCloudApi:
         async with self._login_lock:
             self._take_over_or_raise_if_replaced(force)
             if self._login_possible() and (
-                self._password_at_hand(prompt=False) or not self._all_sessions_cached()
+                self._password_at_hand(prompt=False)
+                or not self._all_sessions_cached()
+                or None in self._countries_waiting().values()
             ):
                 # The scopes follow the countries: look them up (no login) first.
                 await self._resolve_login_country(retry=True)
@@ -1005,8 +1019,9 @@ class EufyCloudApi:
                 return
         async with self._login_lock:
             pending: list[str] = []
+            removed = self._removed_scopes() if scope is None else []
             for region in self.regions_to_list() if scope is None else [scope]:
-                if region == first:
+                if region == first or region in removed:
                     continue
                 if self._load_cached_session(region):
                     await self._remake_for_country(region)
@@ -1044,9 +1059,12 @@ class EufyCloudApi:
         the sessions of the other scopes stay as they are. Success replaces that
         region's session and the cached password, and releases every
         station's key-refresh latch. A rejection raises :class:`AuthenticationError`:
-        the new password is not cached and the cached one is left as it was. Hold-offs
-        and the login budget apply as in :meth:`async_login`, and so do login
-        challenges (re-call with the answer). With the
+        the new password is not cached and the cached one is left as it was. What a waiting
+        country refuses is recorded as by :meth:`async_login`, so the next call without
+        ``scope`` goes to the login country in use; not a refused password while another one
+        is cached. With none cached a removed login country in use that refuses too passes the
+        turn back. Hold-offs and the login budget apply as in :meth:`async_login`, and so do
+        login challenges (re-call with the answer). With the
         session-replaced latch set, :class:`SessionReplacedError` is raised unless
         ``take_over`` (which clears it once the login succeeds, as
         ``async_login(force=True)`` does; a failed take-over leaves it set).
@@ -1062,14 +1080,21 @@ class EufyCloudApi:
                 await self._resolve_extra_countries()
             region = self._target_scope(scope, login_id, answering=answering)
             self._reset_login_wait(region)
-            await self._do_login(
-                region,
-                verify_code=verify_code,
-                captcha_id=captcha_id,
-                captcha_answer=captcha_answer,
-                login_id=login_id,
-                password=password,
-            )
+            try:
+                await self._do_login(
+                    region,
+                    verify_code=verify_code,
+                    captcha_id=captcha_id,
+                    captcha_answer=captcha_answer,
+                    login_id=login_id,
+                    password=password,
+                )
+            except EufySecurityError as err:
+                other = self._cache.password not in (None, password)
+                if not (other and isinstance(err, _CredentialsRejectedError)):
+                    await self._note_country_refusal(region, err)
+                await self._pass_turn(region, err)
+                raise
             if isinstance(self._password, str):
                 self._password = password  # a given password must not outlive the change
             self._reset_key_refresh(None)
@@ -1078,6 +1103,17 @@ class EufyCloudApi:
             waited = region in self._waiting_scopes()
         if waited:
             await self._change_countries(first=region, only=region)
+
+    async def _pass_turn(self, region: str, err: EufySecurityError) -> None:
+        """After ``region``, a removed login country, refused a login with ``err`` while no
+        password is stored: the next one without a scope goes to the changed login country."""
+        in_use = self._country_in_use()
+        if in_use is None or isinstance(err, (LoginChallengeError, *_LOGIN_UNANSWERED)):
+            return
+        changed = self._countries_waiting().get(self._asked_code(in_use))
+        if changed and region in self._removed_scopes() and self._refused_in_turn(changed):
+            del self._cache.section("cloud")[_REFUSED_KEY][changed]
+            await self._cache.async_save()
 
     async def async_new_captcha(
         self, *, login_id: str | None = None, scope: str | None = None
@@ -1340,12 +1376,17 @@ class EufyCloudApi:
         cached = [d for d in self._cache.cached_devices() or () if d.get(REGION_KEY) == scope]
         return len(cached) < _count(listing.get("devices"))
 
+    def _answer_missing(self) -> bool:
+        """Whether a scope in use that gave no list in this process lacks devices
+        (:meth:`_lacks_devices`): one cached under another scope can be among them."""
+        return any(s not in self._answers and self._lacks_devices(s) for s in self.login_scopes())
+
     def _left_scopes(self) -> list[str]:
         """The scopes no longer in use whose cached devices stay, because a scope in use that
         gave no list in this process lacks devices (:meth:`_lacks_devices`), which can be among
         them. Empty when none does."""
         scopes = self.login_scopes()
-        if not any(s not in self._answers and self._lacks_devices(s) for s in scopes):
+        if not self._answer_missing():
             return []
         cached = self._cache.cached_devices() or ()
         return [s for s in dict.fromkeys(str(d.get(REGION_KEY)) for d in cached) if s not in scopes]
@@ -1362,6 +1403,19 @@ class EufyCloudApi:
         kept = [c for c in _cached_extra_homes(self._cache) if self._own_scope(c) in listing]
         asked = [c for c in self._extra_countries if c not in waiting]
         return tuple(c for c in dict.fromkeys((*asked, *kept)) if c != in_use.code)
+
+    def _removed_scopes(self) -> list[str]:
+        """The scopes in use whose country is not asked for any more: they stay in use while
+        another country waits. The library logs in to none of them by itself, and no error of
+        theirs is one of the account: a usable session serves until it ends, the devices stay
+        listed as they were listed last."""
+        in_use = self._country_in_use()
+        if in_use is None:
+            return []
+        asked = {self._asked_code(in_use), *self._extra_countries}
+        main = [] if in_use.code in asked else self.login_scopes()[:1]
+        extras = [self._own_scope(c) for c in self._extras_in_use() if c not in asked]
+        return main + [scope for scope in extras if scope is not None]
 
     def _country_refusal(self, scope: str) -> tuple[CountryRefusal, float | None] | None:
         """Why eufy does not serve a waiting country's ``scope``, and the seconds until the
@@ -1392,8 +1446,9 @@ class EufyCloudApi:
     async def _note_country_refusal(self, scope: str, err: EufySecurityError) -> None:
         """Record ``err``, met by a login to a waiting country's ``scope`` or by its first
         device list, as why it is not in use; nothing for an error that says nothing about
-        the country, or for a scope that does not wait."""
-        if scope not in self._waiting_scopes() or isinstance(err, StorageError):
+        the country (no password to send included), or for a scope that does not wait."""
+        unsent = type(err) is AuthenticationError and not self._password_at_hand()
+        if unsent or scope not in self._waiting_scopes() or isinstance(err, StorageError):
             return
         in_use = ", ".join(self.login_scopes())
         if isinstance(err, _LOGIN_UNANSWERED):
@@ -1404,6 +1459,8 @@ class EufyCloudApi:
             reason = CountryRefusal(err.kind)
         elif isinstance(err, LoginVerificationError):
             reason = CountryRefusal.VERIFY_CODE
+        elif isinstance(err, _CredentialsRejectedError):
+            reason = CountryRefusal.PASSWORD
         else:
             reason = CountryRefusal.LOGIN
             if isinstance(err, SessionRejectedError):
@@ -1433,24 +1490,32 @@ class EufyCloudApi:
         their sessions, device list and devices until all are served, and no error of a tried
         one is raised, except of a scope the caller logs in to (``first``, ``only``). While
         the login country in use has no usable session, a changed one that asks a question
-        raises it, as a first login does. A login nobody asked for is not sent when a scope in
-        use needs it (:meth:`_login_to_spare`). Callers do not hold ``_login_lock``.
+        raises it, as a first login does. With the one in use not asked for any more
+        (:meth:`_removed_scopes`) the question is only recorded: every start goes on from the
+        cached list. Then a missing password is raised, as nothing else tells that no login is
+        possible. A login nobody asked for is not sent when a scope in use needs it
+        (:meth:`_login_to_spare`). Callers do not hold ``_login_lock``.
         """
         waiting = self._countries_waiting()
         in_use = self._country_in_use()
         if ask and in_use is not None:
-            usable = self._usable_session_cached(self.login_scopes()[0])
+            main = self.login_scopes()[0]
+            lapsed, removed = not self._usable_session_cached(main), main in self._removed_scopes()
+            if lapsed and removed and only is None and not self._password_at_hand():
+                asked = waiting.get(self._asked_code(in_use))
+                if asked is None or not self._usable_session_cached(asked):
+                    await self._login_password()  # raises
             for code, scope in waiting.items():
                 if scope is None or only not in (None, scope) or self._is_served(scope):
                     continue
+                refusal = self._country_refusal(scope)
                 raising: tuple[type[EufySecurityError], ...] = ()
                 if scope in (first, only):
                     raising = (EufySecurityError,)
-                elif not usable and code == self._asked_code(in_use):
+                elif lapsed and not removed and code == self._asked_code(in_use):
                     raising = (LoginChallengeError,)
                 if scope not in (first, only) and not self._login_to_spare(scope):
                     continue
-                refusal = self._country_refusal(scope)
                 if refusal is None or (raising and refusal[0] in _QUESTIONS) or scope == only:
                     await self._try_country(scope, raising)
         async with self._login_lock:
@@ -1458,10 +1523,11 @@ class EufyCloudApi:
 
     def _login_to_spare(self, scope: str) -> bool:
         """Whether a login to a waiting country's ``scope`` leaves its cluster's budget one for
-        each scope in use there without a usable session. A ``scope`` in use itself yields only
-        to those the next list logs in to, so that two waiting ones do not block each other."""
+        each scope in use there without a usable session, a removed country's left out. A
+        ``scope`` in use itself yields only to those the next list logs in to, so that two
+        waiting ones do not block each other."""
         cluster = const.scope_region(scope)
-        skipped = {*self.suspended_regions(), *self.refused_regions()}
+        skipped = {*self.suspended_regions(), *self.refused_regions(), *self._removed_scopes()}
         in_use = self.login_scopes()
         lapsed = [
             s
@@ -2206,9 +2272,21 @@ class EufyCloudApi:
         changed = in_use and self._countries_waiting().get(self._asked_code(in_use))
         if changed and not self.session_replaced:
             refusal = self._country_refusal(changed)
-            if refusal is None or refusal[0] in _QUESTIONS:
+            if (refusal is None and not self._refused_in_turn(changed)) or (
+                refusal is not None and refusal[0] in _QUESTIONS
+            ):
                 return changed
         return self.region
+
+    def _refused_in_turn(self, scope: str) -> bool:
+        """Whether, with no password stored, the login country in use is next to get the one a
+        user gives: eufy refused the last login to a changed country's ``scope``, however long
+        ago, so that a password either of them takes is stored."""
+        record = self._cloud_entries(_REFUSED_KEY).get(scope, {})
+        return self._cache.password is None and record.get(_REASON_KEY) in (
+            CountryRefusal.LOGIN,
+            CountryRefusal.PASSWORD,
+        )
 
     def _log_login_start(self, region: str, password: str, source: str, wanted: str) -> None:
         """Log the login about to be sent (the password redacted, the e-mail a secret)."""
@@ -2592,7 +2670,8 @@ class EufyCloudApi:
     ) -> None:
         """Make a successful login ``answer`` ``region``'s session: clear its challenge,
         pending login and refusal, store the session with the ``ab`` sent and
-        ``wanted``, cache ``password`` and save."""
+        ``wanted``, cache ``password`` and save. A ``password`` other than the cached one ends
+        each waiting country's refusal of a password."""
         _code, _resp, data = answer
         if self._challenge_region == region:
             self._challenge_region = None
@@ -2604,6 +2683,10 @@ class EufyCloudApi:
         )
         if request.answer.get("verify_code"):
             self._cache.cloud_session(region)[_CODE_LOGIN_KEY] = True
+        if password != self._cache.password:
+            for scope, record in self._cloud_entries(_REFUSED_KEY).items():
+                if record.get(_REASON_KEY) == CountryRefusal.PASSWORD:
+                    del self._cache.section("cloud")[_REFUSED_KEY][scope]
         self._cache.set_password(password)
         await self._cache.async_save()
 
@@ -2654,8 +2737,11 @@ class EufyCloudApi:
         return self._password_at_hand() and self._login_allowed()
 
     def _login_allowed(self) -> bool:
-        """Whether some login scope's cluster has no login hold-off or spent budget."""
-        for region in self.login_scopes():
+        """Whether some login scope's cluster has no login hold-off or spent budget; any
+        cluster while a changed login country's is not known."""
+        waiting = self._countries_waiting()
+        unknown = self._login_country_changed() and None in waiting.values()
+        for region in const.REGIONS if unknown else self.login_scopes():
             try:
                 self._raise_if_held_off(login=True, region=region)
             except RateLimitedError:
@@ -3045,10 +3131,10 @@ class EufyCloudApi:
 
     async def _mark_replaced(self, failed: _Identity) -> None:
         """Latch the kick-out (persisted) and forget ``failed``, unless a newer login replaced
-        it or it is a waiting country's: the countries in use keep their sessions."""
-        if (
-            not failed.same_session(self._identities.get(failed.region))
-            or failed.region in self._waiting_scopes()
+        it or it is a waiting or a removed country's: the others keep their sessions."""
+        if not failed.same_session(self._identities.get(failed.region)) or failed.region in (
+            *self._waiting_scopes(),
+            *self._removed_scopes(),
         ):
             return
         self._cache.set_replaced()
@@ -3061,8 +3147,9 @@ class EufyCloudApi:
     async def _ensure_session(self, region: str, *, login: bool = True) -> _Identity:
         """``region``'s live session: the one held, the cached one, or a new login.
 
-        Without ``login``, no usable session raises :class:`NoCachedSessionError`. A
-        login too soon after a refused one raises :class:`LoginRefusedError`.
+        Without ``login``, or for a country not asked for any more (:meth:`_removed_scopes`),
+        no usable session raises :class:`NoCachedSessionError`. A login too soon after a
+        refused one raises :class:`LoginRefusedError`.
         """
         self._raise_if_replaced()
         identity = self._identities.get(region)
@@ -3073,7 +3160,7 @@ class EufyCloudApi:
             # Re-check: another task may have logged in while this one waited.
             identity = self._identities.get(region)
             if not (identity and identity.auth_token) and not self._load_cached_session(region):
-                if not login:
+                if not login or region in self._removed_scopes():
                     raise NoCachedSessionError(
                         f"no usable {region} cloud session cached; not logging in"
                     )
@@ -3106,7 +3193,9 @@ class EufyCloudApi:
         Without ``login`` nothing logs in: no usable session, or one the cloud answers
         as expired, raises :class:`NoCachedSessionError` (not an
         :class:`AuthenticationError`), the session left for the next ordinary call; a
-        credential rejection still propagates as above.
+        credential rejection still propagates as above. So does every call for a country not
+        asked for any more (:meth:`_removed_scopes`), also when another client took its
+        session over.
         """
         identity = await self._ensure_session(region, login=login)
         # The re-key runs inside the try: its exchange's answers take the same mapping.
@@ -3120,7 +3209,11 @@ class EufyCloudApi:
                 result = await operation(identity)
                 self._note_accepted(identity)
                 return result
-            except SessionReplacedError:
+            except SessionReplacedError as err:
+                if region in self._removed_scopes():
+                    if not self._is_untried(identity):
+                        await self._drop_session_if_current(identity, SessionState.REPLACED)
+                    raise _no_session_error(region, err) from err
                 await self._mark_replaced(identity)
                 raise
             except _RekeyRequiredError as err:
@@ -3128,7 +3221,10 @@ class EufyCloudApi:
                     raise err.refused() from err
                 rekeyed, rekey = True, err
             except _SessionExpiredError as err:
-                if not login:
+                removed = region in self._removed_scopes()
+                if removed and not self._is_untried(identity):
+                    await self._drop_session_if_current(identity)
+                if removed or not login:
                     raise _no_session_error(region, err) from err
                 if self._is_untried(identity):
                     raise self._session_rejected(region, err) from err
@@ -3161,14 +3257,20 @@ class EufyCloudApi:
 
         Asks the whole device list on the session of :attr:`region` and of each scope of
         :meth:`regions_to_list` that is not accepted yet; one the cloud serves is accepted.
+        A country not asked for any more is left out: no login to it is wanted.
         Never logs in, and neither stores the lists nor changes :attr:`device_list_source`
         and its companions. A list refused with another body code does not count and is
         logged; every other failure raises.
         """
         refused: list[SessionRejectedError] = []
+        removed = self._removed_scopes()
         for scope in dict.fromkeys((self.region, *self.regions_to_list())):
             section = self._cache.cloud_sessions().get(scope, {})
-            if _UNTRIED_KEY not in section or not self._usable_session_cached(scope):
+            if (
+                scope in removed
+                or _UNTRIED_KEY not in section
+                or not self._usable_session_cached(scope)
+            ):
                 continue
             try:
                 await self._account_entries(scope, login=False)
@@ -3252,8 +3354,9 @@ class EufyCloudApi:
         nothing is cached, or the cache does not match the login scopes: a scope of
         :meth:`regions_to_list` was never listed, or a cached device names a scope that
         is no longer one (``rescan_regions``: see :meth:`async_fetch_devices`). A
-        refresh that cannot reach the cloud (a network error or a throttle) falls back
-        to the cache when there is one, so a Home Assistant restart during a cloud
+        refresh that cannot reach the cloud (a network error or a throttle), or finds only
+        ended sessions of countries not asked for any more, falls back to the cache when
+        there is one, so a Home Assistant restart during a cloud
         outage still comes up. A refusal from the cloud itself (a kick-out, a key
         identity a new key exchange did not restore, a credential or body-code error)
         always raises. :meth:`async_fetch_devices` never falls back; ``login`` is passed
@@ -3268,9 +3371,9 @@ class EufyCloudApi:
                 return [CloudDevice.from_api(d) for d in cached]
         try:
             return await self.async_fetch_devices(rescan_regions=rescan_regions, login=login)
-        except (CommunicationError, RateLimitedError) as err:
+        except (CommunicationError, RateLimitedError, NoCachedSessionError) as err:
             cached = self._cache.cached_devices()
-            if cached is None:
+            if cached is None or (not login and isinstance(err, NoCachedSessionError)):
                 raise
             _LOGGER.warning("device list refresh failed (%s); using the cached list", err)
             self.device_list_source = "fallback"
@@ -3319,8 +3422,10 @@ class EufyCloudApi:
         list merged with each of its houses' own lists (:meth:`_account_entries`). Each
         device is tagged with the scope that listed it (:attr:`CloudDevice.region`;
         a serial two scopes list keeps the first scope's entry). A scope whose lists
-        name no device is suspended. With every scope suspended nothing is sent and the cached
-        (empty) list is returned. Nothing is cached unless every scope asked answered.
+        name no device is suspended. With no scope to ask (each one suspended, or of a country
+        not asked for any more and without a usable session) nothing is sent and the cached
+        list is returned. Nothing is cached unless every scope asked answered, but for one of a
+        country not asked for any more: its devices stay as it listed them last.
         Of two overlapping calls each scope's part is the answer asked for last, however
         late the other one comes.
         Sets :attr:`device_list_source` (``"fetched"``, or ``"unsent"`` when nothing
@@ -3330,7 +3435,8 @@ class EufyCloudApi:
         Without ``login`` no country is looked up and nothing logs in: a scope without a
         usable session is not asked, one whose session the cloud no longer accepts is not
         renewed, and both keep the devices they listed last. :class:`NoCachedSessionError`
-        when no scope answered for that reason.
+        when no scope answered for that reason, with ``login`` only when every scope asked is
+        of a country not asked for any more.
         """
         if login:
             async with self._login_lock:
@@ -3351,8 +3457,8 @@ class EufyCloudApi:
         regions = self.regions_to_list(rescan=rescan_regions)
         if not regions:
             _LOGGER.info(
-                "device list not fetched: every login scope (%s) listed no devices last time; "
-                "a rescan asks them again",
+                "device list not fetched: every login scope (%s) listed no devices last time (a "
+                "rescan asks it again) or is of a removed country without a session",
                 ", ".join(self.login_scopes()),
             )
             self.device_list_source = "unsent"
@@ -3364,14 +3470,19 @@ class EufyCloudApi:
         failed: list[str] = []
         usable = regions if login else self.regions_with_session()
         not_asked = tuple(r for r in regions if r not in usable)
+        removed = self._removed_scopes()
+        lapsed = tuple(r for r in removed if r not in regions)
         for region in (r for r in regions if r in usable):
             self._lists_asked = asked = self._lists_asked + 1
             try:
                 raw = await self._account_entries(region, login=login)
             except _ScopeRefusedError:
                 continue  # skipped until a rescan; the other scopes carry on
-            except NoCachedSessionError as err:
-                if login:
+            except CloudError as err:
+                left_out = region in removed or (
+                    not login and isinstance(err, NoCachedSessionError)
+                )
+                if not left_out or isinstance(err, RateLimitedError):
                     raise
                 _LOGGER.debug("the %s region is left out of the device list: %s", region, err)
                 failed.append(region)
@@ -3406,6 +3517,7 @@ class EufyCloudApi:
         devices = [CloudDevice.from_api(d) for d in entries]
         for device in devices:
             _LOGGER.debug("  %r", device)
+        not_asked += lapsed
         told, refused = {*answers, *failed, *not_asked}, self.refused_regions()
         lacking = {s: w for s, w in self._countries_lacking().items() if s not in told}
         rest = [r for r in self.login_scopes() if r not in told and r not in lacking]
@@ -3425,7 +3537,9 @@ class EufyCloudApi:
         """The device entries of every login scope, each tagged with its scope: the scope's
         answer asked for last (:attr:`_answers`), else, for a scope that gave none in this
         process, the cached ones, for its stations' LAN use. A serial two scopes list keeps the
-        first one's entry, the ``answered`` scopes first. Last those of :meth:`_left_scopes`."""
+        first one's entry, the ``answered`` scopes first. Last those of :meth:`_left_scopes`.
+        A cached device no list names any more stays as it is while an answer is missing that
+        can name it (:meth:`_answer_missing`)."""
         entries: list[dict[str, Any]] = []
         listed_by: dict[str, str] = {}
         cached = self._cache.cached_devices() or ()
@@ -3446,6 +3560,8 @@ class EufyCloudApi:
                     continue
                 listed_by[serial] = region
                 entries.append({**entry, REGION_KEY: region})
+        if self._answer_missing():
+            entries += [e for e in cached if str(e.get("device_sn") or "") not in {"", *listed_by}]
         return entries
 
     async def _account_entries(self, region: str, *, login: bool) -> list[Mapping[str, Any]]:
@@ -4152,18 +4268,23 @@ class EufyCloudApi:
 
         Registered in every region whose device list holds devices (:attr:`region`
         before any listing; nowhere once every region is suspended), in order; the first
-        failure raises. No platform field: FCM-vs-APNs is decided by the ``os-type: android`` header
+        failure raises. A country not asked for any more is left out once its session ended.
+        No platform field: FCM-vs-APNs is decided by the ``os-type: android`` header
         and the ordinary (openapi) identity this is signed under — never a
         security-realm one. There is no unregister endpoint; re-register on start.
         """
         for region in self._regions_in_service():
-            await self._authenticated_call(
-                self._host("push", region),
-                const.PUSH_TOKEN_PATH,
-                {"token": token, "is_notification_enable": True, "voip_token": token},
-                region=region,
-                expect_data=False,  # success is a bare code 0
-            )
+            try:
+                await self._authenticated_call(
+                    self._host("push", region),
+                    const.PUSH_TOKEN_PATH,
+                    {"token": token, "is_notification_enable": True, "voip_token": token},
+                    region=region,
+                    expect_data=False,  # success is a bare code 0
+                )
+            except NoCachedSessionError as err:  # a removed country's: any other logs in
+                _LOGGER.info("push token not registered in the %s region: %s", region, err)
+                continue
             _LOGGER.debug("registered push token %s in the %s region", Secret(token), region)
 
     # ── MQTT certificate ─────────────────────────────────────────────────────
