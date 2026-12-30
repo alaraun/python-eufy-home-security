@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
@@ -58,6 +60,8 @@ CACHE_LAYOUT_VERSION: Final = CACHE_VERSION
 #: Only push delivery state (the dedupe ring, guard-mode stamps) is saved this way:
 #: losing the last few seconds of it costs a redelivered push, not a login.
 DELIVERY_STATE_SAVE_DELAY: Final = 30.0
+#: PBKDF2 rounds of a refused password's hash: a mistyped one can be that of another service.
+HASH_ROUNDS: Final = 600_000
 
 
 class SectionPrivacy(StrEnum):
@@ -77,6 +81,7 @@ CACHE_SECTIONS: Final[Mapping[str, SectionPrivacy]] = MappingProxyType(
         "account": SectionPrivacy.REDACTED,
         "openudid": SectionPrivacy.REDACTED,
         "password": SectionPrivacy.REDACTED,
+        "refused_passwords": SectionPrivacy.REDACTED,
         "cloud": SectionPrivacy.REDACTED,
         "push": SectionPrivacy.REDACTED,
         "devices": SectionPrivacy.REDACTED,
@@ -89,9 +94,9 @@ CACHE_SECTIONS: Final[Mapping[str, SectionPrivacy]] = MappingProxyType(
 
 # What a CACHE_VERSION change keeps for the same account. Everything else is
 # re-derived at the cost of one login; these let that login happen unattended (the
-# password), within the cloud's limits (the hold-off and the login budget), and never
-# after another client took the session over (the replaced latch).
-_KEPT_ACROSS_VERSIONS = ("password", "throttle", "replaced")
+# password, not one eufy refused), within the cloud's limits (the hold-off and the login
+# budget), and never after another client took the session over (the replaced latch).
+_KEPT_ACROSS_VERSIONS = ("password", "refused_passwords", "throttle", "replaced")
 # What async_forget_account keeps: the throttle state, so removing and re-adding an
 # account cannot reset the cloud's limits (the install identity is kept separately).
 _KEPT_WHEN_FORGOTTEN = ("version", "account", "throttle")
@@ -244,6 +249,7 @@ class SessionCache:
     The document is namespaced so each subsystem owns its own section::
 
         {"version": 2, "account": "<email, lower-case>", "openudid": "…", "password": "…",
+         "refused_passwords": "<salt>$<hash>$…",
          "cloud": {"sessions": {"<region>": {...}}, "listed": {"<region>": {...}},
                    "mqtt": {"<region>": {"certificate": {...}, "devices": ["<serial>-<bind>", …]}}},
          "push": {...}, "replaced": {"at": <epoch s>},
@@ -266,7 +272,7 @@ class SessionCache:
     is scoped to ``account``: loading the cache for a different account discards the
     account-scoped part, so one install can never reuse another account's session or
     keys. A document of another ``version`` keeps only the install identity, the
-    password, the throttle state and the session-replaced latch; the rest is fetched
+    passwords, the throttle state and the session-replaced latch; the rest is fetched
     again. Version 1 (one session, flat in ``cloud``) is
     migrated: its session and devices belong to the region it was logged in to.
 
@@ -282,6 +288,8 @@ class SessionCache:
         self._lock = asyncio.Lock()
         self._pending_save: asyncio.TimerHandle | None = None
         self._saving: set[asyncio.Task[None]] = set()  # scheduled saves being written
+        self.countries_asked = ""  # those (and the region option) a refused password counts for
+        self.given_password: object = None  # the client's own, kept hashed if it is a string
 
     @property
     def account(self) -> str:
@@ -297,6 +305,8 @@ class SessionCache:
         """Load the document from the store (call once before use)."""
         self._doc = await self._read_store()
         self._loaded = True
+        if "refused_passwords" in self._doc:
+            await asyncio.to_thread(self.password_refused, self.given_password)
 
     async def _read_store(self) -> dict[str, Any]:
         """The stored document, reduced to what this account may see."""
@@ -475,9 +485,27 @@ class SessionCache:
 
     def set_password(self, password: str) -> None:
         self._doc["password"] = password
+        self._doc.pop("refused_passwords", None)  # eufy accepts this one
 
     def drop_password(self) -> None:
         self._doc.pop("password", None)
+
+    def password_refused(self, password: object) -> bool:
+        """Whether ``password`` is a string eufy refused, with none accepted since. Slow for one
+        not hashed in this process yet: ask in a thread first."""
+        salt, *refused = str(self._doc.get("refused_passwords") or "").split("$")
+        if not refused or not isinstance(password, str) or password in ("", self.password):
+            return False
+        return _hash(password, salt + self.countries_asked) in refused
+
+    async def async_refuse_password(self, password: str) -> None:
+        """Remember that eufy refused ``password``, by a slow salted hash."""
+        held = str(self._doc.get("refused_passwords") or secrets.token_hex(16))
+        salt = held.split("$", 1)[0] + self.countries_asked
+        digest = await asyncio.to_thread(_hash, password, salt)
+        if digest not in held:
+            self._doc["refused_passwords"] = f"{held}${digest}"
+        await asyncio.to_thread(self.password_refused, self.given_password)
 
     # ── subsystem sections ───────────────────────────────────────────────────
 
@@ -1115,6 +1143,12 @@ def _subsection(parent: dict[str, Any], name: str) -> dict[str, Any]:
     if not isinstance(sec, dict):
         sec = parent[name] = {}
     return sec
+
+
+@lru_cache(maxsize=16)
+def _hash(password: str, salt: str) -> str:
+    secret = password.encode(errors="surrogatepass")
+    return hashlib.pbkdf2_hmac("sha256", secret, salt.encode(), HASH_ROUNDS).hex()
 
 
 def _describe(doc: dict[str, Any]) -> str:

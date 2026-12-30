@@ -125,7 +125,8 @@ async def async_step_user(self, user_input):
         timezone=self.hass.config.time_zone,
     )
     try:
-        await eufy.async_login()  # caches the session and the password
+        # force: a typed password is sent even when eufy refused it before
+        await eufy.async_login(force=True)  # caches the session and the password
     finally:
         await eufy.async_close()
     return self.async_create_entry(title=email, data={CONF_EMAIL: email})
@@ -180,6 +181,7 @@ provides where it lives.
 |---|---|---|
 | `openudid` | this install's eufy device identity, minted once | never; kept, with `cloud.install_ids`, when the account changes |
 | `password` | the account password of the last successful login | on every successful login; dropped as soon as the cloud rejects it |
+| `refused_passwords` | a random salt and a slow hash (PBKDF2) of each password eufy refused, so that the library does not send it again by itself; never the password | when eufy refuses the password at a login to a country in use; counts for the same list of login countries and the same `region`; removed by the next successful login |
 | `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`) and how long that wait is (`login_wait`), whether the login needed an e-mailed code (`code_login`), all three gone once the session is accepted (by any call, after a code by a whole device list), the `ab` the login sent and the one it asked for (`ab_wanted`; with `ab_open` when eufy did not refuse that one with a plain body code, so that a later login sends it), the install id it was made with once its scope was renamed (`install_id`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
 | `cloud.country` | the login country (`code`, `source` `option` or `ip`, `home_region`) | on the first login of a process when the country or its home region changed |
 | `cloud.extra_countries` | the home region of each extra country, and of each changed login country | when a login or a device list first needs a country not looked up |
@@ -203,7 +205,7 @@ The layout version is exported as `CACHE_LAYOUT_VERSION`. A deploy script can co
 before and after an upgrade and warn while the account is throttled or kicked out.
 
 A library update that changes the document's layout (its `version`) keeps the install
-identity, the password, the throttle state and the `replaced` latch, and drops the rest. The next cloud call logs in
+identity, the passwords, the throttle state and the `replaced` latch, and drops the rest. The next cloud call logs in
 again with the cached password and fetches the device list and keys again. That is one
 login cycle, within the hold-off and the login budget, and nobody is asked for anything.
 Version 1 (one session, before regions) is migrated instead: its session and devices
@@ -217,8 +219,9 @@ station's ECC key is enough to control that station from the LAN. So:
 
 - create the HA `Store` with `private=True` and `atomic_writes=True` (HA's default is a
   plain overwrite: a crash mid-write would lose the session and `openudid`);
-- never put the document in diagnostics or logs unredacted: drop `password`, `cloud`,
-  `push`, `openudid` and every `ciphers`, `rsa_ciphers` and `key_override` entry;
+- never put the document in diagnostics or logs unredacted: drop `password`,
+  `refused_passwords`, `cloud`, `push`, `openudid` and every `ciphers`, `rsa_ciphers` and
+  `key_override` entry;
 - do not expose it as an entity attribute.
 
 ### Where it lives
@@ -308,7 +311,7 @@ async def async_remove_entry(hass, entry):
     await async_forget_account(cache_store(hass, entry.data[CONF_EMAIL]))
 ```
 
-It removes the password, the session, the station keys and owner ids, the device list,
+It removes the passwords, the session, the station keys and owner ids, the device list,
 the push registration and the refresh stamps, and the kick-out latch (re-adding the
 account is the user's decision). It keeps `throttle`, so removing and re-adding the
 integration cannot walk a throttled account back into the cloud, and the install identity,
@@ -533,7 +536,7 @@ Not saving needs no cleanup: the stored sessions are not used and expire.
 | `LoginLimitedError` | fewer logins are left than the choice can need (one per country without a session, and one for the answer to a code), or a hold-off runs. Raised before the first login, and again before that of a further country that no longer fits | try again in `err.retry_after`; countries that passed need no login then |
 | `SessionReplacedError` | another client took the account's session over, before or during the try | the entry's own repair |
 | `NoCachedSessionError` | no device list yet, or the entry was unloaded meanwhile | try again once the entry is loaded |
-| `AuthenticationError` itself | no password is stored | the reauth flow |
+| `AuthenticationError` itself | no password is stored, or eufy refused the given one before for the same login countries | the reauth flow |
 | another `CloudError` | no answer, or a list that broke off: nothing is known, so nothing is returned | try again |
 | `ValueError` | not a two-letter country code | - |
 
@@ -5223,12 +5226,24 @@ it for every later login (an expired session, a cache layout change), so
 - **Precedence:** a password passed in, then the cached one, then a `PasswordSource`
   callable (`Callable[[], Awaitable[str]]`), which is awaited only when a login really
   happens and nothing is cached.
-- **A rejected password is not tried again.** If the cloud rejects the cached password,
-  the library drops it and raises `AuthenticationError`: raise
-  `ConfigEntryAuthFailed`, and the reauth flow passes the new one to
-  `async_reauthenticate`. With no password
-  given and none cached, a login raises `AuthenticationError` without contacting the
-  cloud.
+- **A rejected password is not tried again** by the library itself, also not after a
+  restart. If the cloud rejects the cached password, the library drops it and raises
+  `AuthenticationError`: raise `ConfigEntryAuthFailed`, and the reauth flow passes the
+  new one to `async_reauthenticate`. A rejected password that was passed in raises
+  `AuthenticationError` at every later login without contacting the cloud, and
+  `login_need` is `password_required`; so does a login with no password given and none
+  cached. The refusal counts for the list of login countries it was met with: after a
+  change of the list, or of `region`, the password goes out once more (the order of the
+  extra countries is no change).
+- **What a user does sends it again:** `async_reauthenticate(password)`,
+  `async_login(force=True)` and the answer to a challenge always send the password, a
+  rejected one too (it may have been changed back). Another password is always sent, and
+  a successful login forgets the rejected ones. `async_forget_account` does too.
+- A password that only a country not in use rejects, one that waits
+  (`CountryRefusal.PASSWORD`) or that `async_try_countries` tries, does not count as
+  rejected: it can be right for the countries in use. Nor does a refusal that is about
+  the account and not the password: not registered (22008), not activated (26015, 26105).
+  The stored password is dropped then too, but the same one passed in is sent again.
 - The cached password lives in the private store, with the same protection as Home
   Assistant's own config entries. Redact it from diagnostics.
 

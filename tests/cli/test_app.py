@@ -36,6 +36,7 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     UnsupportedConnInitError,
     UnsupportedError,
+    _PasswordUnsentError,
 )
 
 
@@ -62,6 +63,10 @@ def restore_logging() -> Iterator[None]:
         (LoginRefusedError("401", code=401), "refused the login"),
         (LoginVerificationError("26006", code=26006), "refused the verification code"),
         (AuthenticationError("bad password"), "check the e-mail and password"),
+        (
+            _PasswordUnsentError("async_login(force=True)"),
+            "refused this password before, so it was not sent again: correct $EUFY_PASSWORD",
+        ),
         (CloudApiError(26006, "nope"), "eufy cloud error: cloud error 26006"),
         (CommandNotAppliedError(1224), "station owner's"),
         (
@@ -87,6 +92,7 @@ def restore_logging() -> Iterator[None]:
 )
 def test_errors_map_to_one_friendly_line(exc: EufySecurityError, needle: str) -> None:
     message = app.describe_error(exc)
+    assert "async_" not in message
     assert needle in message
     assert "\n" not in message
 

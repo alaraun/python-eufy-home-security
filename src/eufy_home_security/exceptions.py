@@ -274,7 +274,11 @@ class CountryRefusedError(CloudError):
 
 
 class AuthenticationError(CloudError):
-    """The account credentials were rejected."""
+    """The account credentials were rejected, now or before (nothing is sent then), or missing."""
+
+
+class _PasswordUnsentError(AuthenticationError):
+    """The password is one eufy refused before for these login countries: it was not sent."""
 
 
 class SessionRejectedError(AuthenticationError):

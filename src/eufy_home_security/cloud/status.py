@@ -36,7 +36,8 @@ class LoginNeed(StrEnum):
     CACHED_PASSWORD = "cached_password"  # noqa: S105 — a state name, not a secret
     """No session, but a login can run unattended (a cached or given password)."""
     PASSWORD_REQUIRED = "password_required"  # noqa: S105 — a state name, not a secret
-    """No session and no password to run a login with: a human must supply one."""
+    """No session and no password to run a login with, or a given one eufy refused: a human
+    must supply one."""
     REPLACED = "replaced"
     """The session-replaced latch is set: only a forced login or a take-over logs in."""
 
