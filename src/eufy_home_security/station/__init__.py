@@ -168,6 +168,7 @@ from ..exceptions import (
     CommandNotAppliedError,
     CommandUnsupportedError,
     CommunicationError,
+    CurrentValueUnknownError,
     DeviceTimeoutError,
     EufySecurityError,
     ModelDataError,
@@ -1526,8 +1527,9 @@ class Station:
         switch, volume and tone; the station's state then holds the list. Raises ``ValueError`` for a tone outside the
         choices, ``UnsupportedError`` for a doorbell without a chime list, a chime it does not
         list or one written through its repeater (all before anything is sent), and
-        :class:`~..exceptions.CommandNotAppliedError` when the list cannot be read first or
-        the write does not show. Declared (eufy app), not tested on hardware.
+        :class:`~..exceptions.CurrentValueUnknownError` when the list cannot be read first
+        (nothing sent), :class:`~..exceptions.CommandNotAppliedError` when the write does
+        not show. Declared (eufy app), not tested on hardware.
         """
         return await self._chimes.async_set_tone(doorbell_sn, chime_sn, tone)
 
@@ -2733,10 +2735,10 @@ class Station:
         part is already as asked. Some doorbells never report the number locally: there the
         write starts from the last known value (the cloud's copy, a notify or this
         library's own write; 0 when there is none), is always sent, and the station's
-        result confirms it. :class:`CommandNotAppliedError` when the fresh read lacks the
-        device or a number an earlier dump carried, or the number is not one of the two
-        settings (nothing sent), and when the read-back does not show the write within
-        :data:`SPLIT_READBACK_WINDOW` seconds.
+        result confirms it. :class:`CurrentValueUnknownError` (nothing sent) when the fresh
+        read lacks the device or a number an earlier dump carried, or the number is not one
+        of the two settings; :class:`CommandNotAppliedError` when the read-back does not show
+        the write within :data:`SPLIT_READBACK_WINDOW` seconds.
 
         A per-mode delay or action (:func:`~..devices.model_settings.mode_table_settings`)
         is written as that guard mode's whole table and confirmed by reading every value
@@ -2786,8 +2788,8 @@ class Station:
         bit kept, and the mask is written. Per-mode action masks go through
         :meth:`async_set_mode_action`. Raises ``UnsupportedError`` for a key that is not
         a writable ``FLAGS`` setting, ``ValueError`` for an unknown member (both before
-        anything is sent) and :class:`CommandNotAppliedError` when the current mask
-        cannot be read.
+        anything is sent) and :class:`CurrentValueUnknownError` (nothing sent) when the
+        current mask cannot be read.
         """
         ctx = self._write_context(device_sn, channel)
         setting = self.setting(key, device_sn=device_sn, channel=channel)
@@ -2822,13 +2824,13 @@ class Station:
     async def _with_write_params(self, setting: Setting, ctx: WriteContext) -> WriteContext:
         """``ctx`` with the current values of the parameters ``setting``'s write takes
         (:attr:`~..devices.model_settings.Setting.write_params`): from the session's
-        parameters, else from a fresh read. Raises :class:`CommandNotAppliedError` when
+        parameters, else from a fresh read. Raises :class:`CurrentValueUnknownError` when
         the device does not report one, since the handler would send null in its place.
         A parameter the write merges into
         (:attr:`~..devices.model_settings.Setting.stored_params`) comes from a fresh read
         only, so that the merge keeps what the device holds now; one the device does not
         report is left out (the write starts from its default). A fresh read without the
-        device's channel at all raises :class:`CommandNotAppliedError` before anything is
+        device's channel at all raises :class:`CurrentValueUnknownError` before anything is
         sent, since the merge would then start from the default over what it holds."""
         needed = setting.write_params
         stored = setting.stored_params
@@ -2840,7 +2842,7 @@ class Station:
             dump = await self.session.async_get_params(expect_channels=(ctx.channel,))
             if stored and ctx.channel not in dump.devices:
                 param = min(stored)
-                raise CommandNotAppliedError(
+                raise CurrentValueUnknownError(
                     param,
                     f"{setting.key}: the device on channel {ctx.channel} does not report its "
                     f"parameters, so parameter {param} cannot be merged; refusing to write "
@@ -2850,7 +2852,7 @@ class Station:
             block = {**block, **fresh}
         missing = sorted(needed - block.keys())
         if missing:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 missing[0],
                 f"{setting.key}: the write takes parameter {missing[0]}, which the device "
                 f"on channel {ctx.channel} does not report; refusing to send it without",
@@ -2872,7 +2874,7 @@ class Station:
         param = cast(int, setting.read_param)
         stored, dumped = await self._split_number(setting, param, ctx)
         if stored is not None and split.own(stored) is None:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 param,
                 f"{setting.key}: parameter {param} on channel {ctx.channel} holds {stored!r}, "
                 "not a number of the two settings it stands for; refusing to write over it",
@@ -2917,7 +2919,7 @@ class Station:
         the cloud's copy, a notify, this library's own write), or None when there is none,
         which counts as 0 as in the eufy app. A read without the device, or without a number
         an earlier dump carried, is incomplete: it is repeated, then
-        :class:`CommandNotAppliedError`."""
+        :class:`CurrentValueUnknownError`."""
         carried = self.session.dump_has_carried(ctx.channel, param)
         for attempt in range(READBACK_ATTEMPTS):
             if attempt:
@@ -2930,7 +2932,7 @@ class Station:
                 device = self.device if own else self.sub_device(ctx.device_sn)
                 known = self._param_report(device, param)
                 return None if known is None else known.value, False
-        raise CommandNotAppliedError(
+        raise CurrentValueUnknownError(
             param,
             f"{setting.key}: the device on channel {ctx.channel} does not report parameter "
             f"{param}, which holds another setting too; refusing to write it blind",
@@ -2949,12 +2951,12 @@ class Station:
 
     async def _current_mask(self, setting: Setting, channel: int) -> int:
         """The mask ``setting``'s parameter holds now, from a fresh read; raises
-        :class:`CommandNotAppliedError` when the station does not report it, since a
+        :class:`CurrentValueUnknownError` when the station does not report it, since a
         mask written blind would clear the bits other settings own."""
         param = setting.read_param
         current = None if param is None else await self._read_back(param, channel)
         if current is None or current < 0:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 param or 0,
                 f"{setting.key}: the station does not report the current mask on channel "
                 f"{channel}; refusing to write the whole mask blind",
@@ -3036,7 +3038,7 @@ class Station:
         ``ValueError`` for a flag value that is not a bool, a flag turned on that a flag
         turned off in the same edit clears, a delay that is not one of
         ``MODE_DELAY_CHOICES``, or a delay change :meth:`with_count_down` refuses;
-        :class:`CommandNotAppliedError` when a device is missing from the fresh read or
+        :class:`CurrentValueUnknownError` when a device is missing from the fresh read or
         does not report its mask. After sending: :class:`CommandNotAppliedError` naming
         the device and flag (or delay) the read-back does not show, and the session's
         typed errors.
@@ -3258,7 +3260,7 @@ class Station:
         *unknown*, for a mode without per-device actions (Schedule,
         Off, Disarmed, Geofence), a device whose kind is unknown or has no catalogued
         actions, or a flag its kind, cloud type and serial do not name (all before anything is
-        sent); :class:`CommandNotAppliedError` when the current mask cannot be read; and
+        sent); :class:`CurrentValueUnknownError` when the current mask cannot be read; and
         ``ValueError`` when both or neither target is given.
         """
         return await self._configuration.async_set_mode_action(

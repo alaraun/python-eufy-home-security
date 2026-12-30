@@ -13,7 +13,9 @@ branch maps onto one decision a caller (Home Assistant, in practice) has to make
   (retry later / mark unavailable).
 * :class:`ProtocolError` — bytes arrived that do not decode (a bug, or a firmware
   change worth reporting).
-* :class:`CommandError` — the station received a command and did not apply it;
+* :class:`CommandError` — a command was not applied: the station received it and did not
+  act on it or refused it; :class:`CurrentValueUnknownError` when it was not sent, because
+  the current value it builds on is not known;
   :class:`AccountRejectedError` when it refused the account the command carried
   (check in the eufy app that the station is shared with this account).
 * :class:`RecordNotFoundError` — no such record or media; its subclass
@@ -656,6 +658,7 @@ class AccountRejectedError(CommandRejectedError):
 class CommandNotAppliedError(CommandError):
     """The station acknowledged the datagram but never acted on it.
 
+    The subclass :class:`CurrentValueUnknownError` is the other case: nothing was sent.
     A transport ACK is not an application result. The station silently drops a
     command carrying an ``account_id`` it does not recognise — almost always
     because a shared member's own id was used instead of the station owner's.
@@ -675,6 +678,17 @@ class CommandNotAppliedError(CommandError):
             device_sn=device_sn,
             device_sns=device_sns,
         )
+
+
+class CurrentValueUnknownError(CommandNotAppliedError):
+    """Nothing was sent: the write changes one part of a value and has to keep the rest, and
+    the current value is not known.
+
+    The device or the station did not report it to the read just before the write, or
+    reported one that is none of the setting's. ``command`` is the parameter's id (for a mode
+    table the command's). The station did not refuse or ignore anything, and no value
+    changed: try again once the device reports.
+    """
 
 
 class DoorNotMovedError(CommandNotAppliedError):

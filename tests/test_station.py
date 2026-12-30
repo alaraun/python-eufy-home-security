@@ -108,6 +108,7 @@ from eufy_home_security.exceptions import (
     CommandUnsupportedError,
     CommunicationError,
     ConfigChangedError,
+    CurrentValueUnknownError,
     DeviceBusyError,
     DeviceChannelError,
     DeviceTimeoutError,
@@ -433,7 +434,7 @@ async def test_a_radar_distance_write_is_refused_when_the_fresh_read_lacks_the_d
     await paired_t8213.async_update()
     del fake.params[1]
     sent_before = len(fake.received)
-    with pytest.raises(CommandNotAppliedError, match="channel 1") as err:
+    with pytest.raises(CurrentValueUnknownError, match="channel 1") as err:
         await paired_t8213.async_set_setting(
             "detection_radar_sensitivity_advanced_angle_c", 2, device_sn=_T8213_SN
         )
@@ -764,7 +765,7 @@ async def test_a_split_write_over_a_cloud_value_without_the_two_parts_is_refused
     fake: FakeStation, cloud: object
 ) -> None:
     async with _own_doorbell(fake, {}, _cloud_1705(cloud)) as station:
-        with pytest.raises(CommandNotAppliedError, match="not a number of the two") as err:
+        with pytest.raises(CurrentValueUnknownError, match="not a number of the two") as err:
             await station.async_set_setting(_QUALITY, 9)
         assert (err.value.command, _ecb_1705(fake)) == (1705, [])
 
@@ -792,7 +793,7 @@ async def test_a_split_write_into_a_value_without_the_two_parts_is_refused(
     paired_t8213: Station, fake: FakeStation, stored: str
 ) -> None:
     fake.params[1][1705] = stored
-    with pytest.raises(CommandNotAppliedError, match="1705") as err:
+    with pytest.raises(CurrentValueUnknownError, match="1705") as err:
         await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
     assert (err.value.command, _ecb_1705(fake)) == (1705, [])
 
@@ -829,7 +830,7 @@ async def test_a_split_write_is_refused_when_the_fresh_read_is_incomplete(
 
             monkeypatch.setattr(station.session, "async_get_params", back_after_one)
         fake.param_queries = 0
-        with pytest.raises(CommandNotAppliedError, match="does not report") as err:
+        with pytest.raises(CurrentValueUnknownError, match="does not report") as err:
             await station.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
         assert (err.value.command, _ecb_1705(fake)) == (1705, [])
         assert fake.param_queries == station_mod.READBACK_ATTEMPTS
@@ -904,6 +905,7 @@ async def test_a_split_write_is_confirmed_by_the_whole_value(
     text = "the station accepted the change, but parameter 1705 on channel 1 " + text
     with pytest.raises(CommandNotAppliedError, match=text) as err:
         await paired_t8213.async_set_setting(_ENCODING, 1, device_sn=_T8213_SN)
+    assert not isinstance(err.value, CurrentValueUnknownError)  # it was sent
     assert (err.value.command, _ecb_1705(fake)) == (1705, [(1, 1)])
     assert _cached(paired_t8213, 1, 1705) == (after or "6")
 
@@ -1203,7 +1205,7 @@ async def test_a_write_whose_view_mode_is_not_reported_sends_nothing(
 ) -> None:
     fake.params[1].pop(6243, None)
     sent = len(fake.received)
-    with pytest.raises(CommandNotAppliedError, match="parameter 6243"):
+    with pytest.raises(CurrentValueUnknownError, match="parameter 6243"):
         await paired_t8170.async_set_setting("record_resolution", 1, device_sn=_T8170_SN)
     assert all(r["cmd"] != 2731 for r in fake.received[sent:])
 
@@ -1280,7 +1282,7 @@ async def test_a_shared_bit_write_without_the_current_mask_sends_nothing(
     fake.params[STATION_CHANNEL].pop(1283, None)
     sent = len(fake.received)
     async with asyncio.timeout(1):  # the real delay would wait 0.8 s between reads
-        with pytest.raises(CommandNotAppliedError, match="blind"):
+        with pytest.raises(CurrentValueUnknownError, match="blind"):
             await child.async_set_setting("notification_ignore_switch", True)
     assert all(r["cmd"] != 1283 for r in fake.received[sent:])
 
@@ -3648,9 +3650,21 @@ async def test_a_device_missing_from_the_dump_is_named_and_nothing_is_sent(
         channel=5,
     )
     hub = Station(STATION, station.session, sub_devices=[CAMERA, MOTION_SENSOR, absent])
-    with pytest.raises(CommandNotAppliedError, match=r"channels \[5\] are missing") as err:
+    with pytest.raises(CurrentValueUnknownError, match=r"channels \[5\] are missing") as err:
         await hub.async_set_mode_actions("away", {SENSOR_SN: {"notification": False}})
     assert err.value.device_sns == ("T8160P2000099999",)
+    assert fake.mode_tables_received == []
+
+
+async def test_a_flag_of_a_device_without_a_reported_mask_is_refused_unsent(
+    station: Station, fake: FakeStation
+) -> None:
+    """The dump has the device but not its action for the mode, while others report theirs."""
+    _mode_table_blocks(fake)
+    del fake.params[16][1239]
+    hub = _matrix_hub(station)
+    with pytest.raises(CurrentValueUnknownError, match="current mask on channel 16"):
+        await hub.async_set_mode_actions("away", {SENSOR_SN: {"notification": False}})
     assert fake.mode_tables_received == []
 
 

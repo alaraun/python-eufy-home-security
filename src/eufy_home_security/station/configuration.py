@@ -34,6 +34,7 @@ from ..events import EventBus, StationConfigChanged
 from ..exceptions import (
     CommandNotAppliedError,
     ConfigChangedError,
+    CurrentValueUnknownError,
     EufySecurityError,
     ModeInUseError,
     ProtocolError,
@@ -885,11 +886,11 @@ class StationConfiguration:
     ) -> ModeTable:
         """``table`` with each channel's flags turned on or off (:meth:`SettingDef.with_flags`:
         with the flags a flag turned off clears), every other bit kept;
-        :class:`CommandNotAppliedError` when a channel's current mask is not in it."""
+        :class:`CurrentValueUnknownError` when a channel's current mask is not in it."""
         for channel, (spec, flags) in sorted(edits.items()):
             mask = table.actions.get(channel)
             if mask is None:
-                raise CommandNotAppliedError(
+                raise CurrentValueUnknownError(
                     spec.command_id,
                     f"{spec.key}: the station does not report the current mask on channel "
                     f"{channel}; refusing to write a whole mask blind",
@@ -942,7 +943,7 @@ class StationConfiguration:
             dump = await self._async_read_for_table(mode, wanted)
             missing = sorted(wanted - dump.devices.keys())
             if missing:
-                raise CommandNotAppliedError(
+                raise CurrentValueUnknownError(
                     command,
                     f"{mode.name.lower()} mode table: channels {missing} are missing from the "
                     "parameter dump; refusing to write a mode table without them",
@@ -1220,7 +1221,7 @@ class StationConfiguration:
         the device on ``target``, when a device of the table is of a kind without catalogued
         actions (it may be a siren accessory, whose triggers a library table would clear),
         or when a delay the table must carry unchanged differs between devices; and
-        (``CommandNotAppliedError``) when a paired device or the target is missing from
+        (``CurrentValueUnknownError``) when a paired device or the target is missing from
         the fresh read, since a table without it would drop it. A non-zero delay also
         moves the delay of every device that has it on (one value per mode). Returns
         ``value`` without writing when the table already holds it.

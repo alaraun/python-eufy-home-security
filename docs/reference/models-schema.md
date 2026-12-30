@@ -465,7 +465,7 @@ write's radar zone, a `$split` write's number) is written through
 `Station.async_set_setting`, which reads those parameters fresh and passes the ones the
 device reports in `WriteContext.params`; one it does not report stands for its default, as
 in the eufy app. When the fresh read does not report the device at all, it raises
-`CommandNotAppliedError` and sends nothing.
+`CurrentValueUnknownError` and sends nothing.
 `Setting.encode` without them starts from the default zone, or from the number 0.
 
 A `$split` write is stricter, since what it would overwrite is another setting: a fresh
@@ -510,7 +510,7 @@ parameter value into the public value (`block`: the device's other parameters, f
 per-view or a member read). `Setting.write_params` names the parameters a write's `$param` leaves
 take; `encode` takes their values from `WriteContext.params` and raises `ValueError`
 when one is missing. `Station.async_set_setting` fills them from the session's
-parameters, else from a fresh dump, and raises `CommandNotAppliedError` when the device
+parameters, else from a fresh dump, and raises `CurrentValueUnknownError` when the device
 does not report one (the handler would send null; a HomeBase 3 refuses a 2731 write with
 `"mode": null`). The library does not send a write, and the
 setting is not `writable`, when its recipe goes over another transport: the note then

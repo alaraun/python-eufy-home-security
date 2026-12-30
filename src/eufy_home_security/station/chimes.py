@@ -24,7 +24,12 @@ from ..devices.chimes import (
     stored_chimes,
 )
 from ..devices.model_settings import CHIME_SETTING, body_with_account, typed_write
-from ..exceptions import ChimeLimitError, CommandNotAppliedError, UnsupportedError
+from ..exceptions import (
+    ChimeLimitError,
+    CommandNotAppliedError,
+    CurrentValueUnknownError,
+    UnsupportedError,
+)
 from ..p2p.session import CommandOutcome
 
 if TYPE_CHECKING:
@@ -191,13 +196,13 @@ class StationChimes:
         return next(c for c in self._chimes(doorbell_sn, listed) if c.chime_sn == chime_sn)
 
     async def _fresh_list(self, setting: Setting, channel: int) -> list[dict[str, Any]]:
-        """The doorbell's stored entries from a fresh read; CommandNotAppliedError when the
-        read lacks the doorbell, since the merge would drop what it holds."""
+        """The doorbell's stored entries from a fresh read; CurrentValueUnknownError when
+        the read lacks the doorbell, since the merge would drop what it holds."""
         dump = await self._station.session.async_get_params(expect_channels=(channel,))
         block = dump.devices.get(channel)
         param = setting.read_param or 0
         if block is None:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 param,
                 f"the doorbell on channel {channel} does not report its chime list; "
                 "refusing to write it blind",
