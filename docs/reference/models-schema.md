@@ -500,7 +500,10 @@ reads the current mask fresh, moves the one bit (`Setting.mask_with`) and sends 
 whole mask (`Setting.encode_mask`), and refuses when the mask cannot be read. A `flags`
 setting's value is the whole mask; `Station.async_set_flag(key, member, on)` moves one
 member the same way, and `Setting.decode_flags(raw)` gives the members that are on plus
-the bits no member names. `Setting.flag_values(value)` gives every member on or off (the
+the bits no member names. On a device that is its own station and whose dump never carried
+the mask, both writes start from the last known one (the cloud's copy, a notify or the
+library's own write) and are always sent, since that one may be old; they refuse when there
+is none. `Setting.flag_values(value)` gives every member on or off (the
 mask or its parameter text; None when unreported or malformed: text other than ASCII
 decimal digits, such as `"0x81"` or `"1e3"`, reads unknown), and
 `Setting.meaning_on(value, meaning)` whether any member `flag_meanings` gives that meaning

@@ -2193,6 +2193,10 @@ kept. Do not write them from the coordinator's cached value:
   for any switch; it raises `CurrentValueUnknownError` (nothing sent) when the station
   does not report the current mask.
 
+On a device that is its own station and whose dump never carried the mask, both start from
+the last known one instead (the cloud's copy, a notify or the library's own write) and are
+always sent. That one may be old: a change made in the app since can be undone.
+
 ### `applies_when`
 
 Some settings only take effect while another setting holds a given value.

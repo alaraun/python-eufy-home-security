@@ -535,11 +535,16 @@ def _cloud_1705(value: object, updated_at: float | None = None) -> dict[str, Any
 
 @contextlib.asynccontextmanager
 async def _own_doorbell(
-    fake: FakeStation, params: dict[int, str], raw: dict[str, Any] | None = None
+    fake: FakeStation,
+    params: dict[int, str],
+    raw: dict[str, Any] | None = None,
+    *,
+    serial: str = "T8213P2000054321",
+    label: int = 93,
 ) -> AsyncIterator[Station]:
-    """A T8213 that is its own station, its one block (``params``) labelled with its device
-    type; ``raw``: its device-list entry, applied after a first read."""
-    serial, label = "T8213P2000054321", 93
+    """A T8213 (or the camera ``serial`` of type ``label``) that is its own station, its one
+    block (``params``) labelled with its device type; ``raw``: its device-list entry, applied
+    after a first read."""
     device = CloudDevice(
         device_sn=serial,
         device_type=label,
@@ -1382,6 +1387,86 @@ async def test_concurrent_flag_writes_on_one_mask_both_land(
         )
     setting = child.setting("detection_type_set", **camera)
     assert setting.decode_flags(fake.params[1][1298])[0] == frozenset({"2"})
+
+
+def _own_t8410(
+    fake: FakeStation, params: dict[int, str], cloud: str | None
+) -> contextlib.AbstractAsyncContextManager[Station]:
+    """A T8410 that is its own station; ``cloud``: the device list's copy of its detection
+    types (6045: 1 human, 2 pet, 4 all other motions)."""
+    rows = [] if cloud is None else [{"param_type": 6045, "param_value": cloud}]
+    return _own_doorbell(fake, params, {"params": rows}, serial="T8410P2000054321", label=31)
+
+
+def _detection_types_sent(fake: FakeStation) -> list[int]:
+    return [b["data"]["type"] for b in fake.doorbell_payloads if b.get("commandType") == 6045]
+
+
+async def test_a_flag_write_on_an_own_station_camera_starts_from_the_clouds_mask(
+    fake: FakeStation,
+) -> None:
+    """Its dump never carries the mask: the first write starts from the cloud's copy, the
+    next one from this library's own write, so neither clears a bit it does not name."""
+    async with _own_t8410(fake, {}, "5") as station:
+        assert await station.async_set_flag("detection_type_set", "4", False) == 1
+        assert await station.async_set_flag("detection_type_set", "3", True) == 3
+        assert _detection_types_sent(fake) == [1, 3]
+
+
+async def test_a_flag_write_on_an_own_station_camera_prefers_its_dump(fake: FakeStation) -> None:
+    async with _own_t8410(fake, {6045: "7"}, "5") as station:
+        assert await station.async_set_flag("detection_type_set", "4", False) == 3
+        assert _detection_types_sent(fake) == [3]
+
+
+async def test_a_flag_write_the_clouds_mask_already_shows_is_still_sent(
+    fake: FakeStation,
+) -> None:
+    """The cloud's copy may be old: the camera can still hold the bit it shows cleared."""
+    async with _own_t8410(fake, {}, "1") as station:
+        assert await station.async_set_flag("detection_type_set", "4", False) == 1
+        assert _detection_types_sent(fake) == [1]
+
+
+async def test_a_flag_write_the_dump_already_shows_sends_nothing(fake: FakeStation) -> None:
+    async with _own_t8410(fake, {6045: "1"}, "5") as station:
+        assert await station.async_set_flag("detection_type_set", "4", False) == 1
+        assert _detection_types_sent(fake) == []
+
+
+@pytest.mark.parametrize(("cloud", "sent"), [("6", 4), ("4", 4)])
+async def test_a_shared_bit_write_on_an_own_station_camera_starts_from_the_clouds_mask(
+    fake: FakeStation, cloud: str, sent: int
+) -> None:
+    """notification_ai_person_switch is bit 2 of 6027; sent also when the cloud's copy, which
+    may be old, already shows it off."""
+    raw = {"params": [{"param_type": 6027, "param_value": cloud}]}
+    async with _own_doorbell(fake, {}, raw, serial="T8416P2000054321", label=104) as station:
+        await station.async_set_setting("notification_ai_person_switch", False)
+        written = [request_params(r) for r in fake.received if r["cmd"] == 6027]
+        assert written == [{"onoff": sent}]
+
+
+@pytest.mark.parametrize("cloud", [None, "", "x", "-1"])
+async def test_a_flag_write_on_an_own_station_camera_without_a_known_mask_sends_nothing(
+    fake: FakeStation, cloud: str | None
+) -> None:
+    async with _own_t8410(fake, {}, cloud) as station:
+        with pytest.raises(CurrentValueUnknownError, match="blind"):
+            await station.async_set_flag("detection_type_set", "4", False)
+        assert _detection_types_sent(fake) == []
+
+
+async def test_a_flag_write_does_not_take_the_clouds_mask_for_one_the_dump_has_carried(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dump that lacks a mask an earlier one carried is incomplete."""
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.0)
+    async with _own_t8410(fake, {6045: "7"}, "5") as station:
+        del fake.params[31][6045]
+        with pytest.raises(CurrentValueUnknownError, match="blind"):
+            await station.async_set_flag("detection_type_set", "4", False)
+        assert _detection_types_sent(fake) == []
 
 
 async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeStation) -> None:
