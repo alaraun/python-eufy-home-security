@@ -731,18 +731,6 @@ async def test_an_extra_country_with_a_lapsed_session_waits_like_a_new_one(
 # ── a removed country whose session ended ─────────────────────────────────────
 
 
-def _end(account: Account, code: str, how: str) -> None:
-    """End the stored session of ``code``: past its expiry, or by eufy unknown to the store."""
-    scope = next(s for s, ab in account.sessions.items() if ab == code)
-    session = account.cloud["sessions"][scope]
-    if how == "lapsed":
-        session["expires_at"] = time.time() - 1
-        return
-    tokens = account.mega._install_token
-    for key in [k for k, token in tokens.items() if token == session["auth_token"]]:
-        del tokens[key]
-
-
 _REMOVED = {
     "extra": (["EE", "US"], ["EE", "CH"]),
     "extra on the new one's cluster": (["EE", "DE"], ["EE", "CH"]),
@@ -766,7 +754,7 @@ async def test_a_removed_country_gets_no_login_and_stops_no_change(
     await account.set_up(*old)
     gone = [code for code in old if code not in new]
     for code in gone:
-        _end(account, code, ended)
+        account.end_session(code, ended)
     account.mega.answer = dict.fromkeys(gone, answer)
     for _ in range(2):
         run = await account.start(*new)
@@ -787,7 +775,7 @@ async def test_a_removed_country_stays_listed_without_a_login_while_a_new_one_is
     gone = [code for code in old if code not in new]
     (fresh,) = [code for code in new if code not in old]
     for code in gone:
-        _end(account, code, ended)
+        account.end_session(code, ended)
     account.mega.answer = {**dict.fromkeys(gone, answer), fresh: "login"}
     for rescan in (False, True):
         run = await account.start(*new, rescan=rescan)
@@ -827,7 +815,7 @@ async def test_a_list_names_the_removed_country_it_did_not_ask(
     account: Account, ended: str
 ) -> None:
     await account.set_up("EE", "US")
-    _end(account, "US", ended)
+    account.end_session("US", ended)
     account.mega.answer["CH"] = "login"
     run = await account.start("EE", "CH", rescan=True)
     scopes = run.eufy.device_list_scopes
@@ -888,7 +876,7 @@ async def test_a_removed_country_takes_no_login_of_the_budget(
     account: Account, new: list[str]
 ) -> None:
     await account.set_up("EE", "DE")
-    _end(account, "DE", "lapsed")
+    account.end_session("DE", "lapsed")
     account.doc["throttle"]["logins"] = {"eu": [time.time() - H] * (const.LOGIN_BUDGET - 1)}
     run = await account.start(*new)
     assert (run.error, run.listed, account.mega.abs) == (None, {*new}, ["CH"])
@@ -898,7 +886,7 @@ async def test_a_spent_budget_stops_no_start_with_a_removed_login_country(
     account: Account,
 ) -> None:
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["throttle"]["logins"] = {"eu": [time.time() - H] * const.LOGIN_BUDGET}
     run = await account.start("CH")
     assert (run.error, run.listed, account.mega.abs) == (None, {"EE"}, [])
@@ -911,7 +899,7 @@ async def test_a_removed_country_s_spent_budget_stops_no_change_to_the_other_clu
 ) -> None:
     """Which cluster serves the new country is asked first."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["throttle"]["logins"] = {"eu": [time.time() - H] * const.LOGIN_BUDGET}
     run = await account.start("US")
     assert (run.error, run.listed, account.mega.abs) == (None, {"US"}, ["US"])
@@ -937,7 +925,7 @@ async def test_a_removed_country_s_session_is_not_made_anew(account: Account) ->
 
 async def test_a_login_to_a_removed_country_is_the_user_s_to_ask_for(account: Account) -> None:
     await account.set_up("EE", "US")
-    _end(account, "US", "lapsed")
+    account.end_session("US", "lapsed")
     account.mega.answer = {"CH": "login", "US": "code"}
     run = await account.start("EE", "CH")
     await run.eufy.async_login(force=True)  # the login country, and no other one
@@ -957,7 +945,7 @@ async def test_a_password_refused_for_a_new_country_is_reported_and_kept(
     """It can be right: the account starts, and only the user's sign-in sends one again."""
     await account.set_up("EE")
     if how != "usable":
-        _end(account, "EE", how)
+        account.end_session("EE", how)
     account.mega.answer[new[0]] = "password"
     scope = f"{HOMES[new[0]]}:{new[0]}"
     for start in range(4):
@@ -1018,7 +1006,7 @@ async def test_a_missing_password_is_told_with_a_removed_login_country_without_a
 ) -> None:
     """As for any account; a stored session of the new country needs none."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     if known:
         account.cloud["extra_countries"] = {"CH": "eu"}
@@ -1036,7 +1024,7 @@ async def test_a_missing_password_is_told_with_a_removed_login_country_without_a
 async def test_a_stored_session_of_the_new_country_needs_no_password(account: Account) -> None:
     await account.set_up("EE", "CH")
     await account.start("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     run = await account.start("CH")
     assert (run.error, run.listed, account.mega.abs) == (None, {"CH"}, [])
@@ -1049,7 +1037,7 @@ async def test_a_password_only_the_new_country_refuses_can_still_be_given(
 ) -> None:
     """The first reauth goes to the new country, the next one to the one in use."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer[new] = answer
     with pytest.raises(EufySecurityError):
@@ -1071,7 +1059,7 @@ async def test_a_password_only_the_new_country_refuses_can_still_be_given(
 async def test_a_waiting_country_gets_no_password_it_refused_by_itself(account: Account) -> None:
     """Two refused ones, one of them right for the country in use; then a third one."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer = {"CH": "password", "EE": "password"}
     for password in (SYNTHETIC.password, "typo"):
@@ -1133,7 +1121,7 @@ async def test_a_refused_password_is_not_sent_again_in_place_of_a_lapsed_session
     await account.set_up("EE")
     account.mega.answer["CH"] = "password"
     await account.start("CH")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.forget_logins()
     run = await account.start("CH", "EE")
     assert (run.error, account.mega.abs) == (None, ["EE"])
@@ -1144,7 +1132,7 @@ async def test_a_refused_password_is_not_sent_to_the_country_back_as_an_extra_on
 ) -> None:
     """It waited to become the login country; as an extra one it is in use, its session over."""
     await account.set_up("EE", "CH")
-    _end(account, "CH", "lapsed")
+    account.end_session("CH", "lapsed")
     account.mega.answer["CH"] = "password"
     await account.start("CH", "EE")
     account.forget_logins()
@@ -1159,7 +1147,7 @@ async def test_a_typed_password_is_not_sent_where_it_was_refused_before(account:
     await account.set_up("EE")
     account.mega.answer["CH"] = "password"
     await account.start("CH")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.forget_logins()
 
@@ -1178,7 +1166,7 @@ async def test_a_login_with_a_scope_sends_a_refused_password_again(
     account: Account, countries: list[str]
 ) -> None:
     await account.set_up("EE", "CH")
-    _end(account, "CH", "lapsed")
+    account.end_session("CH", "lapsed")
     account.mega.answer["CH"] = "password"
     await account.start("CH", "EE")
     account.forget_logins()
@@ -1246,7 +1234,7 @@ async def test_a_login_refused_for_another_reason_is_sent_again_for_another_list
 async def test_a_refused_password_stays_known_when_the_turn_passes_back(account: Account) -> None:
     """A typo the country in use refuses, between two logins with the same password."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer = {"CH": "password", "EE": "password"}
     for password, scope in ((SYNTHETIC.password, "eu:CH"), ("typo", "eu")):
@@ -1285,7 +1273,7 @@ async def test_a_typed_password_goes_to_both_countries_in_turn(
 ) -> None:
     """After a wrong one, a refusal of the removed country leads back to the new one."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer = {"CH": "password", "EE": answer}
     for password in ("wrong", SYNTHETIC.password):
@@ -1302,7 +1290,7 @@ async def test_a_typed_password_goes_to_both_countries_in_turn(
 async def test_only_a_refusal_passes_the_turn(account: Account, answer: str) -> None:
     """After a question, or no answer, the next password goes to the same country."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer = {"CH": "login", "EE": answer}
     with pytest.raises(LoginRefusedError):
@@ -1317,7 +1305,7 @@ async def test_with_a_stored_password_a_refusal_whose_wait_is_over_changes_nothi
     account: Account,
 ) -> None:
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.mega.answer["CH"] = "login"
     await account.start("CH")
     account.mega.answer.clear()
@@ -1347,7 +1335,7 @@ async def test_an_added_country_is_looked_up_with_a_password_only_the_user_can_g
 
 async def test_a_refusal_whose_wait_is_over_still_passes_the_turn(account: Account) -> None:
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.doc["password"] = None
     account.mega.answer["CH"] = "login"
     with pytest.raises(LoginRefusedError):
@@ -1368,7 +1356,7 @@ async def test_the_account_id_of_a_removed_country_is_known_from_the_login_on(
     account.mega.answer["CH"] = "login"
     await (await account.start("CH")).eufy.async_close()
     if how != "usable":
-        _end(account, "EE", how)
+        account.end_session("EE", how)
         await (await account.start("CH", rescan=True)).eufy.async_close()
     eufy = account.client(["CH"])
     await eufy.async_login()
@@ -1379,7 +1367,7 @@ async def test_a_write_from_the_cloud_copy_of_a_removed_country_s_station_needs_
     account: Account,
 ) -> None:
     await account.set_up("EE", "US")
-    _end(account, "US", "lapsed")
+    account.end_session("US", "lapsed")
     account.mega.answer["CH"] = "login"
     run = await account.start("EE", "CH")
     account.mega.calls.clear()
@@ -1390,7 +1378,7 @@ async def test_a_write_from_the_cloud_copy_of_a_removed_country_s_station_needs_
 
 async def test_an_ended_session_of_a_removed_country_is_asked_once(account: Account) -> None:
     await account.set_up("EE")
-    _end(account, "EE", "ended")
+    account.end_session("EE", "ended")
     account.mega.answer["CH"] = "login"
     await account.start("CH", rescan=True)
     account.mega.calls.clear()
@@ -1435,7 +1423,7 @@ async def test_a_refused_new_session_of_a_removed_country_keeps_its_wait(
 
 async def test_a_country_chosen_again_logs_in_again(account: Account) -> None:
     await account.set_up("EE", "US")
-    _end(account, "US", "lapsed")
+    account.end_session("US", "lapsed")
     account.mega.answer["CH"] = "login"
     await account.start("EE", "CH")
     run = await account.start("EE", "US", rescan=True)
@@ -1449,7 +1437,7 @@ async def test_a_shared_device_stays_when_the_removed_country_s_session_ended(
     """It is cached under the removed country."""
     _share(account, "EE", "DE")
     await account.set_up("US", "EE", "DE")
-    _end(account, "EE", ended)
+    account.end_session("EE", ended)
     account.mega.answer = {"EE": "code", "CH": "login"}
     for _ in range(2):
         run = await account.start("US", "DE", "CH")
@@ -1468,7 +1456,7 @@ async def test_a_shared_device_stays_while_the_other_country_that_lists_it_is_no
     """No country changed; it goes once that one answers without it."""
     _share(account, "EE", "DE")
     await account.set_up("EE", "DE")
-    _end(account, "DE", "lapsed")
+    account.end_session("DE", "lapsed")
     account.mega.country_devices["EE"].clear()  # its own one goes with the shared one
     account.mega.answer["DE"] = "body"
     for _ in range(2):
@@ -1583,7 +1571,7 @@ async def test_with_no_usable_session_a_changed_country_asks_only_when_the_old_o
     """With the old login country removed every start goes on from the cached list, and nothing
     is e-mailed before the user asks."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.mega.answer = {"CH": answer, "EE": answer}
     for start in range(3):
         account.forget_logins()
@@ -1612,7 +1600,7 @@ async def test_with_no_usable_session_a_changed_country_asks_only_when_the_old_o
 async def test_with_no_usable_session_an_added_country_asks_nothing(account: Account) -> None:
     """Only the changed login country's question is raised."""
     await account.set_up("EE")
-    _end(account, "EE", "lapsed")
+    account.end_session("EE", "lapsed")
     account.mega.answer = {"DE": "code", "CH": "login"}
     run = await account.start("CH", "EE", "DE")
     assert (run.error, run.listed) == (None, {"EE"})

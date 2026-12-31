@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -173,6 +174,17 @@ class Account:
     def sessions(self) -> dict[str, str]:
         """The country of each stored session by scope."""
         return {s: v["ab"] for s, v in self.cloud["sessions"].items() if v.get("auth_token")}
+
+    def end_session(self, code: str, how: str) -> None:
+        """End the stored session of ``code``: past its expiry, or by eufy unknown to the store."""
+        scope = next(s for s, ab in self.sessions.items() if ab == code)
+        session = self.cloud["sessions"][scope]
+        if how == "lapsed":
+            session["expires_at"] = time.time() - 1
+            return
+        tokens = self.mega._install_token
+        for key in [k for k, token in tokens.items() if token == session["auth_token"]]:
+            del tokens[key]
 
 
 @contextlib.asynccontextmanager

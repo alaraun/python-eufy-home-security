@@ -751,6 +751,7 @@ class EufySecurity:
         captcha_id: str | None = None,
         captcha_answer: str | None = None,
         login_id: str | None = None,
+        login: bool = True,
     ) -> CountryTrial:
         """Try other login countries beside those in use, and say which devices would come
         and go with them.
@@ -770,6 +771,11 @@ class EufySecurity:
         session; :class:`NoCachedSessionError` before a first device list, or when the client
         is closed. Every other failure of the cloud is raised as well: a result is always
         whole. Two calls run one after the other.
+
+        Without ``login`` nothing logs in, no answer is sent and no question is raised: a
+        country with no usable session, or one eufy ended, raises
+        :class:`NoCachedSessionError`, and the session is left for the next ordinary call (a
+        removed country's is dropped, as by any call).
         """
         await self._load_cache()
         async with self._trial_lock:
@@ -782,6 +788,7 @@ class EufySecurity:
                     captcha_id=captcha_id,
                     captcha_answer=captcha_answer,
                     login_id=login_id,
+                    login=login,
                 )
             )
             try:
