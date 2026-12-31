@@ -313,12 +313,17 @@ one login. The result compares every country's whole list, by serial, with the c
 the last discovery, so a device two countries list is neither added nor removed; a list that
 fails raises.
 
+- *Without a login* (`login=False`): a country with no usable session raises before any list is
+  asked for, and a session eufy answers as ended raises too and stays stored, for the next
+  ordinary call to renew (a removed country's is dropped, as by any call).
 - *Stored:* the session of each country eufy served, the install id and home region of each one
   tried, and an open question (`cloud.pending_logins`, `cloud.challenges`). A refused country's
   session and refusal are put back as they were; only a country in use keeps the refused
-  session, as after any call. No list, scope name or login country is written, so a later start
-  is the same, but for the logins saved and the recorded refusal of a country, which is gone
-  once a try of it passes.
+  session, or the end of its session and the wait after a login refused with HTTP 401, as
+  after any call. No list, scope name or login country is written, so a later start is the
+  same, but for the logins saved, the recorded refusal of a country, which is gone once a try
+  of it passes, and that wait: a start then logs in to the country in use, as after a device
+  list that met the refusal.
 - *Budget:* before the first login, each cluster needs one login for each tried country without
   a usable session, one for the answer to a question and one for each lapsed country in use that
   is neither tried nor removed (at most the whole budget), and no hold-off; else

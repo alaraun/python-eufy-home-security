@@ -550,12 +550,18 @@ as they are, whatever comes out. The recipe:
 
 Not saving needs no cleanup: the stored sessions are not used and expire.
 
+A choice that only removes or reorders countries can be tried with `login=False`: nothing signs
+in, no answer is sent and no question is raised. When a country would need a login (no usable
+session is stored, or eufy ended it), `NoCachedSessionError` is raised and the session is left as
+it is (a removed country's is dropped, as by any call): save without naming the devices, the
+reload then signs in once.
+
 | raised | meaning | the dialog says |
 |---|---|---|
 | `CountryRefusedError` | eufy does not serve `err.country`; `err.reason` is a `CountryRefusal`: `login`, `password` (the account's e-mail or password refused there; the stored password is kept), `session` (refused, or taken over by another client) or `no_cluster`. The first refused country is named; no session of it is stored, the countries that passed before it keep their session | the country and the reason; choose another one. For `password` do not blame the country alone: with a changed eufy password sign in again first (`async_reauthenticate(password)`), then try again |
 | `LoginLimitedError` | fewer logins are left than the choice can need (one per country without a session, and one for the answer to a code), or a hold-off runs. Raised before the first login, and again before that of a further country that no longer fits | try again in `err.retry_after`; countries that passed need no login then |
 | `SessionReplacedError` | another client took the account's session over, before or during the try | the entry's own repair |
-| `NoCachedSessionError` | no device list yet, or the entry was unloaded meanwhile | try again once the entry is loaded |
+| `NoCachedSessionError` | no device list yet, or the entry was unloaded meanwhile; with `login=False` also a country that needs a login | try again once the entry is loaded; with `login=False` save without the list of devices |
 | `AuthenticationError` itself | no password is stored, or eufy refused the given one before for the same login countries | the reauth flow |
 | another `CloudError` | no answer, or a list that broke off: nothing is known, so nothing is returned | try again |
 | `ValueError` | not a two-letter country code | - |
