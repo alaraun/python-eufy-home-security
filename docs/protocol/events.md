@@ -705,8 +705,8 @@ length only), a person name, a `pic_url` (`https`, `station` or `other`) and a
 `session_id`, with the `push_count` and the outer field the body was read from (`body
 doorbell`, `body payload`, or `body none` without either). Its device is the one the push
 names: a standalone camera's push that names none shows `device None` there, and the
-client's debug line `push names no device: read as standalone camera …` follows when it
-sets the camera's serial.
+client's debug line `push names no device: read as standalone camera …` or
+`… lock …` follows when it sets that device's serial.
 
 **Redelivery.** Because the token is re-registered on every start, old messages
 come back after a restart. The listener persists its dedupe ring (span ids with

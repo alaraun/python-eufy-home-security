@@ -179,6 +179,9 @@ _OTHER_ACCOUNT_LOCK: Final = "another eufy account of this process serves the lo
 """Why a lock another account's client serves (see :class:`StationClaims`) takes no
 command here."""
 _LEFT_OUT_LOCK: Final = "its station is left out by the inclusion"
+# How often a waiting lock command reads the device list, so a missed push does not
+# leave the command unconfirmed when the cloud copy already shows the new state.
+_LOCK_CLOUD_REFRESH_SECONDS: Final = 3.0
 """Why a lock paired to a station the inclusion leaves out takes no command here."""
 _RTC_LINK_OPTIONS: Final = ("ice_factory", "signaling_port")
 """The ``_rtc_options`` seams a WebRTC station link takes; a live-call opener also takes
@@ -2457,6 +2460,15 @@ class EufySecurity:
         """Unlock ``device_sn``; as :meth:`async_lock`, confirmed by the unlocked state."""
         return await self._lock_command(device_sn, LockAction.UNLOCK, timeout)
 
+    async def _refresh_cloud_while_lock_waits(self) -> None:
+        """Read the device list every ``_LOCK_CLOUD_REFRESH_SECONDS`` until cancelled."""
+        while True:
+            await asyncio.sleep(_LOCK_CLOUD_REFRESH_SECONDS)
+            try:
+                await self.async_refresh_cloud_state(login=False)
+            except EufySecurityError as err:
+                _LOGGER.debug("lock command cloud refresh failed: %s", err)
+
     async def _lock_command(
         self, device_sn: str, action: LockAction, timeout: float | None
     ) -> LockState:
@@ -2479,9 +2491,20 @@ class EufySecurity:
             )
         if station is None:  # an unserved lock's control names no station path
             refuse(control, device_sn)
-        if action is LockAction.LOCK:
-            return await station.async_lock(device_sn, timeout=timeout)
-        return await station.async_unlock(device_sn, timeout=timeout)
+        # A missed push or a silent lock leaves the command waiting. The device list is
+        # read meanwhile, without a login and without waking the lock, so a cloud copy
+        # dated after the send can still confirm it.
+        refresh = asyncio.create_task(
+            self._refresh_cloud_while_lock_waits(), name="eufy-lock-cloud-state"
+        )
+        try:
+            if action is LockAction.LOCK:
+                return await station.async_lock(device_sn, timeout=timeout)
+            return await station.async_unlock(device_sn, timeout=timeout)
+        finally:
+            refresh.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await refresh
 
     def station_for(self, device_sn: str) -> Station | None:
         """The built station whose serial is ``device_sn`` (a HomeBase, a standalone
@@ -2965,18 +2988,21 @@ class EufySecurity:
 
     def _push_device(self, event: SecurityEvent) -> SecurityEvent:
         """``event`` with its station serial as the device when it names no device and the
-        station is a listed standalone camera (its own station), as the eufy app reads
-        such a camera's pushes; else ``event`` unchanged."""
+        station is a listed standalone camera or lock (its own station), as the eufy app
+        reads such a camera's pushes and as a lock push that names no device is about its
+        station; else ``event`` unchanged."""
         if event.device_sn is not None or event.station_sn is None:
             return event
         listed = self.listed_devices.get(event.station_sn)
         if listed is None or not listed.is_standalone:
             return event
         model = listed.model
-        if model is None or model.kind is not DeviceKind.CAMERA:
+        if model is None or model.kind not in (DeviceKind.CAMERA, DeviceKind.LOCK):
             return event
         _LOGGER.debug(
-            "push names no device: read as standalone camera %s", redact_serial(event.station_sn)
+            "push names no device: read as standalone %s %s",
+            model.kind,
+            redact_serial(event.station_sn),
         )
         return replace(event, device_sn=event.station_sn)
 

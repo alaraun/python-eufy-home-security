@@ -1309,8 +1309,9 @@ push and across reconnects, so the integration never de-duplicates:
   the P2P copy does not name the product line: one in the session or under the
   `unique_id` of the recording's detection, or in the same second as a detection push,
   can arrive as an enrichment of that detection or not at all.
-- A standalone camera's cloud push that names no device (empty `device_sn`, no inner
-  `s`) arrives with the camera's serial in `device_sn`, as the eufy app reads it; any
+- A standalone camera's or lock's cloud push that names no device (empty `device_sn`,
+  no inner `s`) arrives with that device's serial in `device_sn`, as the eufy app reads
+  a camera's pushes and as a lock push that names no device is about its station; any
   other push without a device keeps `device_sn` None.
 - Station pushes (arming, alarm) are never merged away; a stale guard-mode push is
   dropped (see live guard mode above).

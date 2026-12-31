@@ -7889,6 +7889,94 @@ async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> No
         fake.stop()
 
 
+async def test_a_newer_device_list_copy_confirms_a_lock_command_that_got_no_report() -> None:
+    """A lock that accepts a command and reports nothing: a device list read while the
+    command waits, dated after the send, confirms the asked state."""
+    sn = "T8530P2000000001"
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "member_user_id": SYNTHETIC.account_id,
+        "short_user_id": "0001",
+    }
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    device = standalone_device(sn, params=[battery, unlocked], member=member)
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {1101: "80"}})
+    fake.locks[0] = FakeLock(serial=sn, channel=0, state_param=6000, report=False, state_code=3)
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={sn: fake.account_id},
+        cipher_keys={sn: fake.ecc_private_key_hex},
+    )
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            try:
+                command = asyncio.create_task(eufy.async_lock(sn, timeout=12))
+                async with asyncio.timeout(2):
+                    while (reading := eufy.lock_state(sn)) is None or (
+                        reading.state is not LockState.LOCKING
+                    ):
+                        await asyncio.sleep(0.01)
+                device["params"] = [
+                    battery,
+                    {"param_type": 6000, "param_value": "4", "update_time": time.time()},
+                ]
+                assert await command is LockState.LOCKED
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert reading.state is LockState.LOCKED
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_standalone_lock_push_without_a_device_updates_the_lock(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A lock push that names its station and no device is about that lock on its own."""
+    sn = "T8520P2000000001"
+    device = standalone_device(
+        sn,
+        params=[{"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}],
+        member={
+            "admin_user_id": SYNTHETIC.account_id,
+            "member_type": 2,
+            "member_user_id": SYNTHETIC.account_id,
+            "short_user_id": "0001",
+        },
+    )
+    inner = {
+        "msg_type": 1,
+        "event_type": 262,
+        "event_time": int(time.time() * 1000),
+        "station_sn": sn,
+    }
+    message = {
+        "app_tab": "eufy_security",
+        "station_sn": sn,
+        "device_sn": "",
+        "payload": json.dumps(inner),
+    }
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device], owner_ids={sn: SYNTHETIC.account_id}))
+        await eufy.async_discover()
+        await eufy.async_start(p2p=False)
+        with caplog.at_level(logging.DEBUG, logger=client_module.__name__):
+            eufy._on_push(decode_push(message))
+        reading = eufy.lock_state(sn)
+        await eufy.async_close()
+    assert reading is not None
+    assert reading.state is LockState.LOCKED
+    assert any("read as standalone" in r.getMessage() for r in caplog.records)
+
+
 async def test_a_change_made_while_a_close_saves_writes_nothing_later() -> None:
     gate, started = asyncio.Event(), asyncio.Event()
 
