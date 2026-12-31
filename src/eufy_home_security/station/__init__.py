@@ -63,13 +63,16 @@ from ..devices.live_open import (
 from ..devices.live_open import app_version as live_open_app_version
 from ..devices.live_view import (
     LENS_LIST_PARAM,
+    MULTI_LIVE_SETTING,
     Lens,
     LensReport,
     LensSource,
     LensView,
     LiveView,
     default_lens_view,
+    grid_view,
     live_view,
+    max_grid_cameras,
     parse_lenses,
     player_view,
 )
@@ -377,6 +380,8 @@ bound of their own: the owner id's cloud read, the end of the live views a re-lo
 up, another open's data call, and a second one the open places when the first one ended
 before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
+_GRID_CHANNEL: Final = -1
+"""The key of a live grid among the opens under way, which are kept by camera channel."""
 RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
 opened for itself on that camera to end (library choice, above
@@ -1380,6 +1385,8 @@ class Station:
         """The order of each live open sent with a layout (:attr:`_open_views`)."""
         self._rtc_view_opens: dict[int, list[_ViewOpen]] = {}
         """Per channel, the live views opening on a WebRTC live call (:meth:`_rtc_view`)."""
+        self._rtc_further_opens: dict[int, list[_ViewOpen]] = {}
+        """The same on a further login (:meth:`_rtc_further_view`)."""
         self._rtc_image_calls: dict[int, asyncio.Event] = {}
         """Per channel, the live call a live image opened for itself while it runs, set
         when it ends (:meth:`_rtc_live_image`)."""
@@ -3376,11 +3383,13 @@ class Station:
         or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
         :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`), which also counts the
         close of that call's connection (a TURN allocation on an unreachable TURN server
-        can take 30 s and more to close). A station the eufy app reaches only over WebRTC
-        carries one live call at a time: while another view is open or opening there, of any
-        camera, the open raises :class:`~..exceptions.LiveCallBusyError` at once, and it
-        waits as above for a live image's call of any camera, a view being closed and an
-        open that was cancelled or failed.
+        can take 30 s and more to close). Behind a station the eufy app reaches only over
+        WebRTC, a view asked while another one is open or opening goes on a login of its own
+        (:data:`~..rtc.station_live.EXTRA_CONNECTIONS`): it raises
+        :class:`~..exceptions.LiveCallBusyError` when the station answers busy or no login is
+        left. A device on its own takes one view. The first view waits as above for a live
+        image's call of any camera, a view being closed and an open that was cancelled or
+        failed.
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3396,6 +3405,47 @@ class Station:
                 goto_preset(preset), self._command_target(device_sn, slot_channel)
             )
         return await self._session_live(ch, wait=wait, lens_view=lens_view, **kwargs)
+
+    @property
+    def live_grid_cameras(self) -> int:
+        """How many cameras the station shows in one live view
+        (:meth:`async_open_live_grid`); 0 where it shows no such view. A station the eufy
+        app reaches over WebRTC and whose model declares
+        :data:`~..devices.live_view.MULTI_LIVE_SETTING`, by which the app offers its
+        multi-camera page."""
+        if self._rtc_slot is None or MULTI_LIVE_SETTING not in self._settings_by_key(self.serial):
+            return 0
+        return max_grid_cameras(self._product_code(self.serial))
+
+    async def async_open_live_grid(self, device_sns: Sequence[str]) -> LiveStream:
+        """One live stream of several paired cameras side by side, in the given order.
+
+        The station composes the picture (:func:`~..devices.live_view.grid_view`), so it
+        takes one live call however many cameras it shows. It is silent and
+        stands for no single camera's view: a live image of a camera in it raises
+        :class:`~..exceptions.LiveCallBusyError`, as that of any other camera. The open is
+        the station's own, whatever cameras it names.
+
+        Raises :class:`~..exceptions.UnsupportedError` for a station without a grid
+        (:attr:`live_grid_cameras`) and when one of the cameras has no WebRTC live view
+        here, :class:`ValueError` for an empty list, a camera named twice or more than
+        :attr:`live_grid_cameras`, all before anything is sent; else what
+        :meth:`async_open_live` raises."""
+        if not self.live_grid_cameras:
+            raise UnsupportedError("the station shows no live view of several cameras")
+        channels = [self.channel_for(sn) for sn in device_sns]
+        view = grid_view(channels, self._product_code(self.serial))
+        for sn in device_sns:
+            if self._rtc_route(sn) is None:
+                raise UnsupportedError(
+                    f"{redact_serial(sn)}: "
+                    + (self._live_refusal(sn, rtc=True) or "no WebRTC live call for this device"),
+                    device_sn=sn,
+                )
+        device = self._device_on_channel(channels[0])
+        if device is None:
+            raise UnsupportedError(_NOT_PAIRED, device_sn=device_sns[0])
+        return await self._rtc_view(device, channels[0], view)
 
     async def _session_live(
         self, channel: int, *, lens_view: LensView | None = None, **kwargs: Any
@@ -3617,7 +3667,7 @@ class Station:
 
     @property
     def _rtc_slot(self) -> LiveSlot | None:
-        """The one live call of a station reached only over WebRTC
+        """The live call on the session's login of a station reached only over WebRTC
         (:class:`~..rtc.station_live.LiveSlot`); None where live calls have no such limit."""
         slot: LiveSlot | None = getattr(self._rtc_live, "slot", None)
         return slot
@@ -3652,25 +3702,28 @@ class Station:
         return rtc_live_open(self._product_code(device_sn), self._connect_type_of(device_sn))
 
     async def _rtc_view(
-        self, device: CloudDevice, channel: int, lens_view: LensView | None
+        self, device: CloudDevice, channel: int, lens_view: LensView | LiveView | None
     ) -> LiveStream:
         """A live view of ``device`` on a WebRTC live call (:meth:`_rtc_open`). A live
         image never places a call beside a live view of that camera: a call a live image
         opened for itself on ``channel`` ends first (waited for at most
         :data:`RTC_IMAGE_CALL_WAIT`, then :class:`~..exceptions.DeviceTimeoutError`), and a
         live image asked while this open is under way waits for it and takes its keyframe
-        from this call (:meth:`_rtc_live_image`).
+        from this call (:meth:`_rtc_live_image`). A ``lens_view`` that is a
+        :class:`~..devices.live_view.LiveView` is a grid (:meth:`async_open_live_grid`), the
+        view of no camera.
 
-        A station with one live call (:attr:`_rtc_slot`) raises
-        :class:`~..exceptions.LiveCallBusyError` at once while another view is open or
-        opening there; the wait is then for a live image's call of any camera, for the stop
+        A station reached only over WebRTC (:attr:`_rtc_slot`) takes the view on its session's
+        login, and while another one is open or opening there on a further login
+        (:meth:`_rtc_further_view`). On the session's login the wait is for a live image's call of any camera, for the stop
         of a view being closed, or for the teardown of an open that was cancelled or failed."""
         slot = self._rtc_slot
         if slot is not None and self._rtc_viewed(slot):
-            slot.refuse()
+            return await self._rtc_further_view(device, channel, lens_view)
         opening = _ViewOpen()
         torn_down = self._rtc_teardowns()
-        opens = self._rtc_view_opens.setdefault(channel, [])
+        opens_of = _GRID_CHANNEL if isinstance(lens_view, LiveView) else channel
+        opens = self._rtc_view_opens.setdefault(opens_of, [])
         opens.append(opening)
         awaited = f"a live image's call on channel {channel}"
         try:
@@ -3704,14 +3757,36 @@ class Station:
             opening.done.set()
             opens.remove(opening)
             if not opens:
-                del self._rtc_view_opens[channel]
+                del self._rtc_view_opens[opens_of]
+
+    async def _rtc_further_view(
+        self, device: CloudDevice, channel: int, lens_view: LensView | LiveView | None
+    ) -> LiveStream:
+        """:meth:`_rtc_view` on a further login of the station
+        (:meth:`~..rtc.station_live.StationLiveOpener.extra_connection`). Its open is kept
+        apart from those on the session's login (:attr:`_rtc_further_opens`), whose next view
+        takes that login while it is free."""
+        opening = _ViewOpen()
+        opens_of = _GRID_CHANNEL if isinstance(lens_view, LiveView) else channel
+        async with cast("StationLiveOpener", self._rtc_live).extra_connection() as opener:
+            opens = self._rtc_further_opens.setdefault(opens_of, [])
+            opens.append(opening)
+            try:
+                while (image_call := self._rtc_image_calls.get(channel)) is not None:
+                    await image_call.wait()  # RTC_IMAGE_CALL_TIMEOUT bounds that call
+                return await self._rtc_placed(device, channel, lens_view, None, opener)
+            finally:
+                opening.done.set()
+                opens.remove(opening)
+                if not opens:
+                    del self._rtc_further_opens[opens_of]
 
     def _rtc_teardowns(self) -> list[_ViewOpen]:
         """The live view opens that were cancelled or failed and are still torn down."""
         return [o for opens in self._rtc_view_opens.values() for o in opens if o.ending]
 
     def _rtc_viewed(self, slot: LiveSlot) -> bool:
-        """Whether a live view is open on the station's one live call, or an open goes on."""
+        """Whether a live view is open on the session's login, or an open goes on there."""
         opens = [o for opens in self._rtc_view_opens.values() for o in opens]
         if any(not o.ending for o in opens):
             return True
@@ -3721,20 +3796,25 @@ class Station:
         self,
         device: CloudDevice,
         channel: int,
-        lens_view: LensView | None,
+        lens_view: LensView | LiveView | None,
         hold: LiveHold | None = None,
     ) -> LiveStream:
         """The live view of ``device`` on a WebRTC live call (:meth:`_rtc_route`), in the
         layout ``lens_view`` of its lenses as :meth:`_session_live` opens it, from the lens
-        list the station holds (no parameter read). ``hold``: the station's one live call,
-        taken for this open (:attr:`_rtc_slot`); the station's session connects first, and
-        the hold is released when this raises."""
+        list the station holds (no parameter read). ``hold``: the live call of the session's
+        login, taken for this open (:attr:`_rtc_slot`); the station's session connects first,
+        the hold is released when this raises, and a busy answer (486) raises
+        :class:`~..exceptions.LiveCallBusyError`."""
         try:
-            if hold is not None:
-                hold.connecting = asyncio.current_task()
-                await self.session.async_connect()
-                hold.connecting = None
-            return await self._rtc_placed(device, channel, lens_view, hold)
+            if hold is None:
+                return await self._rtc_placed(device, channel, lens_view, None)
+            from ..rtc.station_live import busy_answers  # noqa: PLC0415 - the rtc package, on use
+
+            hold.connecting = asyncio.current_task()
+            await self.session.async_connect()
+            hold.connecting = None
+            with busy_answers():
+                return await self._rtc_placed(device, channel, lens_view, hold)
         except BaseException:
             if hold is not None:
                 hold.release()
@@ -3744,20 +3824,24 @@ class Station:
         self,
         device: CloudDevice,
         channel: int,
-        lens_view: LensView | None,
+        lens_view: LensView | LiveView | None,
         hold: LiveHold | None,
+        further: RtcLiveOpener | None = None,
     ) -> LiveStream:
-        """:meth:`_rtc_open` on the login as it is."""
+        """:meth:`_rtc_open` on the login as it is, or on that of ``further``. A grid takes the open and stop of the
+        station's own handler, not those of a camera in it."""
         from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
             ENCRYPTING_STATIONS,
             rtc_open_command,
             rtc_stop_command,
         )
 
-        opener, route = self._rtc_live, self._rtc_route(device.device_sn)
-        marks = rtc_live_marks(
-            self._product_code(device.device_sn), self._connect_type_of(device.device_sn)
-        )
+        grid = lens_view if isinstance(lens_view, LiveView) else None
+        code = self._product_code(device.device_sn if grid is None else self.serial)
+        connect = self._connect_type_of(device.device_sn)
+        opener = further or self._rtc_live
+        route = self._rtc_route(device.device_sn) if grid is None else rtc_live_open(code, connect)
+        marks = rtc_live_marks(code, connect)
         if opener is None or route is None or marks is None:
             raise UnsupportedError(
                 self._live_refusal(device.device_sn, rtc=True)
@@ -3779,8 +3863,11 @@ class Station:
             return decide
 
         account_id = await opener.account_id()
-        lenses, _source = self._lens_list(device)
-        view = self._app_live_view(device, channel, lenses, lens_view)
+        if isinstance(lens_view, LiveView):
+            view = lens_view
+        else:
+            lenses, _source = self._lens_list(device)
+            view = self._app_live_view(device, channel, lenses, lens_view)
         _LOGGER.debug(
             "%s: live open %s on a WebRTC live call, channel %d, %s stop",
             self._log_name,
@@ -3802,10 +3889,11 @@ class Station:
 
         encrypted = self.serial[:5] in ENCRYPTING_STATIONS
         on_slot: dict[str, Any] = {}
-        if hold is not None:
+        if self._rtc_slot is not None:
             from ..rtc.station_live import seals_frames  # noqa: PLC0415 - as above
 
             encrypted = seals_frames(self.serial, firmware)
+        if hold is not None:
             on_slot["hold"] = hold
         order = next(self._open_order)
         stream = await opener.open(
@@ -3816,7 +3904,8 @@ class Station:
             sealed=seals_commands(self.serial, firmware),
             **on_slot,
         )
-        self._record_view(channel, order, stream, view.view)
+        if grid is None:
+            self._record_view(channel, order, stream, view.view)
         return stream
 
     def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
@@ -4669,8 +4758,8 @@ class Station:
         live view of that camera: an image asked while a view opens waits for that view, and
         a view asked while the image's own call runs opens after it ends. Its frames carry
         no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
-        do not apply. Behind a station reached only over WebRTC, which carries one live call
-        at a time, it raises :class:`~..exceptions.LiveCallBusyError` at once while a live
+        do not apply. Behind a station reached only over WebRTC, whose session's login carries
+        one live call at a time, it raises :class:`~..exceptions.LiveCallBusyError` at once while a live
         view of another camera is open or opening there, and waits its turn behind another
         camera's live image. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
         :class:`~..exceptions.DeviceTimeoutError` (:meth:`live_route` names the route).
@@ -4932,7 +5021,9 @@ class Station:
             if views:
                 with views[-1].keyframes() as tap:
                     frame = await _within(deadline, anext(tap, None), late)
-            elif opens := self._rtc_view_opens.get(channel):
+            elif opens := (
+                self._rtc_view_opens.get(channel) or self._rtc_further_opens.get(channel)
+            ):
                 await _within(deadline, opens[0].done.wait(), late)
             elif slot is not None and self._rtc_viewed(slot):
                 slot.refuse()

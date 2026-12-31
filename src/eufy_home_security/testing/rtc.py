@@ -357,6 +357,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     received: list[Received] = field(default_factory=list)
     sessions: dict[str, str] = field(default_factory=dict)
     """Contact id -> session key of every login."""
+    several_logins: bool = False
+    """Whether every login stays valid beside the later ones, as for clients of different app
+    ids; else each login takes the place of the one before."""
+    _login_keys: list[str] = field(default_factory=list, init=False)
+    _keys: dict[tuple[str, int], str] = field(default_factory=dict, init=False)
+    """With :attr:`several_logins`, the session key each client socket sends under."""
     call_info: SdpInfo | None = None
     """The client's ``sdp_info`` of the last CALL."""
     client_candidates: list[dict[str, Any]] = field(default_factory=list)
@@ -613,7 +619,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def device_message(self, addr: tuple[str, int], *, flags: int = 0) -> None:
         """A MESSAGE request (the device's ping) to the client at ``addr``."""
-        key = self.sessions[CONTACT]
+        key = self._keys.get(addr, self.sessions[CONTACT])
         header = self._header(
             MessageType.MESSAGE, encrypted=True, body_type=BodyType.MESSAGE, flags=flags
         )
@@ -643,22 +649,30 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             **fields,
         )
 
-    def _seal(self, packet_id: int, value: dict[str, Any]) -> bytes:
-        return aes_ecb_encrypt(self.sessions[CONTACT], packet_id, json.dumps(value).encode())
+    def _seal(self, packet_id: int, value: dict[str, Any], addr: tuple[str, int]) -> bytes:
+        key = self._keys.get(addr, self.sessions[CONTACT])
+        return aes_ecb_encrypt(key, packet_id, json.dumps(value).encode())
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         header, body = codec.decode_packet(codec.deobfuscate(data))
         self._handle(Received(header, body, addr), lambda h, b: self.send(h, b, addr))
 
-    def _payload(self, header: Header, contact: str, data: bytes) -> dict[str, Any] | None:
+    def _payload(
+        self, header: Header, contact: str, data: bytes, addr: tuple[str, int]
+    ) -> dict[str, Any] | None:
         key = self.sessions.get(contact)
         if not data or key is None:
             return None
-        try:
-            plain = aes_ecb_decrypt(key, header.packet_id, data) if header.encrypted else data
-            return codec.json_text(plain)
-        except ProtocolError:
-            return None
+        for one in self._login_keys if self.several_logins else (key,):
+            try:
+                plain = aes_ecb_decrypt(one, header.packet_id, data) if header.encrypted else data
+                payload = codec.json_text(plain)
+            except ProtocolError:
+                continue
+            if self.several_logins:
+                self._keys[addr] = one
+            return payload
+        return None
 
     def _handle(self, item: Received, reply: Any) -> None:
         header, body = item.header, item.body
@@ -671,10 +685,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             MessageType.REPORT,
         ):
             call = CallBody.decode(body)
-            item.payload = self._payload(header, call.contact_id, call.attachment)
+            item.payload = self._payload(header, call.contact_id, call.attachment, item.addr)
         elif mtype == MessageType.MESSAGE:
             message = MessageBody.decode(body)
-            item.payload = self._payload(header, message.contact_id, message.data)
+            item.payload = self._payload(header, message.contact_id, message.data, item.addr)
         self.received.append(item)
         if (problem := self._form(item)) is not None:
             self.refused.append(problem)
@@ -741,6 +755,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 self._challenge(header, reply)
                 return
             self.sessions[CONTACT] = key
+            self._login_keys.append(key)
             reply(header.response(200, body_type=BodyType.CONTACT), ContactBody(CONTACT).encode())
             return
         if header.body_type == BodyType.CONTACT:
@@ -775,7 +790,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         reply(
             header.response(100),
             CallBody(
-                call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
+                call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying, item.addr)
             ).encode(),
         )
         if self._lost(item):
@@ -812,7 +827,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             reply(
                 header.response(200),
                 CallBody(
-                    call.channel, call.uuid, CONTACT, self._seal(header.packet_id, answer)
+                    call.channel,
+                    call.uuid,
+                    CONTACT,
+                    self._seal(header.packet_id, answer, item.addr),
                 ).encode(),
             )
         if item.key not in self._trickled:
@@ -848,7 +866,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         )
         if self.echo_infos and acknowledged:
             live = "candidate" in payload  # a HomeBase 3 repeats nothing on a live call
-            echo = b"" if live else self._seal(item.header.packet_id, payload)
+            echo = b"" if live else self._seal(item.header.packet_id, payload, item.addr)
             reply(
                 item.header.response(200),
                 CallBody(call.channel, call.uuid, CONTACT, echo).encode(),
@@ -873,7 +891,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self, mtype: int, call: CallBody, payload: dict[str, Any] | None, addr: tuple[str, int]
     ) -> None:
         header = self._header(mtype, encrypted=payload is not None, body_type=BodyType.CALL)
-        attach = self._seal(header.packet_id, payload) if payload is not None else b""
+        attach = self._seal(header.packet_id, payload, addr) if payload is not None else b""
         self.send(header, CallBody(call.channel, call.uuid, CONTACT, attach).encode(), addr)
 
 

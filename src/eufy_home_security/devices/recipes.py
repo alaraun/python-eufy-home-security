@@ -468,8 +468,16 @@ class StitchMode(IntEnum):
 
     SINGLE = 1
     """One lens."""
+    GRID_4 = 2
+    """Up to four cameras, two by two."""
+    GRID_9 = 3
+    """Up to nine cameras, three by three."""
+    GRID_16 = 4
+    """Up to sixteen cameras, four by four."""
     STACKED = 5
     """Every lens, top to bottom."""
+    MULTI_CAMERA = 6
+    """Up to three cameras: what the app's multi-camera page sends."""
     PIP = 7
     """One lens with another inset (picture in picture)."""
 

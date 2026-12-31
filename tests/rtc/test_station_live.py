@@ -85,8 +85,10 @@ async def fake(device: FakeLiveDevice) -> AsyncIterator[FakeRtcStation]:
 
 @pytest.fixture(autouse=True)
 def quick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Short waits, and the session's login alone (test_further_live_views.py has the others)."""
     monkeypatch.setattr(session_mod, "LOSS_DELAY", 0.05)
     monkeypatch.setattr(session_mod, "REINIT_DELAY", 0.05)
+    monkeypatch.setattr(station_live_mod, "EXTRA_CONNECTIONS", 0)
 
 
 @pytest.fixture
@@ -440,7 +442,7 @@ async def test_a_480_to_the_data_call_ends_a_live_open_under_way(
 
 @pytest.mark.parametrize(
     ("script", "error"),
-    [("busy", CallRefusedError), ("hangup", CallRefusedError), ("trying", DeviceTimeoutError)],
+    [("busy", LiveCallBusyError), ("hangup", CallRefusedError), ("trying", DeviceTimeoutError)],
     ids=["486", "hung-up", "no-answer"],
 )
 async def test_any_other_failure_of_the_live_call_leaves_the_link_up(
@@ -939,7 +941,7 @@ async def test_a_view_or_image_asked_while_an_ended_open_is_torn_down_waits_for_
         await asyncio.wait({opening})
     assert opening.cancelled() is (ended[1] == "cancel")
     if not opening.cancelled():
-        assert isinstance(opening.exception(), (CallRefusedError, CommandRejectedError))
+        assert isinstance(opening.exception(), (LiveCallBusyError, CommandRejectedError))
     assert fake.call_kinds() == [DATA, LIVE, LIVE]
     assert (opener_of(station).slot.holder, station._rtc_view_opens) == (None, {})
 

@@ -6,8 +6,10 @@ session (:class:`~.session.RtcSession`), beside its data call: one signaling cli
 both, as in the eufy app, and there is no second login. A live command of route 0 goes on the
 session's data link (:meth:`~.link.RtcLink.request`).
 
-A station carries one live call at a time (:class:`LiveSlot`). What ends one call and what
-ends both, as in the eufy app:
+That login carries one live call at a time (:class:`LiveSlot`), as the eufy app's does. A
+further live view goes on a login and an app id of its own (:class:`ExtraConnection`, a library
+choice), when the station takes it: its busy answer (486) decides. What ends one call and what
+ends both on the session's login, as in the eufy app:
 
 - a 480 to either call, placed or up, ends both; the client logs in again and the session
   places its data call anew (:meth:`~.session.RtcSession.call_refused`);
@@ -29,9 +31,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import random
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Final, NoReturn
@@ -57,6 +60,7 @@ from .live_call import (
     ENCRYPTING_STATIONS,
     MAX_MSG_ID,
     LiveCommand,
+    RtcLiveOpener,
     next_stream_number,
     start_live,
 )
@@ -71,6 +75,17 @@ _LOGGER = logging.getLogger(__name__)
 BUSY_TEXT: Final = (
     "the station carries one live view at a time and one is open; close it, then ask again"
 )
+
+FULL_TEXT: Final = "the station takes no further live view now; close one, then ask again"
+
+EXTRA_CONNECTIONS: Final = 2
+"""Live views beside the one on the session's login, each on a login of its own (library
+choice: a T8N00 took four at once and answered 486 to a fifth, reported by a user, and the eufy
+app and a change of camera need a place too)."""
+EXTRA_LOGIN_KEPT: Final = 60.0
+"""Seconds a further login stays after its view (library choice: a T8N00 counted an ended live
+call for about 15 s against other app ids, but took the next one of the same app id at once,
+reported by a user)."""
 
 
 CLOSED_TEXT: Final = "the RTC live opener closed while the live view opened"
@@ -91,6 +106,18 @@ def seals_frames(station_sn: str, firmware: str | None) -> bool:
     if (since := FRAME_FIRMWARE.get(station_sn[:5])) is not None:
         return (firmware_number(firmware) or 0) >= since
     return station_sn[:5] in ENCRYPTING_STATIONS or seals_commands(station_sn, firmware)
+
+
+@contextlib.contextmanager
+def busy_answers() -> Iterator[None]:
+    """Turn the station's busy answer (486) to a live CALL placed in the body into
+    :class:`~..exceptions.LiveCallBusyError`; every other refusal passes unchanged."""
+    try:
+        yield
+    except CallRefusedError as exc:
+        if exc.code != ResponseCode.BUSY:
+            raise
+        raise LiveCallBusyError(FULL_TEXT) from exc
 
 
 @dataclass(eq=False)
@@ -235,13 +262,37 @@ class _Live:
         self.hold.release()
 
 
+def extra_app_id(app_id: str, number: int) -> str:
+    """The app id of further login ``number``, derived from the install's own ``app_id`` and as
+    long: each phone has one of its own too."""
+    return hashlib.sha256(f"{app_id}:{number}".encode()).hexdigest()[: len(app_id)]
+
+
+@dataclass(eq=False)
+class ExtraConnection:
+    """One more login of the client to the station, for one live view at a time."""
+
+    opener: RtcLiveOpener
+    reserved: bool = False
+    """Taken by a view that did not reach the opener yet."""
+    accepted: int = 0
+    """Order of its last accepted view among all; 0 when the station refused its last."""
+
+    @property
+    def free(self) -> bool:
+        """Whether no view is open or opening on it."""
+        return not (self.reserved or self.opener.in_use)
+
+
 class StationLiveOpener:
     """Live calls to the cameras behind one WebRTC-only station (or to the station's own
     camera), on its session's login.
 
     ``link`` is the station session's link, ``identity`` loads who the station's commands
     name. ``ice_factory``, ``crypto``, ``rng`` and ``heartbeat_interval`` exist for tests.
-    The link must be up when a live view opens; the caller connects it.
+    The link must be up when a live view opens; the caller connects it. ``extra`` builds the
+    opener of a further login (:data:`EXTRA_CONNECTIONS` of them); without it a second live view
+    is refused.
     """
 
     def __init__(
@@ -254,8 +305,18 @@ class StationLiveOpener:
         crypto: RtcSignalingCrypto | None = None,
         rng: random.Random | None = None,
         heartbeat_interval: float | None = None,
+        extra: Callable[[RtcConfig], RtcLiveOpener] | None = None,
     ) -> None:
         self._link = link
+        self._extras = (
+            []
+            if extra is None
+            else [
+                ExtraConnection(extra(replace(config, app_id=extra_app_id(config.app_id, number))))
+                for number in range(1, EXTRA_CONNECTIONS + 1)
+            ]
+        )
+        self._accepted = 0
         self._identity = identity
         self._ice_factory = ice_factory
         self._rng = rng or random.SystemRandom()
@@ -295,6 +356,31 @@ class StationLiveOpener:
             return None
         channel, received = self._last_call
         return {"channel": channel, **received.as_dict()}
+
+    @contextlib.asynccontextmanager
+    async def extra_connection(self) -> AsyncIterator[RtcLiveOpener]:
+        """A free further login for one live view, reserved while the body opens it: the one
+        whose view the station accepted last, as its place there can still be counted. Raises
+        :class:`~..exceptions.LiveCallBusyError` when none is free or the station answers
+        busy (486)."""
+        if not self._extras or self._closed:
+            self.slot.refuse()
+        free = [connection for connection in self._extras if connection.free]
+        if not free:
+            raise LiveCallBusyError(FULL_TEXT)
+        connection = max(free, key=lambda one: one.accepted)
+        connection.reserved = True
+        try:
+            with busy_answers():
+                yield connection.opener
+        except LiveCallBusyError:
+            connection.accepted = 0
+            raise
+        else:
+            self._accepted += 1
+            connection.accepted = self._accepted
+        finally:
+            connection.reserved = False
 
     async def account_id(self) -> str:
         """The station owner's account id the open and stop name."""
@@ -539,9 +625,16 @@ class StationLiveOpener:
             task.add_done_callback(log_failure(_LOGGER, "closing the RTC live call"))
 
     async def close(self) -> None:
-        """End the open under way and the live call, no live stop, and wait for their
-        connections to close (idempotent). The login stays the session's."""
+        """End the opens under way and the live calls, no live stop, and wait for their
+        connections to close (idempotent). The session's login stays; the further ones close
+        with their calls, beside this one's."""
         self._closed = True
+        await asyncio.gather(
+            self._close_own(), *(connection.opener.close() for connection in self._extras)
+        )
+
+    async def _close_own(self) -> None:
+        """:meth:`close` of the open and the live call on the session's login."""
         if self._moving is not None:
             self._moving.cancel()
             await asyncio.wait({self._moving})
@@ -556,4 +649,11 @@ class StationLiveOpener:
             await asyncio.wait(self._closing)
 
 
-__all__ = ["LiveHold", "LiveSlot", "StationLiveOpener", "seals_frames"]
+__all__ = [
+    "ExtraConnection",
+    "LiveHold",
+    "LiveSlot",
+    "StationLiveOpener",
+    "busy_answers",
+    "seals_frames",
+]

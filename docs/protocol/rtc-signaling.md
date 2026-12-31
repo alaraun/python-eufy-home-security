@@ -1137,8 +1137,8 @@ alone. The open, the stop, the call each command rides and the stream
 are those above; these points differ:
 
 - **One login.** The live CALL goes out on the signaling client of the station's
-  [Session](#session), with its server pool and re-login pace; there is no second login. An
-  open connects the station's session first when it is down. A command the rule puts on the
+  [Session](#session), with its server pool and re-login pace; a further live
+  view beside it has a login of its own (below). An open connects the station's session first when it is down. A command the rule puts on the
   data call goes on the session's data link and waits for the station's acknowledgement:
   the open and stop of a T8223 on its own up to firmware 3.3.7.5 and of a T8224 up
   to 3.4.7.5. Every other open and stop listed for these stations rides the live call.
@@ -1156,20 +1156,37 @@ are those above; these points differ:
   on its own then has no live view, live image or live snapshot until the client
   is built again: `live_route` reads `NONE`, `live_support` is `UNKNOWN` with that
   reason, and an open raises `UnsupportedError` before anything is sent.
-- **One live call at a time**, as the app has one slot for it. A live view asked while another
-  one is open or opening there raises `LiveCallBusyError` (a `DeviceBusyError`) at once and
-  leaves the open one alone, for the same camera too: several viewers read one stream. A live
-  image or snapshot behind another camera's open view raises the same error; of the view's own
-  camera it is that view's next keyframe. Images of several cameras take turns, each inside
-  its `RTC_LIVE_IMAGE_TIMEOUT`. A view asked while an image's call runs opens after that call
-  (at most `RTC_IMAGE_CALL_WAIT`), before the images that wait. Which camera goes first is a
-  library choice. The next call may start once the last one is hung up; it does not wait for
-  the release of its TURN allocation. An open that was cancelled or failed, in its live call
-  or in connecting the station for it, refuses nobody: the next view, or the next image or
-  snapshot of any camera, waits until that open has closed its connection (within the same
-  bounds) and then places its call. One view waits at a time; it counts as opening, so a second
-  one is refused at once, as it is while an open waits for a data call that was lost and is
-  placed again.
+- **One picture of several cameras.** A station whose model declares
+  `support_multiple_live_stream` (T8N00, T9000, T7000, T8040) has a multi-camera page in the
+  app: one live call whose open names up to three cameras in `chn_list`, one entry each, with
+  `stitch_mode` 6. `Station.async_open_live_grid` sends the station's own open and stop
+  (`rtc_live_open` of its product code), whatever cameras it names, with `audio_chn` -1. A
+  T8N00 also takes `stitch_mode` 2 (2x2), 3 (3x3) and 4 (4x4) for up to 16 cameras; reported
+  by a user, not verified ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)). The library offers those
+  layouts on a T8N00 only, and the app's on the other three (declared).
+- **Several live views at once** (library choice; the app has one slot for a live call and
+  opens no second). A view asked while another one is open or opening on the session's login
+  goes on a further login (`EXTRA_CONNECTIONS`, two) with an app id of its own, derived from
+  the install's. No model list decides it: the station is asked, and 486 to any live CALL
+  raises `LiveCallBusyError` (a `DeviceBusyError`), as a view does with nothing sent when
+  every login is in use. A device on its own takes one view. A further login stays signed in
+  for `EXTRA_LOGIN_KEPT` after its view, and the next view takes the one the station accepted
+  last. Reported by a user on a T8N00, not verified ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)); what a T9000, a T7000 or a
+  T8040 answers is not known.
+- **The session's login carries one live call at a time.** A live image or snapshot behind
+  another camera's open view raises `LiveCallBusyError` at once; of a camera with a view, on
+  any login, it is that view's next keyframe, and it waits for one that is opening. Images of
+  several cameras take turns, each inside its `RTC_LIVE_IMAGE_TIMEOUT`. The first view asked
+  while an image's call runs opens after that call (at most `RTC_IMAGE_CALL_WAIT`), before the
+  images that wait. Which camera goes first is a library choice. The next call may start once
+  the last one is hung up; it does not wait for the release of its TURN allocation. An open
+  that was cancelled or failed, in its live call or in connecting the station for it, refuses
+  nobody: the next view, or the next image or snapshot of any camera, waits until that open
+  has closed its connection (within the same bounds) and then places its call. One view waits
+  at a time; it counts as opening, so a second one goes on a further login, as it does while
+  an open waits for a data call that was lost and is placed again.
 - **What ends which call**:
 
   | event | live call | data link | login |

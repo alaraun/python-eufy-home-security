@@ -1432,14 +1432,26 @@ class EufySecurity:
             return None
         if app_webrtc_only(route_device(device)):
             from .rtc.link import RtcLink  # noqa: PLC0415 - the rtc package, for RTC stations only
-            from .rtc.station_live import StationLiveOpener  # noqa: PLC0415 - as above
+            from .rtc.live_call import RtcLiveOpener  # noqa: PLC0415 - as above
+            from .rtc.station_live import (  # noqa: PLC0415 - as above
+                EXTRA_LOGIN_KEPT,
+                StationLiveOpener,
+            )
 
             if not isinstance(session.link, RtcLink):
                 return None
             options = self._rtc_options_of("ice_factory", "heartbeat_interval")
-            return StationLiveOpener(
-                config, session.link, self._identity_provider(device.device_sn), **options
-            )
+            extra_options = self._rtc_options_of(*_RTC_LINK_OPTIONS, "heartbeat_interval")
+            identity = self._identity_provider(device.device_sn)
+
+            def extra(further: RtcConfig) -> RtcLiveOpener:
+                return RtcLiveOpener(
+                    further, identity, keep_login=EXTRA_LOGIN_KEPT, **extra_options
+                )
+
+            # A device on its own has one camera: its viewers share one stream.
+            several = None if device.is_standalone else extra
+            return StationLiveOpener(config, session.link, identity, extra=several, **options)
         from .rtc.live_call import RtcLiveOpener  # noqa: PLC0415 - the rtc package, on use
 
         options = self._rtc_options_of(*_RTC_LINK_OPTIONS, "heartbeat_interval")
