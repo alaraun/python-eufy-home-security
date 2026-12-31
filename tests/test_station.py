@@ -1025,6 +1025,69 @@ async def test_two_split_writes_of_one_device_at_once_both_land(
     assert fake.params[1][1705] == "8"
 
 
+_LOITERING = {
+    "detection_loitering_detection_switch": 2706,
+    "detection_loitering_detection_range": 2707,
+    "detection_loitering_detection_length": 2708,
+}
+
+
+@pytest.mark.parametrize(
+    ("stored", "values"),
+    [
+        (
+            ('{"radar_wd_switch":1}', '{"radar_wd_distance":3}', '{"radar_wd_time":6}'),
+            [True, 2, 5],
+        ),
+        (
+            ('{"radar_wd_switch":0}', '{"radar_wd_distance":1}', '{"radar_wd_time":1}'),
+            [False, 0, 0],
+        ),
+        (("1", "3", "6"), [True, 2, 5]),
+        (("0", "1", "1"), [False, 0, 0]),
+        # an object without the member, with one that is no number, a nested or broken one
+        (("{}", '{"radar_wd_time":3}', '{"radar_wd_distance":3}'), [None] * 3),
+        (
+            ('{"radar_wd_switch":"x"}', '{"radar_wd_distance":"x"}', '{"radar_wd_time":null}'),
+            [None] * 3,
+        ),
+        (
+            ('{"radar_wd_switch":[1]}', '{"radar_wd_distance":{"a":3}}', '{"radar_wd_time":'),
+            [None] * 3,
+        ),
+    ],
+    ids=["objects-on", "objects-off", "plain-on", "plain-off", "no-member", "no-number", "broken"],
+)
+async def test_a_doorbells_loitering_settings_read_from_either_form(
+    paired_t8213: Station, fake: FakeStation, stored: tuple[str, ...], values: list[object]
+) -> None:
+    """Each parameter holds the plain value or an object with that one value."""
+    fake.params[1].update(zip(_LOITERING.values(), stored, strict=True))
+    state = await paired_t8213.async_update()
+    assert [state.setting(key, device_sn=_T8213_SN) for key in _LOITERING] == values
+
+
+@pytest.mark.parametrize("product", ["T8214", "T8214C"])
+@pytest.mark.parametrize(
+    ("stored", "value"),
+    [('{"enable":1}', True), ('{"enable":0}', False), ("1", True), ("0", False)],
+)
+async def test_a_doorbells_auto_response_switch_reads_from_either_form(
+    fake: FakeStation, product: str, stored: str, value: bool
+) -> None:
+    station = await _standalone(
+        fake, f"{product[:5]}P2000054321", raw={"device_new_pn": product}, update=False
+    )
+    try:
+        for block in fake.params.values():
+            block[6437] = stored
+        state = await station.async_update()
+        assert station.setting("device_response_timeout_switch").product_code == product
+        assert state.setting("device_response_timeout_switch") is value
+    finally:
+        await station.async_close()
+
+
 async def test_an_unreported_radar_zone_reads_standard_where_the_distance_applies(
     fake: FakeStation,
 ) -> None:

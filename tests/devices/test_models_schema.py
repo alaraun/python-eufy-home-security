@@ -327,8 +327,8 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
             assert set(read) == {"param", "map", "split"}, ident
             assert SPLIT_FORM in json.dumps(s.get("write")) or s["access"] == "ro", ident
         if "member" in read:
-            assert kind == "enum", ident
-            assert isinstance(read["member"], str), ident
+            assert kind != "object", ident  # its value is the whole stored object
+            assert read["member"] in s["write"]["params"], ident  # what the write sends it as
             assert not {"zone", "view", "span"} & set(read), ident
         if "zone" in read and read["zone"] == {"mode": True}:
             assert kind == "enum", ident
