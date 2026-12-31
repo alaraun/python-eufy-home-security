@@ -35,7 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
-from .devices.locks import PUSH_STATES, PUSH_USER_EVENTS
+from .devices.locks import PUSH_METHODS, PUSH_STATES, PUSH_USER_EVENTS
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from .cloud.status import DeviceListSource
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import GarageDoorSource, GarageDoorState
-    from .devices.locks import LockState, LockStateSource
+    from .devices.locks import LockMethod, LockState, LockStateSource
     from .devices.online import OnlineSource
     from .p2p.storage_info import StorageInfo
     from .station import StationState
@@ -1046,6 +1046,16 @@ class SecurityEvent:
         if FETCH_ID_PET in (self.fetch_id, str(self.event_type)):
             return DetectionType.PET
         return wire if wire in PERSON_KINDS else DetectionType.PERSON
+
+    @property
+    def lock_method(self) -> LockMethod | None:
+        """How a lock's push says it was locked or unlocked; None for every other event,
+        a fault or offline push included.
+
+        Read from :attr:`event_type` alone (:data:`~.devices.locks.PUSH_METHODS`; declared,
+        eufy app), so it means something for a lock only.
+        """
+        return None if self.event_type is None else PUSH_METHODS.get(self.event_type)
 
     @property
     def detection_evidence(self) -> Evidence | None:

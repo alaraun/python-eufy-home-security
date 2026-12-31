@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from .devices.lights import Light, LightBrightness, LightColorTemperature
     from .devices.live_open import LiveRoute
     from .devices.live_view import Lens, LensReport, LensSource, LensView
-    from .devices.locks import LockBattery, LockReading, LockState, LockStateSource
+    from .devices.locks import LockBattery, LockMethod, LockReading, LockState, LockStateSource
     from .devices.model_settings import (
         Setting,
         SettingControl,
@@ -381,7 +381,8 @@ _EXPORTS: dict[str, str] = {
     **dict.fromkeys(("Light", "LightBrightness", "LightColorTemperature"), "devices.lights"),
     "MiniBaseChime": "devices.chimes",
     **dict.fromkeys(
-        ("LockBattery", "LockReading", "LockState", "LockStateSource"), "devices.locks"
+        ("LockBattery", "LockMethod", "LockReading", "LockState", "LockStateSource"),
+        "devices.locks",
     ),
     **dict.fromkeys(("OnlineReading", "OnlineSource"), "devices.online"),
     **dict.fromkeys(
@@ -836,6 +837,7 @@ __all__ = [
     "LockBattery",
     "LockBatteryChanged",
     "LockKeyUnusableError",
+    "LockMethod",
     "LockNotMovedError",
     "LockReading",
     "LockReplyMismatchError",
