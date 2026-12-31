@@ -29,6 +29,8 @@ SENSOR_CATEGORY: Final = "Sensor"
 #: The eufy app's product category of its locks without a camera (a video lock is under
 #: another one).
 SMART_LOCK_CATEGORY: Final = "SmartLock"
+#: Its category of battery cameras, which leaves some of them out.
+BATTERY_CAMERA_CATEGORY: Final = "BatteryCamera"
 
 
 class DeviceKind(StrEnum):
@@ -260,8 +262,8 @@ MODELS: Final[Mapping[str, DeviceModel]] = MappingProxyType(_models)
 #: battery doorbells, trackers, locks): it connects them when it comes to the
 #: foreground, but reconnects only the other stations when a session drops. A
 #: prefix, not a catalog model: most of them are not catalogued. The list leaves out
-#: newer battery models; the client adds those by their declared battery device flag
-#: (:func:`~.model_settings.reached_on_demand`).
+#: newer battery models; the client adds those by their declared battery device flag, or
+#: without a settings file by other signs (:func:`~.model_settings.reached_on_demand`).
 ON_DEMAND_PREFIXES: Final = frozenset(
     {
         "T7400", "T7401", "T8110", "T8115", "T8122", "T8123", "T8124", "T8130", "T8131",

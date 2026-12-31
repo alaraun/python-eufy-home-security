@@ -38,7 +38,7 @@ from typing import Any, Final, cast
 
 from .._logging import redact_serial
 from ..exceptions import ModelDataError, UnsupportedError
-from ..models import PARAM_BATTERY, PARAM_LOCK_BATTERY
+from ..models import PARAM_BATTERY, PARAM_LOCK_BATTERY, PARAM_POWER_SOURCE
 from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
 from .app_models import APP_PERIOD_PING
@@ -64,6 +64,7 @@ from .settings import (
 from .split_params import SplitPart, split_part
 from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, time_zones, zone_ids
 from .types import (
+    BATTERY_CAMERA_CATEGORY,
     SMART_LOCK_CATEGORY,
     DeviceKind,
     connects_on_demand,
@@ -166,6 +167,9 @@ BATTERY_KINDS: Final = frozenset({DeviceKind.CAMERA, DeviceKind.DOORBELL, Device
 declare it: a HomeBase with a backup battery, held for the devices paired to it; a sensor,
 which reports through its station; the smart safes, on the eufy app's list.
 """
+_BATTERY_PARAMS: Final = frozenset({PARAM_BATTERY, PARAM_POWER_SOURCE})
+"""The parameters the cloud lists for a battery camera that is its own station. A mains one
+can list the battery level alone; one paired to a HomeBase can list both."""
 _PRODUCT_CODE: Final = re.compile(r"[A-Za-z0-9]{1,32}")
 _SN_SLOTS: Final = frozenset({"$device_sn", "$station_sn"})
 _PARAM_SLOT: Final = re.compile(r"\$param:(\d+):(int|str)")
@@ -1773,18 +1777,24 @@ def has_battery_level(
     return bool(battery_reads(product_code)) if declared is True else declared
 
 
-def reached_on_demand(serial: str, product_code: str | None) -> bool:
+def reached_on_demand(
+    serial: str, product_code: str | None, listed_params: Iterable[int] = ()
+) -> bool:
     """Whether the client reaches the station ``serial`` (model ``product_code``) only on
     demand, never over a held session, whether its link is P2P or WebRTC: it is on the eufy
     app's on-demand list (:func:`~.types.connects_on_demand`), or it is a camera, doorbell
     or lock (:data:`BATTERY_KINDS`) whose bundled settings, as its own station, give
-    :data:`BATTERY_DEVICE_FLAG` the declared default True.
+    :data:`BATTERY_DEVICE_FLAG` the declared default True. A camera or doorbell without a
+    bundled file is one too when the app files its model under
+    :data:`~.types.BATTERY_CAMERA_CATEGORY`, or when ``listed_params``, the parameter ids
+    the cloud lists for the unit (only of a device that is its own station), hold a battery
+    level and a charging source.
 
-    The flag part is the library's rule: the app holds no session while it is in the
-    background, and its list leaves out newer battery models. It goes by the model's
-    declared flag, not by how a unit is powered. A model of these kinds without a bundled
-    file, without the flag, or with a malformed file keeps a held session. Reads package
-    data on the first call per model: call it off the event loop.
+    All but the app's list is the library's rule: the app holds no session while it is in
+    the background, and its list leaves out newer battery models. The flag is the model's,
+    not how a unit is powered. A model with a bundled file without the flag, or with a
+    malformed one, keeps a held session, as does a lock without a file. Reads package data
+    on the first call per model: call it off the event loop.
     """
     if connects_on_demand(serial):
         return True
@@ -1792,6 +1802,13 @@ def reached_on_demand(serial: str, product_code: str | None) -> bool:
     if product_code is None or model is None or model.kind not in BATTERY_KINDS:
         return False
     try:
+        if (
+            model.kind is not DeviceKind.LOCK
+            and canonical_code(product_code) not in bundled_codes()
+        ):
+            return BATTERY_CAMERA_CATEGORY in model.categories or _BATTERY_PARAMS.issubset(
+                listed_params
+            )
         flag = settings_of(product_code, standalone=True).get(BATTERY_DEVICE_FLAG)
     except ModelDataError:
         _LOGGER.debug(

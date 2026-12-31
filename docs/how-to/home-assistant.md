@@ -725,7 +725,7 @@ and opens no session:
 | `reachable_via` | `ConnectPath.LAN` (`"lan"`) if the station answered LAN discovery, `ConnectPath.RENDEZVOUS` (`"rendezvous"`) if a punch through its rendezvous servers reached it (another subnet behind a stateful gateway, or another site; see the network section), None if neither did |
 | `reach` | `Reach.LOCAL` when `reachable_via` is set, else `Reach.REMOTE`. A station reached through its servers gets the same full session as one on the LAN |
 | `rendezvous` | the rendezvous probe's outcome: True (reached, or a built station whose last link came through the servers: its last link of this run, or before the first the path stored from an earlier run), False (no punch within the probe's time), None (not tried or not finished: it answered the LAN probe, it is reached on demand, it lists no servers, its DSK could not be fetched, it is built and its last link did not come through the servers, or its probe was still running when the probe budget ended) |
-| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera, doorbell or lock whose bundled settings declare it a battery device); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
+| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera, doorbell or lock whose bundled settings declare it a battery device, or a camera or doorbell without bundled settings that shows other signs of one); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
 | `sub_devices` | the cameras and sensors paired to it; they are included with it |
 | `supported` | whether the device catalog knows the model |
 | `enabled_by_default` | local **and** supported |
@@ -1012,7 +1012,11 @@ A `DataUpdateCoordinator[StationState]` per station:
   held session keeps a battery device awake, so the library holds none for it: the
   prefixes the eufy app does not reconnect (`ON_DEMAND_PREFIXES`, a T8170 among them)
   and every camera, doorbell or lock whose bundled settings declare it a battery device
-  (`device_is_battery_device` with the default True: a T81A0, a T85M0 lock).
+  (`device_is_battery_device` with the default True: a T81A0, a T85M0 lock). A camera or
+  doorbell without bundled settings counts too when the eufy app files it under battery
+  cameras or the cloud lists both a battery level and a charging source for it, so two
+  units of such a model can differ. The decision is taken when the station is built: a unit
+  whose entry gets the two values later follows it from the next start.
   Gate polling on `station.connects_on_demand`, the decision taken, not on
   `has_battery()`, which is also True for models the rule leaves held (a T8203 doorbell,
   a cloud-listed model):

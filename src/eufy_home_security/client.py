@@ -373,7 +373,8 @@ def _on_demand_stations(devices: Iterable[CloudDevice]) -> Mapping[str, float]:
     WebRTC. Blocking: package data, a worker thread only."""
     out: dict[str, float] = {}
     for device in devices:
-        if reached_on_demand(device.device_sn, device.product_code):
+        listed = (p.param_id for p in device.cloud_params) if device.is_station else ()
+        if reached_on_demand(device.device_sn, device.product_code, listed):
             webrtc = device.is_station and app_webrtc_only(route_device(device))
             window = keepalive_window(device.product_code) if webrtc else ON_DEMAND_IDLE_CLOSE
             out[device.device_sn] = window
@@ -522,7 +523,8 @@ class EufySecurity:
         per end, and a change of guard mode to a disarmed mode ends an alarm.
 
         A station reached on demand (a battery device: on the eufy app's list, or a
-        camera, doorbell or lock whose bundled settings declare it a battery device,
+        camera, doorbell or lock whose bundled settings declare it a battery device, or
+        a camera or doorbell without bundled settings that shows other signs of one,
         :func:`~.devices.model_settings.reached_on_demand`) holds no session; the
         decision is taken when the station is built, and the setup probe of
         :meth:`async_station_choices` takes the same one. Its state comes from

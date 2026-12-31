@@ -1457,7 +1457,8 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         paired = entry("T8160P2000000001", None, HUB_SN, p1131="1") | {"device_type": 19}
         hub = entry(HUB_SN, "1", p1224="1") | {"parent_sn": None, "p2p_did": SYNTHETIC.did}
         safe = own_station("T7400P2000000001", "1", p1131="1")
-        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe)
+        unbundled = own_station("T8360P2000000001", "1", p1131="1", p2111="0")
+        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe, unbundled)
         await account.eufy.async_discover(refresh=True)
         account.cloud.set_online_status(LOCK_SN, hub_status="0", device_status="0")
         await account.eufy.async_refresh_cloud_state()
@@ -1478,6 +1479,8 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         found = _reported(report, "T8170P2000000001")
         assert found["online"] is None
         assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "0", 1131: "1"}
+        found = _reported(report, "T8360P2000000001")
+        assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "1", 1131: "1"}
         for serial in ("T8410P2000000001", "T8160P2000000001", HUB_SN, safe["device_sn"]):
             assert _reported(report, serial)["status_params"] == []
         assert "private" not in json.dumps(report)
