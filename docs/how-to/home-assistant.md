@@ -514,8 +514,8 @@ A removed country is never signed in to by the library itself (a try or a sign-i
 can): while a new one waits, its session serves until it ends. Then its devices stay listed as they
 were listed last and work locally, but get nothing new from the cloud (device state, snapshots,
 keys), until the new country is in use or the old one is chosen again.
-`regions[<its scope>].session_state` other than `usable` tells it: say so in the notice then,
-instead of that everything works as before.
+`regions[<its scope>].in_use` False tells it (`session_state` can still be `usable`): say so in
+the notice then, instead of that everything works as before.
 
 With the login country removed, the account always starts from the cached list, whatever eufy
 answers the new one. The one error left is `AuthenticationError` when no password is stored and
@@ -565,7 +565,7 @@ For the integration:
 | what | where | use |
 |---|---|---|
 | a device's region | `CloudDevice.region` (`station.device.region`, each sub-device's `CloudDevice`) | a diagnostic attribute; never part of an entity id |
-| per-region state | `(await eufy.async_cloud_status()).regions[<region>]`: `devices` (None = never listed), `suspended`, `in_use`, `login_refused` (an extra country the cloud refused to log in: skipped until a rescan), `logins_in_window` (its cluster's logins in the budget window; the account-wide `CloudStatus.logins_in_window` is the fullest cluster's), `next_login_allowed_in` (0.0 when this scope may log in now), `session_state` (`SessionState`: `usable`; `none` never stored; `expired` past its expiry; `ended` the cloud answered it expired early, e.g. after another login under the same install id; `replaced` another client took it over), `listed_age`, `session_expires_in`, `country_code` | diagnostics; a repair issue when every region is suspended ("the account lists no devices in any eufy region") with a *rescan* fix |
+| per-region state | `(await eufy.async_cloud_status()).regions[<region>]`: `devices` (None = never listed), `suspended`, `in_use`, `login_refused` (an extra country the cloud refused to log in: skipped until a rescan), `logins_in_window` (its cluster's logins in the budget window; the account-wide `CloudStatus.logins_in_window` is the fullest cluster's), `next_login_allowed_in` (0.0 when this scope may log in now), `session_state` (`SessionState`: `usable`, for a session the client is using also past its expiry, until eufy refuses it; `none` never stored; `expired` past its expiry; `ended` the cloud answered it expired early, e.g. after another login under the same install id; `replaced` another client took it over), `listed_age`, `session_expires_in`, `country_code` | diagnostics; a repair issue when every region is suspended ("the account lists no devices in any eufy region") with a *rescan* fix |
 | countries not in use | `(await eufy.async_cloud_status()).countries_waiting` | a notice per account, see [§ Changed countries](#changed-countries) |
 | rescan | `async_discover(rescan_regions=True)` | only on the user's request: the "refresh device list" button and the repair's fix. Timers and automatic refreshes pass `refresh=True` alone, so a suspended region is never retried by itself |
 | scan on every refresh | `EufySecurity(scan_regions=...)` | an options-flow switch, off by default |

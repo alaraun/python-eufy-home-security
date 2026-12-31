@@ -46,11 +46,15 @@ class SessionState(StrEnum):
     """The state of one login scope's cached cloud session."""
 
     USABLE = "usable"
-    """A session is held or cached and not expiring within the safety margin."""
+    """This client holds a session and goes on using it until eufy refuses it, also past
+    ``session_expires_in``, or a cached one is not expiring within the safety margin. Past
+    that margin ``async_login`` and ``async_try_countries`` log in again all the same, and the
+    device list leaves out a country not asked for any more (``in_use`` is False)."""
     NONE = "none"
     """No session was ever stored for this scope."""
     EXPIRED = "expired"
-    """The cached session is past (or within the safety margin of) its expiry."""
+    """The cached session, not used by this client yet, is past (or within the safety margin
+    of) its expiry."""
     ENDED = "ended"
     """The cloud answered the session as expired before its expiry, and it was dropped
     (for an extra country's scope on one cluster, typically another login under the
@@ -172,6 +176,7 @@ class CloudStatus:
     regions: Mapping[str, RegionStatus] = field(default_factory=dict)
     """Per cloud region (``eu``, ``us``), then per extra country's login scope."""
     countries_waiting: Mapping[str, CountryStatus] = field(default_factory=dict)
-    """Per country code: each login country asked for that eufy has not served. While there
-    is one, the countries before the change stay in use, with their sessions, device list and
-    devices; ``regions`` holds those."""
+    """Per country code: each login country asked for that eufy has not served, without those
+    only ``async_try_countries`` asks for. While there is one, the countries before the
+    change stay in use, with their sessions, device list and devices; ``regions`` holds
+    those."""
