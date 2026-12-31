@@ -3055,14 +3055,21 @@ image.
   the app streams over WebRTC where the library opens no WebRTC live call for it.
 - **A standalone camera's detection** (cloud push only, no path or record):
   `async_event_image(event, THUMBNAIL)` wakes it, reads its newest still and returns it
-  only when the still's time lies within `STANDALONE_STILL_WINDOW` (2 s before to 30 s
+  only when the still's time lies within `STANDALONE_STILL_WINDOW` (15 s before to 30 s
   after) of the detection, read in the camera's own `timezone_set` (else its cloud
-  entry's `time_zone`, else the host's zone). Otherwise
-  `StillNotWrittenError` when the newest still is older than the detection (retry once,
-  about 20 s later; `offset` is the still's time minus the detection's), a plain
-  `RecordNotFoundError` when a later detection's still replaced it or there is no dated
-  still (give up). On a T8170 the still was named 2 s after the
-  trigger and the call took 2.5 s (one sample).
+  entry's `time_zone`, else the host's zone). Otherwise `StillNotWrittenError` when the
+  newest still is older, or lies more than 2 s before the detection and may be an earlier
+  one's: the detection is less than 12 s old by the host's clock, or the still was
+  already returned for an earlier detection it lies nearer to (retry later; `offset` is
+  the still's time minus the detection's), a plain `RecordNotFoundError` when a later
+  detection's still replaced it or there is no dated still (give up). On a T8170 the
+  still was named 2 s after the trigger and the call took 2.5 s (one sample). On a T8417
+  a user measured names 8 to 12 s before the detection. Looked at every 20 s or so, the
+  still was found about 20 s after the motion for 62 of 68, after 43 s for 5 and after 66
+  s for one, so a single retry misses a few. Each try wakes a battery camera: bound them.
+  A host clock that runs behind delays a still named well before the detection, and
+  refuses it when it is further behind than the retries reach; one that runs ahead
+  shortens the 12 s, so an earlier detection's picture can be shown.
 - **A standalone camera's database is not ready:** a `THUMBNAIL` request
   through `async_camera_image`, or through `async_event_thumbnail` without a
   bound still path, retries the event-count query for up to 15 s by default

@@ -1026,9 +1026,9 @@ class StillNotWrittenError(RecordNotFoundError):
     """The device has not written the event's row or still yet: ask again later.
 
     Raised right after a detection: a HomeBase event's history row is missing or has
-    no thumbnail yet, or a standalone device's newest still is older than the event.
-    ``offset`` is that still's time minus the event's, in seconds (None for a
-    HomeBase row).
+    no thumbnail yet, or a standalone device's newest still is older than the event or
+    may be an earlier one's. ``offset`` is that still's time minus the
+    event's, in seconds (None for a HomeBase row).
     """
 
     def __init__(self, message: str, *, offset: float | None = None) -> None:

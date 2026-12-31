@@ -266,6 +266,7 @@ from ..p2p.storage_info import (
     sd_status_group,
     storage_query,
 )
+from ..push.decode import push_clip_path
 from ..recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
 from ..rtc._tasks import run_to_end
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
@@ -345,9 +346,16 @@ RECORDING_MATCH_FRESH: Final = 5.0
 """Seconds a finished listing of a camera's recordings answers another look of that
 camera (detections close in time share their listings), at most half of
 :data:`RECORDING_MATCH_RETRY` and of the look's ``quiet``."""
-STANDALONE_STILL_WINDOW: Final = (-2.0, 30.0)
+STANDALONE_STILL_WINDOW: Final = (-15.0, 30.0)
 """Seconds a standalone device's newest still may lie before and after a detection's time
-to be that detection's (its file name is the device's local second)."""
+to be that detection's (its file name is the device's local second). The early limit rests
+on the largest distance reported, 12 s before on a T8417, plus a margin of 3 s; the late one
+is not measured (at most 6 s after has been seen)."""
+STANDALONE_STILL_EARLY: Final = -2.0
+"""A still named further before the detection than this may be an earlier detection's: it
+counts only once the detection is :data:`STANDALONE_STILL_AGE` old."""
+STANDALONE_STILL_AGE: Final = 12.0
+"""Seconds a camera is given to write a detection's still (chosen, not measured)."""
 PRESET_SETTLE_SECONDS: Final = 7.0
 """How long a preset image streams after the turn before its keyframe is kept: a T8170
 reports its zoom about 2 s after the turn and stands still within 7 s."""
@@ -1012,6 +1020,19 @@ def _still_time(path: str) -> str | None:
     return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]}"
 
 
+def _from_named_second(taken: str, name: object) -> str:
+    """Seconds from the time ``name`` starts with (a push's session or clip) to ``taken``
+    (:func:`_still_time`'s form), for the log; ``-`` when it names none."""
+    named = _still_time(name) if isinstance(name, str) else None
+    if named is None:
+        return "-"
+    try:
+        gap = datetime.fromisoformat(taken) - datetime.fromisoformat(named)
+    except ValueError:
+        return "-"
+    return f"{gap.total_seconds():+.0f}s"
+
+
 def _image_start(text: str | None, offset: object, zone: tzinfo | None) -> datetime | None:
     """:func:`~..events.row_time` as an image's start: at a fixed UTC offset, since a time
     that keeps its zone compares by wall clock; None also for a time UTC cannot hold."""
@@ -1367,6 +1388,9 @@ class Station:
         each value of the newest list."""
         self._cloud_time_zone: _CloudValue | None = None
         """The station entry's ``time_zone``."""
+        self._event_still: tuple[str, float, str | None] | None = None
+        """The still :meth:`_standalone_event_still` returned last: its path, and the offset
+        and recording of the nearest event it was returned for."""
         self._lens_reads: dict[int, int] = {}
         """Per channel, the session's :attr:`~..p2p.session.StationSession.link_generation`
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
@@ -4489,9 +4513,10 @@ class Station:
         On a standalone device (its detections come by cloud push, with no path or
         record) the device's newest event still (event-count query, waking it) is
         returned when its time falls within :data:`STANDALONE_STILL_WINDOW` of the
-        event's; :class:`~..exceptions.StillNotWrittenError` when it is older (not
-        written yet: retry once, later), :class:`~..exceptions.RecordNotFoundError` when
-        it is newer (a later detection replaced it).
+        event's; :class:`~..exceptions.StillNotWrittenError` when it is older or may be an
+        earlier event's (not written yet: retry later),
+        :class:`~..exceptions.RecordNotFoundError` when it is newer (a later detection
+        replaced it).
         While the database is not ready, the event-count query is retried
         until ``timeout`` (15 seconds by default), then raises
         :class:`~..exceptions.DeviceTimeoutError`. Other commands to that
@@ -4730,7 +4755,15 @@ class Station:
     async def _standalone_event_still(
         self, event: SecurityEvent, *, timeout: float | None
     ) -> Still:
-        """A standalone device's newest event still, when it is ``event``'s."""
+        """A standalone device's newest event still, when it is ``event``'s.
+
+        No push is known to name its still on every device, so the still's time decides
+        (:data:`STANDALONE_STILL_WINDOW`). One further before the event than
+        :data:`STANDALONE_STILL_EARLY` may be an earlier event's: it counts only once the
+        event is :data:`STANDALONE_STILL_AGE` old, and not when it was already returned for
+        an earlier event, unless it lies nearer to this one or both belong to one recording
+        (``unique_id``, else ``dedupe_key``).
+        """
         if event.event_time_ms is None:
             raise UnsupportedError("the event carries no time to match a still to")
         device_sn = event.device_sn or self.serial
@@ -4747,16 +4780,32 @@ class Station:
         offset = taken.timestamp() - event.event_time_ms / 1000
         early, late = STANDALONE_STILL_WINDOW
         _LOGGER.debug(
-            "%s: newest still is %+.1fs from the event (found in %.2fs)",
+            "%s: newest still is %+.1fs from the event, %s from its session, %s from its clip"
+            " (found in %.2fs)",
             self._log_name,
             offset,
+            _from_named_second(stamp, event.session_id),
+            _from_named_second(stamp, push_clip_path(event.raw)),
             time.monotonic() - started,
         )
         if offset < early:
             raise StillNotWrittenError("the event's still is not written yet", offset=offset)
         if offset > late:
             raise RecordNotFoundError("a later event's still replaced the event's")
-        return await self.async_fetch_still(path, timeout=timeout)
+        recording = event.unique_id or event.dedupe_key
+        known_path, nearest, owner = self._event_still or (None, 0.0, None)
+        if offset < STANDALONE_STILL_EARLY and (
+            time.time() - event.event_time_ms / 1000 < STANDALONE_STILL_AGE
+            or (path == known_path and recording != owner and offset < -abs(nearest))
+        ):
+            raise StillNotWrittenError(
+                "the event's still is not written yet: the newest may be an earlier event's",
+                offset=offset,
+            )
+        still = await self.async_fetch_still(path, timeout=timeout)
+        if path != known_path or abs(offset) < abs(nearest):
+            self._event_still = (path, offset, recording)
+        return still
 
     async def async_device_zone(self) -> tzinfo | None:
         """The time zone this station's clock follows; None when the station names none, or
