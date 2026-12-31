@@ -238,6 +238,13 @@ def test_the_variant_label_names_the_media_kind() -> None:
     assert media.media_variant_label(FrameType.CMD_TRANSFER, b"", sub) is None
 
 
+@pytest.mark.parametrize("stream_type", [2, 7])
+def test_the_label_of_undecoded_audio_names_its_stream_type(stream_type: int) -> None:
+    payload = bytes([0] * 5 + [stream_type] + [0] * 10)
+    label = media.media_variant_label(FrameType.AUDIO_FRAME, payload, bytes([2, 0, 0, 0, 0, 0]))
+    assert label == f"audio:other:{stream_type}"
+
+
 @pytest.mark.parametrize(
     ("camera_info", "key"),
     [

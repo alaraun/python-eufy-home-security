@@ -148,7 +148,8 @@ class SessionStats:
     """The same failures by camera channel (``"3"``), then by exception class name."""
     media_frames_by_variant: Mapping[str, int]
     """Media records received, by protection: ``"video:<VideoVariant>"`` and
-    ``"audio:<AudioVariant>"`` (:func:`~..media.media_variant_label`)."""
+    ``"audio:<AudioVariant>"``, with the stream type for another one than AAC-LC
+    (``"audio:other:7"``, :func:`~..media.media_variant_label`)."""
     media_video_codecs: Mapping[str, int]
     """Video records received, by the codec their header names
     (:func:`~..media.video_codec_label`; ``"code:<n>"`` for a code the library does not
