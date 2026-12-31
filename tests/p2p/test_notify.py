@@ -411,6 +411,12 @@ def test_a_lock_push_lifts_the_user_from_nick_name() -> None:
     assert ev.person_name == "Alice"
 
 
+def test_an_automatic_lock_push_does_not_lift_nick_name() -> None:
+    ev = _decode(_payload(msg_type=1, event_type=265, nick_name="Alice"))
+    assert ev.detection is None
+    assert ev.person_name is None
+
+
 # ── framing and robustness ───────────────────────────────────────────────────
 
 
