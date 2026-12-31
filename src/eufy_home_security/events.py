@@ -35,7 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
-from .devices.locks import PUSH_STATES
+from .devices.locks import PUSH_STATES, PUSH_USER_EVENTS
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -714,14 +714,17 @@ class PushFieldReader:
         pushes (elsewhere ``type`` means something else). ``guard_mode`` is not
         included: read it with :meth:`guard_mode`, after the event time.
 
-        ``nick_name`` is lifted only on an IDENTITY_PERSON event, where the eufy app shows
-        it as the recognised person. On other pushes it can be an account's name, such as a
-        lock's user.
+        ``nick_name`` is lifted on an IDENTITY_PERSON event, where the eufy app shows it as
+        the recognised person, and on a lock push whose ``event_type`` is in
+        :data:`~.devices.locks.PUSH_USER_EVENTS`, where it is the lock's user. On other
+        pushes it can be an account's name and is left unlifted.
         """
         msg_type = coerce_int(inner.get("msg_type"))
         event_type = coerce_int(inner.get("event_type"))
         person_name = payload_text(inner.get("person_name"))
-        if person_name is None and event_type == DetectionType.IDENTITY_PERSON:
+        if person_name is None and (
+            event_type == DetectionType.IDENTITY_PERSON or event_type in PUSH_USER_EVENTS
+        ):
             person_name = payload_text(inner.get("nick_name"))
         alarm = msg_type in (PushMessageType.ALARM, PushMessageType.ALARM_DELAY)
         return {

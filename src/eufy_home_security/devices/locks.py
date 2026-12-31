@@ -114,6 +114,14 @@ face, one key, Matter, ...) unlocked, each lock event locked, a mechanical fault
 An offline lock (:data:`LOCK_OFFLINE_EVENT`) is :attr:`LockState.UNKNOWN`: the library's
 reading; the app sets a code its card shows as its fault state."""
 
+PUSH_USER_EVENTS: Final = frozenset(
+    {259, 260, 261, 264, 266, 267, 268, 269, 270, 271, 530, 531, 538}
+)
+"""Lock push ``event_type`` codes whose ``nick_name`` is the user the eufy app names: a
+code, fingerprint, app, temporary code, NFC, palm or face (declared, eufy app). Other
+lock-state pushes (by hand, automatic, the keypad, one key, Matter, jammed, offline) name
+no user."""
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LockReading:
