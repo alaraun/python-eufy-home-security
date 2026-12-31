@@ -45,6 +45,38 @@ class LockState(StrEnum):
     lock the eufy cloud reports offline."""
 
 
+class LockMethod(StrEnum):
+    """How a lock's push says it was operated, as the eufy app names the method.
+
+    Unlock and lock of the same method share one value: ``automatic`` is both an
+    automatic unlock and an automatic lock. ``keypad`` is the lock from the keypad
+    (no matching unlock code). ``jammed`` and ``offline`` are the push-only fault
+    and offline reports.
+    """
+
+    MANUAL = "manual"
+    """By hand (the thumbturn)."""
+    AUTOMATIC = "automatic"
+    """Automatically: an automatic unlock or an automatic lock."""
+    PASSCODE = "passcode"
+    """By passcode."""
+    FINGERPRINT = "fingerprint"
+    KEYPAD = "keypad"
+    """Locked from the keypad."""
+    APP = "app"
+    TEMPORARY_PASSCODE = "temporary_passcode"
+    NFC = "nfc"
+    PALM = "palm"
+    ONE_KEY = "one_key"
+    """One key (the app's one-tap)."""
+    FACE = "face"
+    MATTER = "matter"
+    JAMMED = "jammed"
+    """A mechanical fault the lock's push reports."""
+    OFFLINE = "offline"
+    """The cloud reports the lock offline."""
+
+
 class LockStateSource(StrEnum):
     """What delivered a lock state."""
 
@@ -113,6 +145,53 @@ push (declared, eufy app): each unlock event (by hand, code, fingerprint, app, N
 face, one key, Matter, ...) unlocked, each lock event locked, a mechanical fault jammed.
 An offline lock (:data:`LOCK_OFFLINE_EVENT`) is :attr:`LockState.UNKNOWN`: the library's
 reading; the app sets a code its card shows as its fault state."""
+
+PUSH_METHODS: Final[Mapping[int, LockMethod]] = MappingProxyType(
+    {
+        257: LockMethod.MANUAL,
+        258: LockMethod.AUTOMATIC,
+        259: LockMethod.PASSCODE,
+        260: LockMethod.FINGERPRINT,
+        261: LockMethod.APP,
+        262: LockMethod.MANUAL,
+        263: LockMethod.KEYPAD,
+        264: LockMethod.APP,
+        265: LockMethod.AUTOMATIC,
+        266: LockMethod.PASSCODE,
+        267: LockMethod.FINGERPRINT,
+        268: LockMethod.TEMPORARY_PASSCODE,
+        269: LockMethod.TEMPORARY_PASSCODE,
+        270: LockMethod.NFC,
+        271: LockMethod.NFC,
+        516: LockMethod.OFFLINE,
+        517: LockMethod.JAMMED,
+        519: LockMethod.JAMMED,
+        530: LockMethod.PALM,
+        531: LockMethod.PALM,
+        532: LockMethod.ONE_KEY,
+        533: LockMethod.ONE_KEY,
+        538: LockMethod.FACE,
+        549: LockMethod.MATTER,
+        550: LockMethod.MATTER,
+        551: LockMethod.MATTER,
+        552: LockMethod.MATTER,
+        561: LockMethod.MATTER,
+        562: LockMethod.MATTER,
+    }
+)
+"""The method of each lock-state push ``event_type`` (:data:`PUSH_STATES`), as the eufy
+app names it (declared, eufy app). Unlock and lock of one method share the value; 258
+and 265 are both :attr:`LockMethod.AUTOMATIC`. The unlock order is the one
+``docs/protocol/events.md`` lists: by hand, automatically, by code, fingerprint, app,
+temporary code, NFC, palm, one key, face, Matter."""
+
+
+def method_of_code(raw: object) -> LockMethod | None:
+    """The method of a lock push's ``event_type`` (its text or number): the code's
+    method, None for None, a value that is no integer, or a code that sets no lock
+    state."""
+    code = json_int(raw.strip() if isinstance(raw, str) else raw)
+    return None if code is None else PUSH_METHODS.get(code)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

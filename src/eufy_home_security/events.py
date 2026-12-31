@@ -35,7 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
-from .devices.locks import PUSH_STATES
+from .devices.locks import PUSH_STATES, method_of_code
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from .cloud.status import DeviceListSource
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import GarageDoorSource, GarageDoorState
-    from .devices.locks import LockState, LockStateSource
+    from .devices.locks import LockMethod, LockState, LockStateSource
     from .devices.online import OnlineSource
     from .p2p.storage_info import StorageInfo
     from .station import StationState
@@ -1043,6 +1043,17 @@ class SecurityEvent:
         if FETCH_ID_PET in (self.fetch_id, str(self.event_type)):
             return DetectionType.PET
         return wire if wire in PERSON_KINDS else DetectionType.PERSON
+
+    @property
+    def lock_method(self) -> LockMethod | None:
+        """How a lock-state push says the lock was operated; None for every other event.
+
+        The value is :func:`~.devices.locks.method_of_code` of :attr:`event_type`, a
+        :class:`~.devices.locks.LockMethod` for every code in
+        :data:`~.devices.locks.PUSH_STATES`. Unlock and lock of one method share the
+        name (``automatic`` for both directions). Declared from the eufy app.
+        """
+        return method_of_code(self.event_type)
 
     @property
     def detection_evidence(self) -> Evidence | None:

@@ -740,6 +740,13 @@ for a listed lock no station of the client serves), emitting `LockStateChanged` 
 | 517, 519 (mechanical fault) | `jammed` |
 | 516 (the lock went offline) | `unknown`: the app sets a code its card shows as its fault state; the library does not call an offline lock jammed |
 
+`SecurityEvent.lock_method` is how that push says the lock was operated, a
+`LockMethod` (`devices.locks.PUSH_METHODS`, `method_of_code`). Unlock and lock of
+one method share the name: `manual`, `automatic` (258 and 265), `passcode`,
+`fingerprint`, `app`, `temporary_passcode`, `nfc`, `palm`, `one_key`, `face`,
+`matter`; 263 is `keypad`; 517 and 519 are `jammed`; 516 is `offline`. Any other
+event has `lock_method` None.
+
 Other lock pushes (low battery, a door left open, tamper) set no state. A lock's own status
 report (over its station after a lock command, or over the MQTT broker,
 [mqtt.md](mqtt.md#lock-commands)) sets it with `source` `lock`

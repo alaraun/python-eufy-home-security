@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from eufy_home_security.devices.locks import PUSH_STATES
+from eufy_home_security.devices.locks import PUSH_METHODS, PUSH_STATES
 from eufy_home_security.events import (
     AlarmPhase,
     ArmingSource,
@@ -386,6 +386,12 @@ def test_a_push_that_sets_a_locks_state_is_no_detection(
 ) -> None:
     event = decode_push(_message({"a": 1, "event_type": event_type, **extra}))
     assert event.detection is None
+    assert event.lock_method is PUSH_METHODS[event_type]
+
+
+def test_a_push_that_is_no_lock_state_names_no_lock_method() -> None:
+    event = decode_push(_message({"a": 1, "event_type": 3103}))
+    assert event.lock_method is None
 
 
 def test_a_short_form_unlock_and_lock_of_one_session_are_two_events() -> None:

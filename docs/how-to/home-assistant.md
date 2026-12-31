@@ -2639,6 +2639,11 @@ The state is the lock-state code as the eufy app's lock controls read the lock's
 | `jammed` | | 517, 519 (mechanical fault) | jammed |
 | `unknown` | any other code, a value that is no number, nothing reported | 516 (the lock went offline) | unknown |
 
+A lock-state push also names how the lock was operated: `SecurityEvent.lock_method`
+(`LockMethod`: `manual`, `automatic`, `passcode`, `fingerprint`, `app`, `keypad`,
+`temporary_passcode`, `nfc`, `palm`, `one_key`, `face`, `matter`, `jammed`,
+`offline`). Read that field; the integration needs no eufy event-type numbers.
+
 Every source feeds one reading per lock, the station's reports, pushes and the lock's own
 status reports over its station or the MQTT broker alike, and the newest report wins, as
 for the guard mode: a push is ignored when it is more than 300 s old, older than the last

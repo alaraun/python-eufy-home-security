@@ -30,9 +30,12 @@ from eufy_home_security.devices.garage import (
 from eufy_home_security.devices.locks import (
     CODE_STATES,
     LOCK_OFFLINE_EVENT,
+    PUSH_METHODS,
     PUSH_STATES,
+    LockMethod,
     LockState,
     lock_evidence,
+    method_of_code,
     state_of_code,
 )
 from eufy_home_security.devices.model_settings import GarageParams
@@ -221,6 +224,56 @@ def test_a_lock_push_sets_the_state_the_app_sets(event_type: int, state: LockSta
 @pytest.mark.parametrize("event_type", [513, 518, 520, 3103, 544])
 def test_a_lock_push_of_another_kind_sets_no_state(event_type: int) -> None:
     assert event_type not in PUSH_STATES
+    assert method_of_code(event_type) is None
+
+
+def test_every_lock_state_push_names_its_method() -> None:
+    assert set(PUSH_METHODS) == set(PUSH_STATES)
+
+
+@pytest.mark.parametrize(
+    ("event_type", "method"),
+    [
+        (257, LockMethod.MANUAL),
+        (258, LockMethod.AUTOMATIC),
+        (259, LockMethod.PASSCODE),
+        (260, LockMethod.FINGERPRINT),
+        (261, LockMethod.APP),
+        (262, LockMethod.MANUAL),
+        (263, LockMethod.KEYPAD),
+        (264, LockMethod.APP),
+        (265, LockMethod.AUTOMATIC),
+        (266, LockMethod.PASSCODE),
+        (267, LockMethod.FINGERPRINT),
+        (268, LockMethod.TEMPORARY_PASSCODE),
+        (269, LockMethod.TEMPORARY_PASSCODE),
+        (270, LockMethod.NFC),
+        (271, LockMethod.NFC),
+        (516, LockMethod.OFFLINE),
+        (517, LockMethod.JAMMED),
+        (519, LockMethod.JAMMED),
+        (530, LockMethod.PALM),
+        (531, LockMethod.PALM),
+        (532, LockMethod.ONE_KEY),
+        (533, LockMethod.ONE_KEY),
+        (538, LockMethod.FACE),
+        (549, LockMethod.MATTER),
+        (550, LockMethod.MATTER),
+        (551, LockMethod.MATTER),
+        (552, LockMethod.MATTER),
+        (561, LockMethod.MATTER),
+        (562, LockMethod.MATTER),
+    ],
+)
+def test_a_lock_push_names_the_method_the_app_names(event_type: int, method: LockMethod) -> None:
+    assert PUSH_METHODS[event_type] is method
+    assert method_of_code(event_type) is method
+    assert method_of_code(str(event_type)) is method
+
+
+@pytest.mark.parametrize("raw", [None, "x", 1.5, True])
+def test_a_value_that_is_no_lock_push_code_names_no_method(raw: object) -> None:
+    assert method_of_code(raw) is None
 
 
 def _clear() -> None:
