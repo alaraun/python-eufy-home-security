@@ -36,7 +36,6 @@ from eufy_home_security.devices.locks import (
     LockMethod,
     LockState,
     lock_evidence,
-    method_of_code,
     state_of_code,
 )
 from eufy_home_security.devices.model_settings import GarageParams
@@ -225,11 +224,12 @@ def test_a_lock_push_sets_the_state_the_app_sets(event_type: int, state: LockSta
 @pytest.mark.parametrize("event_type", [513, 518, 520, 3103, 544])
 def test_a_lock_push_of_another_kind_sets_no_state(event_type: int) -> None:
     assert event_type not in PUSH_STATES
-    assert method_of_code(event_type) is None
+    assert event_type not in PUSH_METHODS
 
 
-def test_every_lock_state_push_names_its_method() -> None:
-    assert set(PUSH_METHODS) == set(PUSH_STATES)
+def test_every_lock_and_unlock_push_names_its_method() -> None:
+    moved = {LockState.LOCKED, LockState.UNLOCKED}
+    assert set(PUSH_METHODS) == {code for code, state in PUSH_STATES.items() if state in moved}
 
 
 @pytest.mark.parametrize(
@@ -250,13 +250,10 @@ def test_every_lock_state_push_names_its_method() -> None:
         (269, LockMethod.TEMPORARY_PASSCODE),
         (270, LockMethod.NFC),
         (271, LockMethod.NFC),
-        (516, LockMethod.OFFLINE),
-        (517, LockMethod.JAMMED),
-        (519, LockMethod.JAMMED),
         (530, LockMethod.PALM),
         (531, LockMethod.PALM),
-        (532, LockMethod.ONE_KEY),
-        (533, LockMethod.ONE_KEY),
+        (532, LockMethod.MANUAL),
+        (533, LockMethod.MANUAL),
         (538, LockMethod.FACE),
         (549, LockMethod.MATTER),
         (550, LockMethod.MATTER),
@@ -268,13 +265,6 @@ def test_every_lock_state_push_names_its_method() -> None:
 )
 def test_a_lock_push_names_the_method_the_app_names(event_type: int, method: LockMethod) -> None:
     assert PUSH_METHODS[event_type] is method
-    assert method_of_code(event_type) is method
-    assert method_of_code(str(event_type)) is method
-
-
-@pytest.mark.parametrize("raw", [None, "x", 1.5, True])
-def test_a_value_that_is_no_lock_push_code_names_no_method(raw: object) -> None:
-    assert method_of_code(raw) is None
 
 
 def test_the_lock_pushes_that_name_a_user_are_lock_state_pushes() -> None:

@@ -35,7 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
-from .devices.locks import PUSH_STATES, PUSH_USER_EVENTS, method_of_code
+from .devices.locks import PUSH_METHODS, PUSH_STATES, PUSH_USER_EVENTS
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -1049,14 +1049,13 @@ class SecurityEvent:
 
     @property
     def lock_method(self) -> LockMethod | None:
-        """How a lock-state push says the lock was operated; None for every other event.
+        """How a lock's push says it was locked or unlocked; None for every other event,
+        a fault or offline push included.
 
-        The value is :func:`~.devices.locks.method_of_code` of :attr:`event_type`, a
-        :class:`~.devices.locks.LockMethod` for every code in
-        :data:`~.devices.locks.PUSH_STATES`. Unlock and lock of one method share the
-        name (``automatic`` for both directions). Declared from the eufy app.
+        Read from :attr:`event_type` alone (:data:`~.devices.locks.PUSH_METHODS`; declared,
+        eufy app), so it means something for a lock only.
         """
-        return method_of_code(self.event_type)
+        return None if self.event_type is None else PUSH_METHODS.get(self.event_type)
 
     @property
     def detection_evidence(self) -> Evidence | None:

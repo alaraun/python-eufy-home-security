@@ -46,35 +46,27 @@ class LockState(StrEnum):
 
 
 class LockMethod(StrEnum):
-    """How a lock's push says it was operated, as the eufy app names the method.
+    """How a lock was locked or unlocked, as its push says it.
 
     Unlock and lock of the same method share one value: ``automatic`` is both an
-    automatic unlock and an automatic lock. ``keypad`` is the lock from the keypad
-    (no matching unlock code). ``jammed`` and ``offline`` are the push-only fault
-    and offline reports.
+    automatic unlock and an automatic lock.
     """
 
     MANUAL = "manual"
-    """By hand (the thumbturn)."""
+    """By hand; one key too, which the eufy app's notification calls manual."""
     AUTOMATIC = "automatic"
     """Automatically: an automatic unlock or an automatic lock."""
     PASSCODE = "passcode"
     """By passcode."""
     FINGERPRINT = "fingerprint"
     KEYPAD = "keypad"
-    """Locked from the keypad."""
+    """Locked with one tap on the lock, without a code; there is no such unlock."""
     APP = "app"
     TEMPORARY_PASSCODE = "temporary_passcode"
     NFC = "nfc"
     PALM = "palm"
-    ONE_KEY = "one_key"
-    """One key (the app's one-tap)."""
     FACE = "face"
     MATTER = "matter"
-    JAMMED = "jammed"
-    """A mechanical fault the lock's push reports."""
-    OFFLINE = "offline"
-    """The cloud reports the lock offline."""
 
 
 class LockStateSource(StrEnum):
@@ -171,13 +163,10 @@ PUSH_METHODS: Final[Mapping[int, LockMethod]] = MappingProxyType(
         269: LockMethod.TEMPORARY_PASSCODE,
         270: LockMethod.NFC,
         271: LockMethod.NFC,
-        516: LockMethod.OFFLINE,
-        517: LockMethod.JAMMED,
-        519: LockMethod.JAMMED,
         530: LockMethod.PALM,
         531: LockMethod.PALM,
-        532: LockMethod.ONE_KEY,
-        533: LockMethod.ONE_KEY,
+        532: LockMethod.MANUAL,
+        533: LockMethod.MANUAL,
         538: LockMethod.FACE,
         549: LockMethod.MATTER,
         550: LockMethod.MATTER,
@@ -187,19 +176,8 @@ PUSH_METHODS: Final[Mapping[int, LockMethod]] = MappingProxyType(
         562: LockMethod.MATTER,
     }
 )
-"""The method of each lock-state push ``event_type`` (:data:`PUSH_STATES`), as the eufy
-app names it (declared, eufy app). Unlock and lock of one method share the value; 258
-and 265 are both :attr:`LockMethod.AUTOMATIC`. The unlock order is the one
-``docs/protocol/events.md`` lists: by hand, automatically, by code, fingerprint, app,
-temporary code, NFC, palm, one key, face, Matter."""
-
-
-def method_of_code(raw: object) -> LockMethod | None:
-    """The method of a lock push's ``event_type`` (its text or number): the code's
-    method, None for None, a value that is no integer, or a code that sets no lock
-    state."""
-    code = json_int(raw.strip() if isinstance(raw, str) else raw)
-    return None if code is None else PUSH_METHODS.get(code)
+"""The method of each push ``event_type`` that locks or unlocks (:data:`PUSH_STATES`;
+declared, eufy app). A fault or offline push has none."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

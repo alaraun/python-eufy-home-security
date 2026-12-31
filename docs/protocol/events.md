@@ -749,12 +749,12 @@ Matter, a jam or an offline report names no user, even when the payload carries
 `nick_name`. The push still names no detection (`SecurityEvent.detection` is None),
 whatever `person_name` says.
 
-`SecurityEvent.lock_method` is how that push says the lock was operated, a
-`LockMethod` (`devices.locks.PUSH_METHODS`, `method_of_code`). Unlock and lock of
-one method share the name: `manual`, `automatic` (258 and 265), `passcode`,
-`fingerprint`, `app`, `temporary_passcode`, `nfc`, `palm`, `one_key`, `face`,
-`matter`; 263 is `keypad`; 517 and 519 are `jammed`; 516 is `offline`. Any other
-event has `lock_method` None.
+`SecurityEvent.lock_method` is how that push says the lock was locked or unlocked, a
+`LockMethod` (`devices.locks.PUSH_METHODS`). Unlock and lock of one method share the
+name: `manual` (one key too, 532 and 533, as the app's notification words it),
+`automatic` (258 and 265), `passcode`, `fingerprint`, `app`, `temporary_passcode`, `nfc`,
+`palm`, `face`, `matter`; 263 is `keypad` (one tap on the lock). Any other event has
+`lock_method` None, 516, 517 and 519 included.
 
 Other lock pushes (low battery, a door left open, tamper) set no state. A lock's own status
 report (over its station after a lock command, or over the MQTT broker,
