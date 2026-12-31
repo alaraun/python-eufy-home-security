@@ -1631,6 +1631,7 @@
      "0": false,
      "1": true
     },
+    "member": "enable",
     "param": 6437
    },
    "role": "setting",
