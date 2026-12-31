@@ -153,6 +153,13 @@ def _pic_url(value: object) -> str | None:
     return next((url for item in text.split(",") if (url := coerce_str(item))), None)
 
 
+def push_clip_path(data: Mapping[str, Any]) -> str | None:
+    """The recording a push's body names (``file_path``), of any file type and unchecked:
+    for comparing its name, never a path to open. None when it names none."""
+    field = body_field(data)
+    return None if field is None else coerce_str(decode_payload(data[field]).get("file_path"))
+
+
 def push_product_line(data: Mapping[str, Any]) -> ProductLine | None:
     """The product line whose handler the eufy app hands a message to, by its ``app_tab``:
     None for one of :data:`OTHER_PRODUCT_APP_TABS`, :attr:`ProductLine.SECURITY` for an

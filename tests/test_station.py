@@ -8646,7 +8646,7 @@ async def test_standalone_async_camera_image_thumbnail_rejects_non_jpeg_stills(
     _assert_still_refusal(info.value, data)
 
 
-def _standalone_detection(at: datetime) -> SecurityEvent:
+def _standalone_detection(at: datetime, *, unique_id: str | None = None) -> SecurityEvent:
     return SecurityEvent(
         source=EventSource.CLOUD,
         station_sn="T8170P2000054321",
@@ -8654,25 +8654,40 @@ def _standalone_detection(at: datetime) -> SecurityEvent:
         msg_type=18,
         event_type=3102,
         event_time_ms=int(at.timestamp() * 1000),
+        unique_id=unique_id,
     )
+
+
+def _newest_event_still(fake: FakeStation, taken: datetime) -> bytes:
+    """Make the still named ``taken`` the camera's newest; its JPEG."""
+    path = f"/media/mmcblk0p1/Camera00/event/{taken:%Y%m%d%H%M%S}_snapshot.jpg"
+    fake.event_summaries = {
+        "T8170P2000054321": {"event_count": 3, "crop_hb3_path": path, "crop_cloud_path": ""}
+    }
+    image = b"\xff\xd8\xff\xe0" + f"{taken:%H%M%S}".encode() + bytes(400) + b"\xff\xd9"
+    fake.images[path] = v1_still(image, "T8170P2000054321", did=SYNTHETIC.did)
+    return image
 
 
 @pytest.mark.parametrize(
     ("still_after", "outcome"),
-    [(2.0, "image"), (-1.0, "image"), (-5.0, "not written yet"), (90.0, "replaced")],
+    [
+        (2.0, "image"),
+        (-10.0, "image"),
+        (-12.0, "image"),
+        (-15.0, "image"),
+        (-16.0, "not written yet"),
+        (-45.0, "not written yet"),
+        (30.0, "image"),
+        (31.0, "replaced"),
+    ],
 )
 async def test_a_standalone_detection_gets_its_own_still(
     standalone_station: Station, fake: FakeStation, still_after: float, outcome: str
 ) -> None:
     """The newest still counts as the detection's only within the window around it."""
     trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
-    taken = trigger + timedelta(seconds=still_after)
-    path = f"/media/mmcblk0p1/Camera00/event/{taken:%Y%m%d%H%M%S}_snapshot.jpg"
-    fake.event_summaries = {
-        "T8170P2000054321": {"event_count": 3, "crop_hb3_path": path, "crop_cloud_path": ""}
-    }
-    image = b"\xff\xd8\xff\xe0" + bytes(400) + b"\xff\xd9"
-    fake.images[path] = v1_still(image, "T8170P2000054321", did=SYNTHETIC.did)
+    image = _newest_event_still(fake, trigger + timedelta(seconds=still_after))
     event = _standalone_detection(trigger)
     if outcome == "image":
         cam_img = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
@@ -8685,6 +8700,156 @@ async def test_a_standalone_detection_gets_its_own_still(
         assert isinstance(info.value, StillNotWrittenError) is (outcome == "not written yet")
         if isinstance(info.value, StillNotWrittenError):
             assert info.value.offset == pytest.approx(still_after, abs=1.0)
+
+
+async def test_an_earlier_detections_still_is_not_a_later_ones(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A still returned for one detection is "not written yet" to the next, though its time
+    fits, until the camera has a newer one; its own detection still gets it."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    first = _standalone_detection(trigger)
+    second = _standalone_detection(trigger + timedelta(seconds=5))
+    image = _newest_event_still(fake, trigger - timedelta(seconds=9))
+    for _ in range(2):
+        shown = await standalone_station.async_event_image(first, ImageSource.THUMBNAIL)
+        assert shown.data == image
+        with pytest.raises(StillNotWrittenError, match="not written yet") as info:
+            await standalone_station.async_event_image(second, ImageSource.THUMBNAIL)
+        assert info.value.offset == -14.0
+
+    newer = _newest_event_still(fake, trigger - timedelta(seconds=4))
+    shown = await standalone_station.async_event_image(second, ImageSource.THUMBNAIL)
+    assert shown.data == newer
+    third = _standalone_detection(trigger + timedelta(seconds=10))
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(third, ImageSource.THUMBNAIL)
+
+
+async def test_a_fresh_detection_does_not_get_the_still_of_the_one_before(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A still well before the detection counts only once the camera had time to write a
+    newer one, whether or not an earlier detection was asked for."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=3))
+    event = _standalone_detection(trigger)
+    clock = SimpleNamespace(time=lambda: trigger.timestamp() + 11.9, monotonic=time.monotonic)
+    monkeypatch.setattr("eufy_home_security.station.time", clock)
+    with pytest.raises(StillNotWrittenError, match="not written yet") as info:
+        await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert info.value.offset == -3.0
+    clock.time = lambda: trigger.timestamp() + 12
+    shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert shown.data == image
+
+
+async def test_a_fresh_detection_gets_a_still_at_its_time(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=2))
+    clock = SimpleNamespace(time=trigger.timestamp, monotonic=time.monotonic)
+    monkeypatch.setattr("eufy_home_security.station.time", clock)
+    shown = await standalone_station.async_event_image(
+        _standalone_detection(trigger), ImageSource.THUMBNAIL
+    )
+    assert shown.data == image
+
+
+async def test_two_pushes_of_one_detection_a_second_apart_get_its_still(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger)
+    for after, unique_id in ((0.5, "a"), (1.5, "b")):
+        event = _standalone_detection(trigger + timedelta(seconds=after), unique_id=unique_id)
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+
+
+@pytest.mark.parametrize(
+    ("session_id", "body", "text"),
+    [
+        ("20261002204840", {"file_path": "/a/20261002204838.dat"}, "+0s from its session, +2s"),
+        ("clip-7", {"file_path": "/a/clip.dat"}, "- from its session, -"),
+        (None, {}, "- from its session, -"),
+        ("20269902204840", {}, "- from its session, -"),
+    ],
+)
+async def test_the_log_compares_the_still_with_the_names_a_push_carries(
+    *,
+    standalone_station: Station,
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    session_id: str | None,
+    body: dict[str, str],
+    text: str,
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    _newest_event_still(fake, trigger - timedelta(seconds=10))
+    event = dataclasses.replace(
+        _standalone_detection(trigger), session_id=session_id, raw={"payload": json.dumps(body)}
+    )
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
+        await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert f"newest still is -10.0s from the event, {text} from its clip" in caplog.text
+    assert ".dat" not in caplog.text
+
+
+async def test_a_still_serves_every_detection_of_its_recording(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A later detection of the same recording gets the returned still, and so does one at
+    the first one's time; a later one of another recording does not."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=5))
+    for after, unique_id in ((0, "clip1"), (0, "clip3"), (6, "clip1")):
+        event = _standalone_detection(trigger + timedelta(seconds=after), unique_id=unique_id)
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+    other = _standalone_detection(trigger + timedelta(seconds=3), unique_id="clip2")
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(other, ImageSource.THUMBNAIL)
+
+
+async def test_a_still_returned_too_early_is_still_the_nearer_detections(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A detection asked late gets the next one's still; the next one gets it too, since it
+    lies nearer, and from then on it is that one's."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger + timedelta(seconds=13))
+    for after in (0, 18):
+        event = _standalone_detection(trigger + timedelta(seconds=after))
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(
+            _standalone_detection(trigger + timedelta(seconds=26)), ImageSource.THUMBNAIL
+        )
+
+
+async def test_a_still_that_failed_to_load_is_not_an_earlier_detections(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a returned still belongs to its detection."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger)
+
+    async def no_reply(path: str, *, timeout: float | None = None) -> Any:
+        raise DeviceTimeoutError("no reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(standalone_station.session, "async_fetch_still", no_reply)
+        with pytest.raises(DeviceTimeoutError):
+            await standalone_station.async_event_image(
+                _standalone_detection(trigger), ImageSource.THUMBNAIL
+            )
+    shown = await standalone_station.async_event_image(
+        _standalone_detection(trigger + timedelta(seconds=5)), ImageSource.THUMBNAIL
+    )
+    assert shown.data == image
 
 
 async def test_a_standalone_detection_passes_the_callers_timeout_to_each_query(
