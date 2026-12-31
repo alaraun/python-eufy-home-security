@@ -241,7 +241,7 @@ Both decoders lift the same fields from the inner payload:
 | `alarm_delay` | `alarm_delay` | seconds |
 | `user` | `arming_user` | who armed, as a code |
 | `user_name` | `user_name` | whatever the arming client sent; **not authenticated** |
-| `person_name` (short key `f`); `nick_name` on event 3111 only | `person_name` | the identified person. On a lock's push `nick_name` is the user of the lock **[app]**; on any event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
+| `person_name` (short key `f`); `nick_name` on event 3111 and on a lock-state push | `person_name` | the identified person, or the lock's user. On a lock's push `nick_name` is the user of the lock **[app]** and is lifted as `person_name` when `person_name` is empty; on any other event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
 | `push_count` | `push_count` | |
 
 Derived properties, which apply the authentication rule of the frame:
@@ -739,6 +739,11 @@ for a listed lock no station of the client serves), emitting `LockStateChanged` 
 | 262-268, 271, 531, 533, 551, 552, 561 (locked by the same methods, the keypad, automatically) | `locked` |
 | 517, 519 (mechanical fault) | `jammed` |
 | 516 (the lock went offline) | `unknown`: the app sets a code its card shows as its fault state; the library does not call an offline lock jammed |
+
+A lock-state push can name the user in `nick_name`. Both decoders lift that into
+`SecurityEvent.person_name` when `person_name` is empty, the same field an
+identified-person detection uses. The push still names no detection
+(`SecurityEvent.detection` is None), whatever `person_name` says.
 
 Other lock pushes (low battery, a door left open, tamper) set no state. A lock's own status
 report (over its station after a lock command, or over the MQTT broker,
