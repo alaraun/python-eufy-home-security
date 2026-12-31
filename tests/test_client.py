@@ -5344,7 +5344,8 @@ async def test_a_lock_that_is_its_own_station_reads_its_battery_from_the_device_
         ("T8530P0000000000", True, True),  # a lock off the list, the battery device flag
         ("T84A1P0000000000", False, False),  # wired wall light: the flag declared False
         ("T8203P0000000000", False, True),  # a doorbell listing a battery, without the flag
-        ("T8191P0000000000", False, None),  # a camera without settings: unknown
+        ("T8191P0000000000", True, None),  # no settings; a battery camera by the app's category
+        ("T8360P0000000000", False, None),  # a camera without settings: unknown
         ("T8030P0000000000", False, False),  # a HomeBase: declares no battery level
     ],
 )
@@ -5358,6 +5359,41 @@ async def test_a_station_is_reached_on_demand_by_the_app_list_or_the_battery_dev
         assert station.connects_on_demand is on_demand
         assert station.has_battery() is battery
         await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("own_station", "listed", "on_demand"),
+    [(True, (1101, 2111), True), (True, (1101,), False), (False, (1101, 2111), False)],
+    ids=["both", "no charging source", "paired"],
+)
+def test_a_camera_without_settings_is_reached_on_demand_by_its_own_list_entry(
+    own_station: bool, listed: tuple[int, ...], on_demand: bool
+) -> None:
+    """A camera paired to a HomeBase lists both on mains too."""
+    sn = "T8360P0000000000"
+    entry = standalone_device(
+        sn, params=[{"param_type": pid, "param_value": "1"} for pid in listed]
+    ) | ({} if own_station else {"parent_sn": SYNTHETIC.station_sn})
+    device = CloudDevice.from_api(entry)
+    assert (sn in client_module._on_demand_stations([device])) is on_demand
+
+
+async def test_a_camera_reached_on_demand_by_its_list_entry_stays_so_after_a_restart() -> None:
+    """The cached entry decides as the fetched one, for the station and the setup choice."""
+    params = [
+        {"param_type": pid, "param_value": "1", "update_time": 1600000000.0} for pid in (1101, 2111)
+    ]
+    store = MemoryStore()
+    cloud = FakeCloud(devices=[standalone_device("T8360P0000000000", params=params)])
+    async with aiohttp.ClientSession() as http:
+        for _ in range(2):
+            eufy = account(http, cloud, store=store)
+            (station,) = await eufy.async_discover()
+            assert station.connects_on_demand is True
+            (choice,) = await eufy.async_station_choices(timeout=0.1)
+            assert choice.connects_on_demand is True
+            await eufy.async_close()
+    assert cloud.calls.count("devices") == 1
 
 
 @pytest.mark.parametrize(
@@ -6614,12 +6650,12 @@ async def test_an_unbundled_model_is_listed_read_only_after_one_request() -> Non
 
 
 # T81A0: a serial prefix whose bundled settings declare the flag; the cloud's code wins.
-@pytest.mark.parametrize("sn", ["T8191P0000000000", "T81A0P0000000000"])
+@pytest.mark.parametrize("sn", ["T8360P0000000000", "T81A0P0000000000"])
 @pytest.mark.parametrize("listed_battery", [True, False])
 async def test_an_unbundled_station_keeps_a_held_session_whatever_its_listing(
     sn: str, listed_battery: bool
 ) -> None:
-    """The decision reads bundled settings of the cloud's product code only: a cloud
+    """The decision reads no thing description the cloud serves: a cloud
     listing that may arrive on a later discovery cannot change it after the station is
     built."""
     td = unbundled_td()
