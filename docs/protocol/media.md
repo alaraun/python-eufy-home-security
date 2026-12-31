@@ -976,7 +976,8 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
   fails with `UnsupportedError` naming the variant; a recording's `v` 9 record fails it
   with `PinProtectedKeyError` instead, on an RSA stream too.
   `SessionStats.media_frames_by_variant` counts every media record received by
-  `"video:<variant>"` / `"audio:<variant>"`.
+  `"video:<variant>"` / `"audio:<variant>"`; audio of another stream type than AAC-LC with
+  that type (`"audio:other:7"`).
 - **Diagnostics of a stream that plays no picture.** `SessionStats` also carries
   `media_video_codecs` (video records by the codec header byte 5 names; `"code:<n>"`
   for a code the library does not know, which a muxer takes as HEVC, logged once per

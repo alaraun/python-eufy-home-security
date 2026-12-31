@@ -291,12 +291,16 @@ def audio_record_label(subheader: bytes | None, payload: bytes) -> str:
 
 
 def media_variant_label(frame_type: int, payload: bytes, subheader: bytes) -> str | None:
-    """``"video:<variant>"`` / ``"audio:<variant>"`` for a media record (diagnostics);
-    None for another frame type."""
+    """``"video:<variant>"`` / ``"audio:<variant>"`` for a media record (diagnostics), with
+    the stream type behind :attr:`AudioVariant.OTHER` (``"audio:other:7"``); None for
+    another frame type."""
     if frame_type == VIDEO_FRAME_TYPE:
         return f"video:{video_variant(subheader)}"
     if frame_type == AUDIO_FRAME_TYPE:
-        return f"audio:{audio_variant(subheader, payload)}"
+        variant = audio_variant(subheader, payload)
+        if variant is AudioVariant.OTHER:
+            return f"audio:{variant}:{payload[_AUDIO_STREAM_TYPE_OFFSET]}"
+        return f"audio:{variant}"
     return None
 
 
