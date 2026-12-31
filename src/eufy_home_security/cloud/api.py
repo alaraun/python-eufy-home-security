@@ -4974,7 +4974,7 @@ class EufyCloudApi:
     def _waiting_status(self) -> dict[str, CountryStatus]:
         """Each login country asked for that is not in use (:attr:`CloudStatus.countries_waiting`):
         the waiting ones eufy has not served, and the extra ones it refused or names no
-        cluster for."""
+        cluster for. One only :meth:`async_try_countries` asks for is none of them."""
         status: dict[str, CountryStatus] = {}
         if (in_use := self._country_in_use()) is None:
             return status
@@ -4991,8 +4991,8 @@ class EufyCloudApi:
                     refusal=CountryRefusal.NO_CLUSTER if none else None,
                     next_login_in=None if none else self._next_login_allowed_in(self.region),
                 )
-        for scope in self._waiting_scopes():
-            if not self._is_served(scope):
+        for scope in waiting.values():
+            if scope is not None and not self._is_served(scope):
                 found = self._country_refusal(scope)
                 kept = self._usable_session_cached(scope)
                 wait = 0.0 if kept else self._next_login_allowed_in(scope)

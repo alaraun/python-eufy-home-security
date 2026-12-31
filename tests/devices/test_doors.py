@@ -32,6 +32,7 @@ from eufy_home_security.devices.locks import (
     LOCK_OFFLINE_EVENT,
     PUSH_METHODS,
     PUSH_STATES,
+    PUSH_USER_EVENTS,
     LockMethod,
     LockState,
     lock_evidence,
@@ -274,6 +275,13 @@ def test_a_lock_push_names_the_method_the_app_names(event_type: int, method: Loc
 @pytest.mark.parametrize("raw", [None, "x", 1.5, True])
 def test_a_value_that_is_no_lock_push_code_names_no_method(raw: object) -> None:
     assert method_of_code(raw) is None
+
+
+def test_the_lock_pushes_that_name_a_user_are_lock_state_pushes() -> None:
+    named = {259, 260, 261, 264, 266, 267, 268, 269, 270, 271, 530, 531, 538}
+    assert named == PUSH_USER_EVENTS
+    for code in named:
+        assert code in PUSH_STATES
 
 
 def _clear() -> None:

@@ -244,6 +244,57 @@ async def test_before_a_discovery_the_cached_list_is_what_goes(account: Account)
     assert _serials(trial.removed) == _of("EE")
 
 
+async def _refreshed_during_a_try(account: Account, eufy: EufySecurity) -> dict[str, Any]:
+    """The state after a refresh of the device list that ends while CH is being listed."""
+    asked, go_on = asyncio.Event(), asyncio.Event()
+
+    def hold_first_list(endpoint: str) -> object:
+        if endpoint != "devices" or asked.is_set():
+            return None
+        asked.set()
+        return go_on.wait()
+
+    account.mega.call_hook = hold_first_list
+    trial = asyncio.create_task(eufy.async_try_countries(["CH"]))
+    try:
+        async with asyncio.timeout(5):
+            await asked.wait()
+            await eufy.async_refresh_cloud_state()
+        scopes = eufy.cloud.device_list_scopes
+        assert scopes is not None
+        assert not trial.done()
+        return {
+            "waiting": eufy.cloud.cloud_status().countries_waiting,
+            "answered": scopes.answered,
+            "left_out": scopes.left_out,
+        }
+    finally:
+        go_on.set()
+        await trial
+
+
+async def test_a_country_being_tried_is_not_a_waiting_one(account: Account) -> None:
+    """Neither the status nor a device list taken meanwhile names it."""
+    eufy = await _running(account, "EE")
+    assert await _refreshed_during_a_try(account, eufy) == {
+        "waiting": {},
+        "answered": ("eu",),
+        "left_out": (),
+    }
+
+
+async def test_a_waiting_country_stays_one_while_it_is_tried(account: Account) -> None:
+    account.mega.answer["CH"] = "login"
+    await account.set_up("EE")
+    eufy = (await account.start("CH")).eufy
+    before = eufy.cloud.cloud_status().countries_waiting
+    assert [*before] == ["CH"]
+    account.mega.answer.clear()
+    eufy.cache.section("throttle").pop("logins", None)
+    during = await _refreshed_during_a_try(account, eufy)
+    assert during["waiting"]["CH"].scope == before["CH"].scope
+
+
 # ── a country eufy refuses ───────────────────────────────────────────────────
 
 

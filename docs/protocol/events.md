@@ -241,7 +241,7 @@ Both decoders lift the same fields from the inner payload:
 | `alarm_delay` | `alarm_delay` | seconds |
 | `user` | `arming_user` | who armed, as a code |
 | `user_name` | `user_name` | whatever the arming client sent; **not authenticated** |
-| `person_name` (short key `f`); `nick_name` on event 3111 only | `person_name` | the identified person. On a lock's push `nick_name` is the user of the lock **[app]**; on any event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
+| `person_name` (short key `f`); `nick_name` on event 3111 and on a lock push in `PUSH_USER_EVENTS` | `person_name` | the identified person, or the lock's user. On a lock push whose `event_type` is 259, 260, 261, 264, 266-271, 530, 531 or 538, `nick_name` is the user of the lock **[app]** and is lifted as `person_name` when `person_name` is empty; on any other event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
 | `push_count` | `push_count` | |
 
 Derived properties, which apply the authentication rule of the frame:
@@ -739,6 +739,15 @@ for a listed lock no station of the client serves), emitting `LockStateChanged` 
 | 262-268, 271, 531, 533, 551, 552, 561 (locked by the same methods, the keypad, automatically) | `locked` |
 | 517, 519 (mechanical fault) | `jammed` |
 | 516 (the lock went offline) | `unknown`: the app sets a code its card shows as its fault state; the library does not call an offline lock jammed |
+
+A lock push can name the user in `nick_name` when the eufy app names a user: a code,
+fingerprint, app, temporary code, NFC, palm or face (`event_type` 259, 260, 261, 264,
+266-271, 530, 531, 538; `devices.locks.PUSH_USER_EVENTS`). Both decoders lift that into
+`SecurityEvent.person_name` when `person_name` is empty, the same field an
+identified-person detection uses. An automatic lock, a turn by hand, the keypad, one key,
+Matter, a jam or an offline report names no user, even when the payload carries
+`nick_name`. The push still names no detection (`SecurityEvent.detection` is None),
+whatever `person_name` says.
 
 `SecurityEvent.lock_method` is how that push says the lock was operated, a
 `LockMethod` (`devices.locks.PUSH_METHODS`, `method_of_code`). Unlock and lock of
