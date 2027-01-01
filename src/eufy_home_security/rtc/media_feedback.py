@@ -22,7 +22,8 @@ arrive and no keyframe is arriving. The app has lost packets sent again first (N
 a keyframe when that fails; the client sends no NACK, so it asks as soon as the packets are given
 up. NACK and transport-wide congestion feedback are not sent, nor reports on the audio.
 The REMB names no measured bitrate (library choice), so a path that cannot carry the first one
-loses packets until it is lowered; it does not rise again in a view. Without any, an NVR S4 Max
+loses packets until it is lowered; after :data:`REMB_RISE` without a loss it doubles again, up to
+:data:`REMB_BITRATE`. Without any, an NVR S4 Max
 (T8N00) paces a keyframe over 0.6 s or more, and a large one does not come whole at the start of a
 view; with one that comes only after the first video packet, the first two still do not (reported).
 Declared (eufy app); see ``docs/protocol/rtc-signaling.md`` § Feedback.
@@ -85,6 +86,8 @@ keyframe over without a REMB (0.6 s for one of 100 packets)."""
 REMB_HOLD: Final = 0.5
 """The least time between two halvings: packets lost before the sender knew the last one do not
 lower it again."""
+REMB_RISE: Final = 10.0
+"""The time without a loss after which the bandwidth doubles again, up to :data:`REMB_BITRATE`."""
 _REMB_MANTISSA_BITS: Final = 18
 _NTP_EPOCH: Final = 2_208_988_800
 """Seconds from the NTP epoch (1900) to the Unix one."""
@@ -244,6 +247,7 @@ class MediaFeedback:
         self._bitrate = REMB_BITRATE
         self._lost = 0
         self._lowered_at: float | None = None
+        self._steady_since = now
         self._wake = asyncio.Event()
         receiver.on_video = self.video
 
@@ -306,6 +310,11 @@ class MediaFeedback:
         if lost and not held:
             self._bitrate = max(REMB_FLOOR, self._bitrate // 2)
             self._lowered_at = now
+        if lost:
+            self._steady_since = now
+        elif now - self._steady_since >= REMB_RISE:
+            self._bitrate = min(REMB_BITRATE, self._bitrate * 2)
+            self._steady_since = now
         return self._bitrate
 
     def compound(self, now: float, ask: int | None) -> bytes:

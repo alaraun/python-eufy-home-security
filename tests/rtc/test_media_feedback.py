@@ -380,11 +380,24 @@ def test_lost_packets_halve_the_bandwidth_estimate_down_to_the_floor() -> None:
     bench.receiver.stats.lost += 5
     assert bench.feedback.estimate(bench.now + 0.4) == 10_000_000  # sent before it could know
     assert bench.feedback.estimate(bench.now + 9) == 10_000_000  # no loss since: it stays
+    bench.receiver.stats.lost += 1
+    assert bench.feedback.estimate(bench.now + 9.1) == 5_000_000
+    bench.receiver.stats.lost += 1
+    assert bench.feedback.estimate(bench.now + 9.7) == 2_500_000  # 0.6 s later: lowered again
     named = []
-    for second in range(10, 15):
+    for second in range(11, 14):
         bench.receiver.stats.lost += 1
         named.append(bench.feedback.estimate(bench.now + second))
-    assert named == [5_000_000, 2_500_000, 1_250_000, 1_250_000, 1_250_000]
+    assert named == [1_250_000, 1_250_000, 1_250_000]
+
+
+def test_the_bandwidth_estimate_rises_again_after_10_s_without_a_loss() -> None:
+    bench = playing()
+    lose_a_packet(bench)
+    assert bench.feedback.estimate(bench.now) == 10_000_000
+    bench.receiver.stats.lost += 1
+    named = [bench.feedback.estimate(bench.now + s) for s in (1, 10.9, 11.1, 21, 21.2, 40)]
+    assert named == [5_000_000, 5_000_000, 10_000_000, 10_000_000, 20_000_000, 20_000_000]
 
 
 def test_a_silent_ssrc_leaves_the_report_after_8_s() -> None:
