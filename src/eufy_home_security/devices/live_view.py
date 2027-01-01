@@ -193,6 +193,50 @@ def live_view(channel: int, lenses: Sequence[Lens], view: LensView) -> LiveView:
     )
 
 
+MULTI_LIVE_SETTING: Final = "support_multiple_live_stream"
+"""The property of a station model that shows several cameras in one live view (the app
+offers its multi-camera page by it)."""
+
+_APP_GRID: Final = ((3, StitchMode.MULTI_CAMERA),)
+_GRIDS: Final[Mapping[str, tuple[tuple[int, StitchMode], ...]]] = MappingProxyType(
+    {"T8N00": ((4, StitchMode.GRID_4), (9, StitchMode.GRID_9), (16, StitchMode.GRID_16))}
+)
+"""The layouts reported on a station model, by the most cameras each holds; every other
+model gets what the app sends."""
+
+
+def max_grid_cameras(product_code: str | None) -> int:
+    """How many cameras :func:`grid_view` puts in one picture of a station model."""
+    return _GRIDS.get(product_code or "", _APP_GRID)[-1][0]
+
+
+def grid_view(channels: Sequence[int], product_code: str | None) -> LiveView:
+    """One picture of the cameras on ``channels`` (the fixed lens of each) in their order,
+    which the station of model ``product_code`` composes itself; silent. Raises
+    :class:`ValueError` for no camera, one named twice, or more than
+    :func:`max_grid_cameras`."""
+    layouts = _GRIDS.get(product_code or "", _APP_GRID)
+    stitch = next((mode for size, mode in layouts if len(channels) <= size), None)
+    if not channels or stitch is None:
+        raise ValueError(f"a live grid of this station shows 1 to {layouts[-1][0]} cameras")
+    if len(set(channels)) != len(channels):
+        raise ValueError("a live grid shows each camera once")
+    return LiveView(
+        view=LensView.MAIN,
+        stitch_mode=stitch,
+        chn_list=tuple(
+            MappingProxyType(
+                {"cameraType": 0, "chn": channel, "index": index, "sensor": int(CameraId.FIXED)}
+            )
+            for index, channel in enumerate(channels)
+        ),
+        audio_chn=-1,
+        station_video_type=int(CameraId.FIXED),
+        pip_cord=None,
+        view_mode=None,
+    )
+
+
 def multi_live_view_mode(view: LiveView) -> ViewMode:
     """The view mode of ``view`` in a multi-live open: a picture-in-picture view's by its
     ``station_video_type``, one lens by the lens at index 0 (the fixed one: SINGLE_MAIN),

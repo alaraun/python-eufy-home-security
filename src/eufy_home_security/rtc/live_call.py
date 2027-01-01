@@ -103,7 +103,8 @@ class LiveCommand:
     and its header byte 0x0e (``flag``). A ``numbered`` command takes the signaling
     client's next stream number there (:func:`next_stream_number`; the opener fills
     ``flag`` as it sends the open). ``trailer_channel``, of an open: the channel the
-    trailers of its frames name; None: the open's header channel."""
+    trailers of its frames name; None: the open's header channel. ``channel``: the header
+    channel of a command that names another than the view's; None: the view's."""
 
     frame_type: int
     body: bytes
@@ -111,6 +112,7 @@ class LiveCommand:
     flag: int = 0
     numbered: bool = False
     trailer_channel: int | None = None
+    channel: int | None = None
 
 
 STREAM_NUMBER_FIRST: Final = 10
@@ -275,7 +277,11 @@ async def start_live(
 
     async def send(command: LiveCommand, sender: CommandSender, timeout: float) -> None:
         await sender.request(
-            command.frame_type, command.body, channel=channel, timeout=timeout, flag=command.flag
+            command.frame_type,
+            command.body,
+            channel=channel if command.channel is None else command.channel,
+            timeout=timeout,
+            flag=command.flag,
         )
 
     def numbered() -> LiveCommand:
