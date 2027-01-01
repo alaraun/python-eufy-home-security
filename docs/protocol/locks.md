@@ -339,6 +339,8 @@ acknowledgement alone never counts. In order:
    command began and shows that state. Otherwise the timeout is raised. A read that fails
    or runs out of the remaining time raises the timeout, not the read's error. The read
    also takes a newer copy as the lock's reading when it does not confirm the command.
+   A copy that only repeats the value the lock's reading already has from the device list is
+   no news, whatever its date, and confirms nothing.
 
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost

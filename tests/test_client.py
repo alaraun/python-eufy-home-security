@@ -8085,7 +8085,7 @@ async def test_a_closed_client_reads_no_device_list_after_a_lock_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Closing the client while a lock command waits does not start a device-list read."""
-    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 2.0)
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.5)
     sn = "T8530P2000000001"
     battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
     unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
@@ -8139,3 +8139,93 @@ async def test_a_change_made_while_a_close_saves_writes_nothing_later() -> None:
         gate.set()
         await close
     assert not eufy.cache.cancel_scheduled_save()
+
+
+@pytest.mark.parametrize(
+    ("code", "age"),
+    [pytest.param("4", 60.0, id="old-copy"), pytest.param("5", 0.0, id="another-state")],
+)
+async def test_a_copy_that_does_not_show_the_asked_state_since_the_command_keeps_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, code: str, age: float
+) -> None:
+    """The one read after the timeout runs without a login, and neither a copy from before
+    the command nor one of another state confirms it."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.2)
+    # The hold of the move ends with the wait, as at the real value.
+    monkeypatch.setattr("eufy_home_security.lock_commands.control.LOCK_CONFIRM_TIMEOUT", 0.2)
+    sn = "T8530P2000000001"
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    fake, cloud, device = await _silent_lock(sn, state_code=3, params=[unlocked])
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            logins: list[bool] = []
+            original = eufy._refresh_cloud_state
+
+            async def read(*, login: bool = True) -> int:
+                logins.append(login)
+                copy_at = time.time() - age
+                device["params"] = [
+                    {"param_type": 6000, "param_value": code, "update_time": copy_at}
+                ]
+                return await original(login=login)
+
+            monkeypatch.setattr(eufy, "_refresh_cloud_state", read)
+            try:
+                with pytest.raises(DeviceTimeoutError, match="locked state"):
+                    await eufy.async_lock(sn, timeout=8)
+                assert logins == [False]
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert reading.raw == code  # the copy was taken as the lock's reading
+                monkeypatch.setattr(eufy, "_extra_fetch_allowed", lambda: False)
+                with pytest.raises(DeviceTimeoutError, match="locked state"):
+                    await eufy.async_lock(sn, timeout=8)
+                assert logins == [False]
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_cancel_or_the_callers_timeout_ends_the_read_after_a_lock_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.2)
+    sn = "T8530P2000000001"
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    fake, cloud, _device = await _silent_lock(sn, state_code=3, params=[unlocked])
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            asked = asyncio.Event()
+
+            async def hangs(*, login: bool = True) -> int:
+                asked.set()
+                await asyncio.Event().wait()
+                return 0
+
+            monkeypatch.setattr(eufy, "_refresh_cloud_state", hangs)
+            try:
+                async with asyncio.timeout(5):
+                    with pytest.raises(DeviceTimeoutError, match="locked state"):
+                        await eufy.async_lock(sn, timeout=1)
+                    assert asked.is_set()
+                    asked.clear()
+                    command = asyncio.create_task(eufy.async_lock(sn, timeout=8))
+                    await asked.wait()
+                    command.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await command
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
