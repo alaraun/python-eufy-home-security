@@ -181,7 +181,7 @@ class LockStates:
         self._unsettled: set[str] = set()
         """Locks whose reading may not be their last state: a push that may be older than the
         lock's last report, or any report from before an unconfirmed command
-        (:meth:`unconfirmed`)."""
+        (:meth:`unconfirmed`) or a movement (:meth:`on_moving`)."""
         self._unsettled_log = LogThrottle()
         self._watchers: dict[str, list[Callable[[LockReading], None]]] = {}
         self._sent: dict[str, _Sent] = {}
@@ -258,9 +258,9 @@ class LockStates:
     def unsettled(self, device_sn: str) -> bool:
         """Whether the lock's last report taken may not be its last state: a push of another
         state than the report before it, dated no later (the order of the two is unknown),
-        which does not end a command's wait either, or a report from before a command for
-        another state that ended unconfirmed (:meth:`unconfirmed`). The next report taken
-        settles it."""
+        which does not end a command's wait either, a report from before a command for
+        another state that ended unconfirmed (:meth:`unconfirmed`), or one from before the
+        lock said that it moves (:meth:`on_moving`). The next report taken settles it."""
         return device_sn in self._unsettled
 
     def serves(self, device_sn: str) -> bool:
@@ -486,10 +486,13 @@ class LockStates:
             )
         return True
 
-    def on_report(self, device_sn: str, state_code: int, *, broker: bool = False) -> None:
+    def on_report(
+        self, device_sn: str, state_code: int, *, broker: bool = False, confirms: bool = True
+    ) -> None:
         """Take the lock's own status report (a lock-state code; ``broker``: it came over the
         MQTT broker), news from now; its code becomes the lock's last value, so a later
-        parameter report of another value is news."""
+        parameter report of another value is news. ``confirms`` False: it is not about the
+        command that waits for the lock, whose wait goes on."""
         now = self._now_ms()
         self._push_ms[device_sn] = now
         self._dated(device_sn, _Report(now, state_of_code(state_code), LockStateSource.LOCK))
@@ -503,7 +506,13 @@ class LockStates:
                 raw=str(state_code),
                 observed_at=now / 1000,
             ),
+            early=not confirms,
         )
+
+    def on_moving(self, device_sn: str) -> None:
+        """The lock reported that it moves or calibrates, in a message that gives no reading:
+        its last report is in doubt (:meth:`unsettled`) until the next."""
+        self._unsettled.add(device_sn)
 
     def on_battery(self, device_sn: str, level: int) -> None:
         """Take the battery level of the lock's own status report (0: it named none). A

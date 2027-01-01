@@ -694,7 +694,7 @@ class StationSession:
         every standalone-device recipe shares type 1700, so two in flight would each be
         able to complete or fail on the other's receipt."""
         self._bus = EventBus()
-        self._notify_listeners: list[Callable[[Mapping[str, Any], FrameCipher], None]] = []
+        self._notify_listeners: list[Callable[[Mapping[str, Any], FrameCipher, int], None]] = []
         self._alarm_listeners: list[Callable[[AlarmFrame], None]] = []
         self._alarming = False
         """Whether the last alarm-tone frame started the alarm (see :meth:`_handle_alarm`)."""
@@ -1177,6 +1177,14 @@ class StationSession:
         An :attr:`~..models.FrameCipher.ECB` notify is forgeable by anyone on the LAN:
         use it for display state only. A failing callback is logged, never raised.
         """
+        return self.add_channel_notify_listener(lambda obj, cipher, _channel: callback(obj, cipher))
+
+    def add_channel_notify_listener(
+        self, callback: Callable[[Mapping[str, Any], FrameCipher, int], None]
+    ) -> Unsubscribe:
+        """:meth:`add_notify_listener` for a notify whose JSON names no device:
+        ``callback(obj, cipher, channel)`` also gets the channel its frame names (subheader
+        byte 2)."""
         self._notify_listeners.append(callback)
 
         def unsubscribe() -> None:
@@ -4205,7 +4213,7 @@ class StationSession:
             cipher = FrameCipher(tag)
             for listener in list(self._notify_listeners):
                 try:
-                    listener(obj, cipher)
+                    listener(obj, cipher, inbound.frame.subheader[2])
                 except Exception:
                     _LOGGER.exception("%s: notify listener failed", self._log_name)
             session_ecb = self._keys.session_ecb_frame(inbound.frame)

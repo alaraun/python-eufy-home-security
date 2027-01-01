@@ -15,6 +15,9 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
    returns the asked state where the last report from before still stands
    (:meth:`~.locks.LockStates.stands`), else raises :class:`DeviceTimeoutError`.
 
+A lock of the 1961 forms reports its state in a notify of its own (1955), after a command and
+when it was moved otherwise (:meth:`StationLockControl.on_status_notify`).
+
 A command is sent whatever the lock's reading says, which can be old.
 
 A lock's sequence report (1916) stores its number (for a 1961 lock: the shared counter, for a
@@ -33,10 +36,10 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from .._logging import redact_serial
+from .._logging import LogThrottle, redact_serial
 from ..cloud.const import LOCK_KEY_ECC
 from ..devices.lock_routes import LockForm, lock_route
-from ..devices.locks import LockReading, LockState
+from ..devices.locks import CODE_STATES, LockReading, LockState
 from ..exceptions import (
     CommandRejectedError,
     CommunicationError,
@@ -44,6 +47,7 @@ from ..exceptions import (
     DeviceTimeoutError,
     LockNotMovedError,
     LockReplyMismatchError,
+    ProtocolError,
     UnsupportedError,
 )
 from ..lock_commands import anker, ble, cm2
@@ -97,6 +101,14 @@ _COMMANDS: Final[Mapping[LockForm, int]] = {
     LockForm.P2P_1911: ble.COMMAND_1911,
 }
 """The command each form is sent as."""
+_STATUS_1955_FORMS: Final = frozenset({LockForm.P2P_1961, LockForm.P2P_1961_PLAIN})
+"""The forms whose lock reports its state in a 1955 notify."""
+_MOVING_STATES: Final = frozenset({LockState.CALIBRATING, LockState.UNLOCKING, LockState.LOCKING})
+"""States a 1955 report gives no reading of: the eufy app waits for the one they end in."""
+_OTHER_TRIGGERS: Final = frozenset(
+    {anker.TRIGGER_MANUAL, anker.TRIGGER_QUERY, anker.TRIGGER_UNREADABLE}
+)
+"""Triggers of a 1955 report that is about no command, or not known to be."""
 
 
 class LockCloud(LockAccount, Protocol):
@@ -156,6 +168,8 @@ class _Pending:
     """The station refused the last send for its sequence number (-151)."""
     sent_out: bool = False
     """The command's frame went out; the station's result may still be pending."""
+    reported: bool = False
+    """A 1955 status report came since the frame went out."""
     going_out: Callable[[], None] = _nothing
     """Called right before the command's first frame goes out: starts the wait for the state."""
     unwatch: Callable[[], None] = _nothing
@@ -215,6 +229,7 @@ class StationLockControl:
         self._shared = SharedSequence()
         self._busy: set[str] = set()
         self._pending: dict[str, _Pending] = {}
+        self._status_log = LogThrottle()
 
     # ── routing ─────────────────────────────────────────────────────────────
 
@@ -388,6 +403,62 @@ class StationLockControl:
                 )
             return
         self._locks.on_report(serial, report.state_code)
+
+    def on_status_notify(self, obj: Mapping[str, Any], _cipher: FrameCipher, channel: int) -> None:
+        """Take a 1955 status report of a 1961 lock, from a notify whose frame names
+        ``channel``, as the eufy app does: the first one after a command went out is not about
+        it when its trigger is a turn by hand or a query (or cannot be read), and one of a
+        lock still moving or calibrating gives no state. One that cannot be read, or names no
+        such lock, is dropped."""
+        if json_int(obj.get("cmd")) != anker.STATUS_1955:
+            return
+        device = self._status_device(channel)
+        if device is None:
+            self._drop_status(
+                self._station.serial, f"channel {channel} names no lock that sends it"
+            )
+            return
+        serial = device.device_sn
+        try:
+            report = anker.parse_status_1955(_payload(obj))
+        except ProtocolError as err:
+            self._drop_status(serial, str(err))
+            return
+        pending = self._pending.get(serial)
+        confirms = True
+        if pending is not None and pending.sent_out:
+            confirms = pending.reported or report.trigger not in _OTHER_TRIGGERS
+            pending.reported = True
+        _LOGGER.debug(
+            "%s: the lock reported state %d (trigger %s)%s",
+            redact_serial(serial),
+            report.state_code,
+            report.trigger,
+            "" if confirms else ", not about the command that waits",
+        )
+        if CODE_STATES[report.state_code] in _MOVING_STATES:
+            self._locks.on_moving(serial)
+            return
+        self._locks.on_report(serial, report.state_code, confirms=confirms)
+
+    def _status_device(self, channel: int) -> CloudDevice | None:
+        """The 1961 lock a 1955 notify on ``channel`` is about: the lock that is its own
+        station, on any channel, else the one listed on exactly that channel. None for every
+        other: it may be a lock the device list does not name, or names without its channel,
+        and would show a listed one closed while it is open."""
+        devices = self._station.devices
+        found = [
+            d
+            for d in devices
+            if d.device_sn == self._station.serial and self.form(d) in _STATUS_1955_FORMS
+        ] or [d for d in devices if d.channel == channel]
+        if len(found) != 1 or self.form(found[0]) not in _STATUS_1955_FORMS:
+            return None
+        return found[0]
+
+    def _drop_status(self, serial: str, reason: str) -> None:
+        if self._status_log.should_log(serial):
+            _LOGGER.debug("%s: dropping a lock status report: %s", redact_serial(serial), reason)
 
     # ── commands ────────────────────────────────────────────────────────────
 

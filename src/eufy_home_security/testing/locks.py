@@ -62,7 +62,8 @@ class FakeLock:
     ``answer_code`` the lock's (0 accepted; 48/49 already unlocked/locked; another refused).
     An accepted command moves the lock to the asked state, or to ``move_to`` (a lock-state
     code: 5 stops between positions), and the lock reports it unless ``report`` is False:
-    a 1940 lock in its status report, the others in a parameter dump. ``mismatch_first``
+    a 1940 lock in its status report, the others in a parameter dump, or a 1961 lock with
+    ``status_1955`` in its 1955 notify (:meth:`send_status`). ``mismatch_first``
     sends an answer to another request before the real one; ``seq_report`` answers the
     next command with a sequence report of that number while the station refuses it (-151);
     a 1940 client resends, a 1961 one fails.
@@ -98,6 +99,7 @@ class FakeLock:
     station_sn: str = ""
     admin_user_id: str = ""
     pass_error: bool = False
+    status_1955: bool = False
     ecc_key: ec.EllipticCurvePrivateKey = field(
         default_factory=lambda: ec.generate_private_key(ec.SECP256R1())
     )
@@ -163,6 +165,27 @@ class FakeLock:
         station.params.setdefault(self.channel, {})[self.state_param] = str(self.state_code)
         if self.report:
             station.send_param_dump()
+
+    def send_status(
+        self, station: FakeStation, *, trigger: int = 0, as_text: bool = False, **changes: Any
+    ) -> None:
+        """The status notify (1955) a 1961 lock sends by itself: its ``state_code`` and why it
+        sent it (``trigger`` 0 by hand, 1 a query, 2 a command). Only the frame names the
+        lock, by its channel. ``changes`` replace members of the payload (None drops one);
+        ``as_text`` sends the payload as JSON text."""
+        members: dict[str, Any] = {
+            "slBattery": "90",
+            "slDoorState": 0,
+            "slOpenDirection": 1,
+            "slState": self.state_code,
+            "trigger": trigger,
+        } | changes
+        payload = {name: value for name, value in members.items() if value is not None}
+        station.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": 1955, "payload": json.dumps(payload) if as_text else payload},
+            device_channel=self.channel,
+        )
 
     def _on_1940(self, station: FakeStation, payload: Mapping[str, Any]) -> None:
         time_field = payload["time"]
@@ -247,7 +270,10 @@ class FakeLock:
         self._result(station, anker.COMMAND_1961, code)
         if code == 0:
             self._moved(action)
-            self._report_param(station)
+            if not self.status_1955:
+                self._report_param(station)
+            elif self.report:
+                self.send_status(station, trigger=2)
 
     def _on_1911(self, station: FakeStation, payload: Mapping[str, Any]) -> None:
         key = ble.station_lock_key(self.admin_user_id, self.station_sn)
