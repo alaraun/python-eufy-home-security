@@ -2812,9 +2812,9 @@ class Station:
                 return await self._async_write_split(setting, setting._split, public, ctx)
             ctx = await self._with_write_params(setting, ctx)
             if setting.bit is not None:
-                current = await self._current_mask(setting, ctx.channel)
+                current, dumped = await self._current_mask(setting, ctx)
                 wanted = setting.mask_with(current, bool(public))
-                if wanted == current:
+                if dumped and wanted == current:
                     return CommandOutcome.APPLIED
                 return await self._async_send_write(setting, setting.encode_mask(wanted, ctx), ctx)
             return await self._async_write(setting, public, ctx)
@@ -2833,10 +2833,12 @@ class Station:
 
         The current mask is read fresh, the member's bits are changed with every other
         bit kept, and the mask is written. Per-mode action masks go through
-        :meth:`async_set_mode_action`. Raises ``UnsupportedError`` for a key that is not
-        a writable ``FLAGS`` setting, ``ValueError`` for an unknown member (both before
-        anything is sent) and :class:`CurrentValueUnknownError` (nothing sent) when the
-        current mask cannot be read.
+        :meth:`async_set_mode_action`. On a device that is its own station and whose dump
+        never carried the mask, the change starts from the last known one (the cloud's copy,
+        a notify or this library's own write) and is always sent, since that one may be old.
+        Raises ``UnsupportedError`` for a key that is not a writable ``FLAGS`` setting,
+        ``ValueError`` for an unknown member (both before anything is sent) and
+        :class:`CurrentValueUnknownError` (nothing sent) when the current mask is not known.
         """
         ctx = self._write_context(device_sn, channel)
         setting = self.setting(key, device_sn=device_sn, channel=channel)
@@ -2845,9 +2847,9 @@ class Station:
         setting.with_flag(0, flag, on=on)  # refuses an unknown member before any traffic
         async with self._merging(setting, ctx.channel):
             ctx = await self._with_write_params(setting, ctx)
-            current = await self._current_mask(setting, ctx.channel)
+            current, dumped = await self._current_mask(setting, ctx)
             wanted = setting.with_flag(current, flag, on=on)
-            if wanted != current:
+            if not dumped or wanted != current:
                 await self._async_write(setting, wanted, ctx)
         return wanted
 
@@ -2996,19 +2998,29 @@ class Station:
         )
         return dump.devices.get(ctx.channel)
 
-    async def _current_mask(self, setting: Setting, channel: int) -> int:
-        """The mask ``setting``'s parameter holds now, from a fresh read; raises
-        :class:`CurrentValueUnknownError` when the station does not report it, since a
-        mask written blind would clear the bits other settings own."""
+    async def _current_mask(self, setting: Setting, ctx: WriteContext) -> tuple[int, bool]:
+        """The mask ``setting``'s parameter holds now, and whether the device's dump carries
+        it, from a fresh read; raises :class:`CurrentValueUnknownError` when it is not known,
+        since a mask written blind would clear the bits other settings own.
+
+        A device that is its own station may never carry the parameter in a dump (a T8410's
+        detection types, 6045): there it is the last known value, as :meth:`_split_number`
+        takes it."""
         param = setting.read_param
-        current = None if param is None else await self._read_back(param, channel)
+        current, dumped = None, True
+        if param is not None:
+            if ctx.standalone and own_channel(self.device) is not None:
+                raw, dumped = await self._split_number(setting, param, ctx)
+                current = report_value(raw)
+            else:
+                current = await self._read_back(param, ctx.channel)
         if current is None or current < 0:
             raise CurrentValueUnknownError(
                 param or 0,
                 f"{setting.key}: the station does not report the current mask on channel "
-                f"{channel}; refusing to write the whole mask blind",
+                f"{ctx.channel}; refusing to write the whole mask blind",
             )
-        return current
+        return current, dumped
 
     # ── mode tables: bulk edits ──────────────────────────────────────────────
 
