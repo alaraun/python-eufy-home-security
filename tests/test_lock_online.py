@@ -5,6 +5,7 @@ device list is fetched for it."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -1239,7 +1240,10 @@ def test_a_ring_ends_the_offline_reading_of_a_video_lock_on_its_own(
         assert reading == OnlineReading(online=True, source=PUSH, observed_at=0)
         assert _sub_state(account, VIDEO_LOCK_SN) == (True, None)
         assert online == [True]
-        assert [e for e in events if isinstance(e, SecurityEvent)] == [ring]
+        delivered = (
+            ring if device_sn is not None else dataclasses.replace(ring, device_sn=VIDEO_LOCK_SN)
+        )
+        assert [e for e in events if isinstance(e, SecurityEvent)] == [delivered]
         assert sum(isinstance(e, DeviceOnlineChanged) for e in events) == 1
         assert not any(isinstance(e, LockStateChanged) for e in events)
         await asyncio.sleep(10 * MINUTE)

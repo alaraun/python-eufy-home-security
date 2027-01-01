@@ -98,6 +98,7 @@ from .exceptions import (
     CipherUnavailableError,
     CloudError,
     CommunicationError,
+    DeviceTimeoutError,
     EmptyResponseError,
     EufySecurityError,
     KeyExchangeRefusedError,
@@ -117,7 +118,7 @@ from .identity import StationClaims, is_device_serial
 from .images import PushImage, picture_content_type
 from .inclusion import Reach, StationChoice
 from .lock_commands.actions import LockAction
-from .lock_commands.control import LockControl, LockPath, refuse
+from .lock_commands.control import TARGET_STATES, LockControl, LockPath, refuse
 from .lock_online import LockOnline
 from .models import GuardMode
 from .mqtt.selection import mqtt_devices
@@ -2450,12 +2451,64 @@ class EufySecurity:
         account of the process serves raises
         :class:`~.exceptions.ServedByOtherAccountError`. An MQTT command still waiting when
         another account takes the lock over takes no more of the lock's reports and ends in
-        :class:`~.exceptions.DeviceTimeoutError`, though the lock may have moved."""
+        :class:`~.exceptions.DeviceTimeoutError`, though the lock may have moved.
+
+        On the station path, a command that times out then reads the device list once, with
+        no login and without waking the lock, if the caller's ``timeout`` still has time and
+        the client is open. The asked state is returned when that copy is dated after the
+        command began and shows it; otherwise the timeout is raised. A failed read raises
+        the timeout, not the read's error."""
         return await self._lock_command(device_sn, LockAction.LOCK, timeout)
 
     async def async_unlock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
         """Unlock ``device_sn``; as :meth:`async_lock`, confirmed by the unlocked state."""
         return await self._lock_command(device_sn, LockAction.UNLOCK, timeout)
+
+    async def _lock_state_after_timeout(
+        self,
+        device_sn: str,
+        action: LockAction,
+        began: float,
+        deadline: float | None,
+    ) -> LockState | None:
+        """The asked state from one device-list read after a station command timed out.
+
+        None when the client is closed, a further fetch is not allowed, the caller's
+        timeout has no time left, the read fails, or the copy is not dated after
+        ``began`` or does not show the asked state. A cancel is raised. The read uses
+        ``_refresh_cloud_state`` so a closed client is not opened again.
+        """
+        if self.cache.closed or not self._extra_fetch_allowed():
+            return None
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            return None
+        try:
+            if left is None:
+                await self._refresh_cloud_state(login=False)
+            else:
+                async with asyncio.timeout(left):
+                    await self._refresh_cloud_state(login=False)
+        except TimeoutError:
+            return None
+        except Exception as err:
+            _LOGGER.debug(
+                "%s: device list after a lock command failed: %s",
+                redact_serial(device_sn),
+                err,
+            )
+            return None
+        reading = self.lock_state(device_sn)
+        target = TARGET_STATES[action]
+        if (
+            reading is None
+            or reading.source is not LockStateSource.CLOUD
+            or reading.state is not target
+            or reading.observed_at is None
+            or reading.observed_at <= began
+        ):
+            return None
+        return target
 
     async def _lock_command(
         self, device_sn: str, action: LockAction, timeout: float | None
@@ -2479,9 +2532,17 @@ class EufySecurity:
             )
         if station is None:  # an unserved lock's control names no station path
             refuse(control, device_sn)
-        if action is LockAction.LOCK:
-            return await station.async_lock(device_sn, timeout=timeout)
-        return await station.async_unlock(device_sn, timeout=timeout)
+        began = time.time()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            if action is LockAction.LOCK:
+                return await station.async_lock(device_sn, timeout=timeout)
+            return await station.async_unlock(device_sn, timeout=timeout)
+        except DeviceTimeoutError:
+            confirmed = await self._lock_state_after_timeout(device_sn, action, began, deadline)
+            if confirmed is None:
+                raise
+            return confirmed
 
     def station_for(self, device_sn: str) -> Station | None:
         """The built station whose serial is ``device_sn`` (a HomeBase, a standalone
@@ -2965,18 +3026,21 @@ class EufySecurity:
 
     def _push_device(self, event: SecurityEvent) -> SecurityEvent:
         """``event`` with its station serial as the device when it names no device and the
-        station is a listed standalone camera (its own station), as the eufy app reads
-        such a camera's pushes; else ``event`` unchanged."""
+        station is a listed standalone camera or lock (its own station); else ``event``
+        unchanged. The eufy app reads a camera's pushes this way. Reading a lock's push
+        the same way is this library's own rule."""
         if event.device_sn is not None or event.station_sn is None:
             return event
         listed = self.listed_devices.get(event.station_sn)
         if listed is None or not listed.is_standalone:
             return event
         model = listed.model
-        if model is None or model.kind is not DeviceKind.CAMERA:
+        if model is None or model.kind not in (DeviceKind.CAMERA, DeviceKind.LOCK):
             return event
         _LOGGER.debug(
-            "push names no device: read as standalone camera %s", redact_serial(event.station_sn)
+            "push names no device: read as standalone %s %s",
+            model.kind,
+            redact_serial(event.station_sn),
         )
         return replace(event, device_sn=event.station_sn)
 

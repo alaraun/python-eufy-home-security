@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import json
@@ -136,6 +137,7 @@ from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.push.decode import decode_push
 from eufy_home_security.rtc._tasks import cancel_and_wait
 from eufy_home_security.station import Station
+from eufy_home_security.station import lock_control as lock_control_module
 from eufy_home_security.storage import (
     CACHE_SECTIONS,
     CACHE_VERSION,
@@ -7885,6 +7887,236 @@ async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> No
                     await command
             finally:
                 await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_newer_device_list_copy_confirms_a_lock_command_that_got_no_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lock that accepts a command and reports nothing: one device-list read after the
+    timeout, dated after the command began, confirms the asked state."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    sn = "T8530P2000000001"
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "member_user_id": SYNTHETIC.account_id,
+        "short_user_id": "0001",
+    }
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    device = standalone_device(sn, params=[battery, unlocked], member=member)
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {1101: "80"}})
+    fake.locks[0] = FakeLock(serial=sn, channel=0, state_param=6000, report=False, state_code=3)
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={sn: fake.account_id},
+        cipher_keys={sn: fake.ecc_private_key_hex},
+    )
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            try:
+                command = asyncio.create_task(eufy.async_lock(sn, timeout=8))
+                async with asyncio.timeout(2):
+                    while (reading := eufy.lock_state(sn)) is None or (
+                        reading.state is not LockState.LOCKING
+                    ):
+                        await asyncio.sleep(0.01)
+                device["params"] = [
+                    battery,
+                    {"param_type": 6000, "param_value": "4", "update_time": time.time()},
+                ]
+                assert await command is LockState.LOCKED
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert reading.state is LockState.LOCKED
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_standalone_lock_push_without_a_device_updates_the_lock(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A lock push that names its station and no device is about that lock on its own."""
+    sn = "T8520P2000000001"
+    device = standalone_device(
+        sn,
+        params=[{"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}],
+        member={
+            "admin_user_id": SYNTHETIC.account_id,
+            "member_type": 2,
+            "member_user_id": SYNTHETIC.account_id,
+            "short_user_id": "0001",
+        },
+    )
+    inner = {
+        "msg_type": 1,
+        "event_type": 262,
+        "event_time": int(time.time() * 1000),
+        "station_sn": sn,
+    }
+    message = {
+        "app_tab": "eufy_security",
+        "station_sn": sn,
+        "device_sn": "",
+        "payload": json.dumps(inner),
+    }
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device], owner_ids={sn: SYNTHETIC.account_id}))
+        await eufy.async_discover()
+        await eufy.async_start(p2p=False)
+        with caplog.at_level(logging.DEBUG, logger=client_module.__name__):
+            eufy._on_push(decode_push(message))
+        reading = eufy.lock_state(sn)
+        await eufy.async_close()
+    assert reading is not None
+    assert reading.state is LockState.LOCKED
+    assert any("read as standalone" in r.getMessage() for r in caplog.records)
+
+
+async def _silent_lock(
+    sn: str, *, state_code: int, params: list[dict[str, Any]]
+) -> tuple[FakeStation, FakeCloud, dict[str, Any]]:
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "member_user_id": SYNTHETIC.account_id,
+        "short_user_id": "0001",
+    }
+    device = standalone_device(sn, params=params, member=member)
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {1101: "80"}})
+    fake.locks[0] = FakeLock(
+        serial=sn, channel=0, state_param=6000, report=False, state_code=state_code
+    )
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={sn: fake.account_id},
+        cipher_keys={sn: fake.ecc_private_key_hex},
+    )
+    return fake, cloud, device
+
+
+async def test_an_old_cloud_copy_does_not_fail_a_lock_command_the_last_report_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Locked by hand, then a lock command while the cloud still has the earlier unlock.
+    The lock accepts and says nothing. The call returns locked, as it does without a read."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    sn = "T8530P2000000001"
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    fake, cloud, _device = await _silent_lock(sn, state_code=4, params=[battery, unlocked])
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            try:
+                eufy._on_push(
+                    decode_push(
+                        {
+                            "app_tab": "eufy_security",
+                            "station_sn": sn,
+                            "device_sn": sn,
+                            "payload": json.dumps(
+                                {
+                                    "event_type": 262,
+                                    "event_time": int(time.time() * 1000),
+                                    "device_sn": sn,
+                                }
+                            ),
+                        }
+                    )
+                )
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert reading.state is LockState.LOCKED
+                assert await eufy.async_lock(sn, timeout=8) is LockState.LOCKED
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert reading.state is LockState.LOCKED
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_failed_device_list_read_keeps_a_lock_command_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read that raises after the command timed out does not replace the timeout."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    sn = "T8530P2000000001"
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    fake, cloud, _device = await _silent_lock(sn, state_code=3, params=[battery, unlocked])
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+
+            async def boom(*, login: bool = True) -> int:
+                raise ValueError("device list failed")
+
+            monkeypatch.setattr(eufy, "_refresh_cloud_state", boom)
+            try:
+                with pytest.raises(DeviceTimeoutError, match="locked state"):
+                    await eufy.async_lock(sn, timeout=8)
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+async def test_a_closed_client_reads_no_device_list_after_a_lock_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the client while a lock command waits does not start a device-list read."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 2.0)
+    sn = "T8530P2000000001"
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    unlocked = {"param_type": 6000, "param_value": "3", "update_time": 1600000000.0}
+    fake, cloud, _device = await _silent_lock(sn, state_code=3, params=[battery, unlocked])
+    await fake.start()
+    reads = 0
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            original = eufy._refresh_cloud_state
+
+            async def counted(*, login: bool = True) -> int:
+                nonlocal reads
+                reads += 1
+                return await original(login=login)
+
+            monkeypatch.setattr(eufy, "_refresh_cloud_state", counted)
+            command = asyncio.create_task(eufy.async_lock(sn, timeout=8))
+            async with asyncio.timeout(2):
+                while (reading := eufy.lock_state(sn)) is None or (
+                    reading.state is not LockState.LOCKING
+                ):
+                    await asyncio.sleep(0.01)
+            await eufy.async_close()
+            with contextlib.suppress(Exception):
+                await command
+            assert reads == 0
+            assert eufy.cache.closed
     finally:
         fake.stop()
 
