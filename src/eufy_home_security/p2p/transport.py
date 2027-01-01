@@ -46,7 +46,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import cast
 
@@ -142,7 +142,7 @@ class Wake:
     device session key (:meth:`~..cloud.api.EufyCloudApi.async_get_dsk_key`)."""
 
     servers: tuple[str, ...]
-    dsk: str
+    dsk: str = field(repr=False)
 
 
 def _local_ip_towards(host: str) -> str:

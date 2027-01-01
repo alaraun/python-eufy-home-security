@@ -19,6 +19,16 @@ uv run prek run --all-files     # everything the hooks run
 `-n auto` runs the tests on parallel workers (pytest-xdist, work-stealing). Leave it
 out for a single test, `--pdb`, or the live tests.
 
+A test that runs longer than 30 s fails; one marked `needs_node` (it runs a generator) gets
+180 s unless it sets its own limit. CI splits the tests of each Python version over three
+jobs with 12 workers each, as most tests wait rather than compute: `TEST_SHARD=0/3 uv run
+pytest -n 12` runs the first job's share. The checks `test (3.13)` and `test (3.14)` pass
+when every one of those jobs passed. CI measures no coverage; `uv run pytest -n auto --cov`
+does.
+
+Every test runs with a short `PARAM_SETTLE` (the wait for a late parameter block, 1 s in the
+library); a test of that wait is marked `real_param_settle` or sets its own.
+
 `ruff check` fails a function whose McCabe complexity exceeds 20 (C901); split it
 rather than add a `# noqa: C901`. The existing `# noqa: C901` marks are functions
 still to split.
@@ -89,7 +99,11 @@ git. Releases: release-please opens a release PR from the conventional commits;
 merging it tags `vX.Y.Z` (a maintainer-pushed `v*` tag that matches the project
 version releases the same way), and `.github/workflows/release.yml` builds once, runs
 `check_dist.py` on that build and publishes exactly those files to PyPI by trusted
-publishing (`pypi` environment, no token), with PEP 740 attestations. After every
+publishing (`pypi` environment, no token), with PEP 740 attestations, once every job of
+`ci.yml` has passed on the released commit. If one fails, the tag and the GitHub release
+exist and PyPI has nothing: after a flaky test use *Re-run failed jobs* on the release run
+(within 30 days), not *Re-run all jobs*, which finds no new release and publishes nothing;
+fix a real fault on `main` and release the next version. After every
 release-please run its `credits` job (`scripts/release_credits.py`) adds
 `, by @login in #N` to each outside author's changelog line in the release PR and lists
 first-time contributors under `### New contributors`; work carried into a maintainer's

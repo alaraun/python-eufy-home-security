@@ -239,10 +239,9 @@ async def test_a_reopen_waits_for_the_stops_receipt(station: FakeStation, short_
 
 
 async def test_any_command_after_a_stop_waits_for_its_receipt(
-    station: FakeStation, short_live: None, monkeypatch: pytest.MonkeyPatch
+    station: FakeStation, short_live: None
 ) -> None:
     """The stop holds the session's next command of any kind, not only an open."""
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     station.stop_receipt_delay = 0.8
     session = _session(station)
     try:
@@ -283,7 +282,6 @@ async def test_a_stop_without_a_receipt_holds_the_next_command_only_so_long(
             again = await session.async_open_live(channel=0)
             assert (await anext(again)).is_keyframe
         assert time.monotonic() - stopped >= 0.25
-        monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session"):
             await session.async_get_params()
@@ -296,10 +294,9 @@ async def test_a_stop_without_a_receipt_holds_the_next_command_only_so_long(
 
 
 async def test_a_lost_link_drops_the_wait_for_the_stops_receipt(
-    station: FakeStation, short_live: None, monkeypatch: pytest.MonkeyPatch
+    station: FakeStation, short_live: None
 ) -> None:
     """A stop whose link is lost before its receipt holds nothing on the next link."""
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     station.stop_receipt_delay = None
     session = _session(station)
     try:
@@ -334,7 +331,6 @@ async def test_a_lost_link_releases_a_command_waiting_for_the_stops_receipt(
 ) -> None:
     """A command already waiting for the stop's receipt when the link drops goes on at
     the loss, not at the end of ``MEDIA_STOP_RECEIPT_WAIT``."""
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 6.0)
     station.stop_receipt_delay = None
     session = _session(station)
@@ -358,7 +354,6 @@ async def test_a_stop_whose_send_failed_holds_nothing(
 ) -> None:
     """A stop that did not go out has no receipt to wait for: the next command goes out
     at once."""
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 3.0)
     session = _session(station)
     try:
@@ -389,7 +384,6 @@ async def test_device_ping_answers_go_out_while_a_stop_waits_for_its_receipt(
     """Answers to the device's 1152 pings are not commands: they go out while the stop's
     receipt is still due."""
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 6.0)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     station.stop_receipt_delay = None
     station.device_ping_every = 0.1
     station.device_ping_close_after = 1000
@@ -414,7 +408,6 @@ async def test_a_stop_without_a_receipt_is_logged_at_info_once_per_session(
     """The first stop of a session that gets no receipt within the wait is logged at INFO
     (the next command waited the whole wait); later ones at DEBUG only."""
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 0.2)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     station.stop_receipt_delay = None
     session = _session(station)
     logger = "eufy_home_security.p2p.session"
@@ -454,7 +447,6 @@ async def test_on_an_rsa_session_a_stop_given_up_leaves_the_next_result_to_the_n
     """A stop whose result did not come within the wait no longer awaits one: the next
     stop's prompt result answers that stop, and the command after it goes out at once."""
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 0.3)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     session = _rsa_session(station)
     try:
         await _stopped_live(session, station)  # its result never comes
@@ -481,7 +473,6 @@ async def test_on_an_rsa_session_only_the_stops_own_result_answers_it(
     stop's frame type, still awaiting it, does not answer the stop; the stop's own
     result then does."""
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 6.0)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)
     session = _rsa_session(station)
     try:
         await session.async_start()

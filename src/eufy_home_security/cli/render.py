@@ -11,7 +11,7 @@ from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Never, assert_never, cast
+from typing import TYPE_CHECKING, Any, Final, Never, assert_never, cast
 
 from .._logging import redact, redact_serial
 from ..devices.capabilities import profile_for_serial
@@ -28,6 +28,7 @@ from ..events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceListFetched,
     DeviceOnlineChanged,
     DevicesChanged,
     Event,
@@ -50,6 +51,7 @@ from ..events import (
     StorageChanged,
     ZoomChanged,
 )
+from ..exceptions import _PasswordUnsentError
 from ..models import STATION_CHANNEL, GuardMode, ValueSource
 from ..network import HostSource, LanPath, PathWarning, suggest_local_ports
 from ..p2p._json import parse_json
@@ -68,6 +70,17 @@ _MAX_VALUE = 60
 # Station parameters the card does not show as profile rows: the guard mode has its
 # own line, 1072 (the cross-camera tracking camera selection) is not a readable value.
 _CARD_PARAMS = frozenset({"guard_mode", "sub_device_serials"})
+
+
+def duration(seconds: float | None) -> str:
+    """``retry_after`` for a person: "40 s", "25 min", "2.0 h", or "a while"."""
+    if seconds is None:
+        return "a while"
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 def fmt_serial(serial: str | None, show: bool) -> str:
@@ -1023,7 +1036,15 @@ def _on_serial(serial: str | None, show: bool, text: str) -> str:
     return f"{fmt_serial(serial, show)} {text}"
 
 
+REFUSED_BEFORE: Final = (
+    "eufy refused this password before, so it was not sent again: correct $EUFY_PASSWORD if it "
+    "is set, or send it once more with `eufy-security login`"
+)
+
+
 def _error_text(error: BaseException) -> str:
+    if isinstance(error, _PasswordUnsentError):
+        return f"{REFUSED_BEFORE}, after stopping this command"
     return f"{type(error).__name__}: {error}"
 
 
@@ -1226,6 +1247,12 @@ def _devices_line(event: DevicesChanged, show: bool) -> str:
 def _stations_line(event: StationsChanged, show: bool) -> str:
     changes = _serial_changes((("added", event.added), ("removed", event.removed)), show)
     return f"stations changed ({event.source or 'unknown'} list): {changes}"
+
+
+@_renders(DeviceListFetched)
+def _device_list_line(event: DeviceListFetched, _show: bool) -> str:
+    kept = f"; {', '.join(event.left_out)} as listed earlier" if event.left_out else ""
+    return f"device list fetched{kept}"
 
 
 @_renders(StationStateChanged)

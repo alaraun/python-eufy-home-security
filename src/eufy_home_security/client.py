@@ -30,7 +30,15 @@ from ._logging import Identifier, LogThrottle, Secret, redact_serial, register_s
 from .cloud import arming
 from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
-from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
+from .cloud.models import (
+    CloudDevice,
+    CloudInvite,
+    CountryTrial,
+    DeviceListScopes,
+    FirmwareUpdate,
+    LoginCaptcha,
+    PendingInvites,
+)
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.lock_routes import LockForm, lock_route
 from .devices.locks import (
@@ -65,6 +73,7 @@ from .events import (
     CloudProblem,
     ConnectionChanged,
     CredentialsRefreshed,
+    DeviceListFetched,
     DevicesChanged,
     Event,
     EventBus,
@@ -138,8 +147,15 @@ from .p2p.session import (
 )
 from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
+from .rtc._tasks import cancel_and_reap, cancel_and_wait, run_to_end
 from .rtc.config import RtcConfig, missing_inputs
-from .station import RemoteStation, Station, station_block_aliases, station_channels
+from .station import (
+    RemoteStation,
+    Station,
+    device_channels,
+    station_block_aliases,
+    station_channels,
+)
 from .station.locks import ListedLocks, LockStates, is_graded_lock, kept_battery_param
 from .storage import SessionCache, Store
 
@@ -188,6 +204,9 @@ type SkipReason = Literal[
     "bad_serial", "bad_did", "webrtc_only", "rtc_unavailable", "no_did", "orphan"
 ]
 type ServedBy = Literal["other_account", "mqtt", "remote", "none"]
+type _TakenList = tuple[int, list[CloudDevice], tuple[str, ...] | None]
+"""A device list after its order (:attr:`~.cloud.api.EufyCloudApi.device_list_order`), and the
+login scopes it leaves out (:meth:`EufySecurity._scopes_left_out`)."""
 
 _STATION_LINK_SKIPS: Final[frozenset[SkipReason]] = frozenset(
     {"bad_did", "webrtc_only", "rtc_unavailable"}
@@ -354,7 +373,8 @@ def _on_demand_stations(devices: Iterable[CloudDevice]) -> Mapping[str, float]:
     WebRTC. Blocking: package data, a worker thread only."""
     out: dict[str, float] = {}
     for device in devices:
-        if reached_on_demand(device.device_sn, device.product_code):
+        listed = (p.param_id for p in device.cloud_params) if device.is_station else ()
+        if reached_on_demand(device.device_sn, device.product_code, listed):
             webrtc = device.is_station and app_webrtc_only(route_device(device))
             window = keepalive_window(device.product_code) if webrtc else ON_DEMAND_IDLE_CLOSE
             out[device.device_sn] = window
@@ -414,19 +434,22 @@ class EufySecurity:
         """``password`` may be None once a login has cached it (see ``SessionCache``).
 
         ``country`` (ISO 3166 alpha-2, e.g. Home Assistant's ``hass.config.country``) is
-        the country the account logs in with, as the eufy app does; without it the host's
-        IP country is used (see :class:`EufyCloudApi`). eufy lists a device only to a
-        login with the country it is held under, so a sequence adds extra countries: the
-        first is the login country, each further one logs in once more on its own home
-        region and its devices join the list. ``timezone`` is the IANA zone the cloud
-        requests carry (Home Assistant's ``hass.config.time_zone``; default UTC).
+        the country the account logs in with, as the eufy app does; without it the one in
+        use stays, else the host's IP country is used (see :class:`EufyCloudApi`). eufy
+        lists a device only to a login with the country it is held under, so a sequence
+        adds extra countries: the first is the login country, each further one logs in once
+        more on its own home region and its devices join the list. ``timezone`` is the
+        IANA zone the cloud requests carry (Home Assistant's ``hass.config.time_zone``;
+        default UTC).
 
         Each country logs in on its home cloud region only (one login scope each); while
         no country is known, every region does. ``region`` pins the login country's
         scope to one cloud region (``eu``, ``us``). Each device keeps the scope that
         listed it; a scope that lists nothing is suspended until
         ``async_discover(rescan_regions=True)``, or, with ``scan_regions``, every
-        device-list refresh asks every scope (see :class:`EufyCloudApi`).
+        device-list refresh asks every scope (see :class:`EufyCloudApi`). A country that
+        eufy does not serve after a change leaves the ones before it in use
+        (:attr:`~.cloud.status.CloudStatus.countries_waiting`).
 
         ``email`` must look like an e-mail address (not empty, with an ``@``), else
         ``ValueError`` before anything is read or sent: a login with it would only
@@ -500,7 +523,8 @@ class EufySecurity:
         per end, and a change of guard mode to a disarmed mode ends an alarm.
 
         A station reached on demand (a battery device: on the eufy app's list, or a
-        camera, doorbell or lock whose bundled settings declare it a battery device,
+        camera, doorbell or lock whose bundled settings declare it a battery device, or
+        a camera or doorbell without bundled settings that shows other signs of one,
         :func:`~.devices.model_settings.reached_on_demand`) holds no session; the
         decision is taken when the station is built, and the setup probe of
         :meth:`async_station_choices` takes the same one. Its state comes from
@@ -568,6 +592,9 @@ class EufySecurity:
             raise ValueError("cloud_state_refresh must be positive")
         self._cloud_state_refresh = cloud_state_refresh
         self._cloud_state_task: asyncio.Task[None] | None = None
+        self._trial_lock = asyncio.Lock()
+        self._trial: asyncio.Task[tuple[tuple[str, ...], dict[str, CloudDevice]]] | None = None
+        """The cloud calls of a running :meth:`async_try_countries`."""
         self._station_hosts = dict(station_hosts or {})
         check_local_ports(local_ports or {})
         self._max_sessions = _session_budget(max_sessions)
@@ -634,12 +661,11 @@ class EufySecurity:
         )
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
-        self._taken: tuple[int, list[CloudDevice]] = (0, [])
-        """The newest device list a call has begun to apply, after its order
-        (:attr:`~.cloud.api.EufyCloudApi.device_list_order`)."""
+        self._taken: _TakenList = (0, [], None)
+        """The newest device list a call has begun to apply."""
         self._list_fetched = False
-        """A device list was fetched whole in this run (a discovery's, a cloud-state
-        refresh's), so the listed locks' copies are not only the cached ones."""
+        """A device list was fetched in this run (a discovery's, a cloud-state refresh's, a
+        session probe's), so the listed locks' copies are not only the cached ones."""
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -680,13 +706,22 @@ class EufySecurity:
         captcha_answer: str | None = None,
         login_id: str | None = None,
         force: bool = False,
+        scope: str | None = None,
     ) -> None:
-        """Log in (reusing a cached session unless ``force``).
+        """Log in (reusing a cached session unless ``force``). A password eufy refused before
+        for the same countries is sent again only with ``force`` or an answer; one a waiting
+        country refused also with that country's ``scope``.
 
         Raises ``LoginChallengeError`` for 2FA/captcha: call again with the answer
         (``async_new_captcha`` fetches another captcha picture without a login);
-        ``LoginVerificationError`` when the cloud refuses a code answer. After another client took over the session
-        (``SessionReplacedError``) only ``force`` logs in again — a user's decision.
+        ``LoginVerificationError`` when the cloud refuses a code answer. After another client
+        took over the session (``SessionReplacedError``) only ``force`` logs in again — a
+        user's decision.
+
+        ``force`` with ``scope``, the ``scope`` of a ``SessionRejectedError``, replaces the
+        session of that sign-in country alone; pass the same ``scope`` with an answer. A
+        ``scope`` that is none of the account's (a removed country) raises
+        ``NoCachedSessionError`` and logs in nowhere. See :meth:`EufyCloudApi.async_login`.
         """
         await self._ensure_cache_loaded()
         await self.cloud.async_login(
@@ -695,16 +730,85 @@ class EufySecurity:
             captcha_answer=captcha_answer,
             login_id=login_id,
             force=force,
+            scope=scope,
         )
         self._cloud_succeeded()
 
-    async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+    async def async_new_captcha(
+        self, *, login_id: str | None = None, scope: str | None = None
+    ) -> LoginCaptcha:
         """A new picture for the pending captcha challenge, without a login: answer it
-        with ``async_login(captcha_id=…, captcha_answer=…)``. See
+        with ``async_login(captcha_id=…, captcha_answer=…)``, with the same ``scope``, or
+        with :meth:`async_try_countries` when that asked last. See
         :meth:`EufyCloudApi.async_new_captcha`.
         """
         await self._ensure_cache_loaded()
-        return await self.cloud.async_new_captcha(login_id=login_id)
+        return await self.cloud.async_new_captcha(login_id=login_id, scope=scope)
+
+    async def async_try_countries(
+        self,
+        countries: str | Sequence[str] | None,
+        *,
+        verify_code: str | None = None,
+        captcha_id: str | None = None,
+        captcha_answer: str | None = None,
+        login_id: str | None = None,
+        login: bool = True,
+    ) -> CountryTrial:
+        """Try other login countries beside those in use, and say which devices would come
+        and go with them.
+
+        ``countries`` is what the ``country`` option would be (none: the login country in use
+        alone). Each one is asked for its whole device list, after one login when no usable
+        session of it is stored. The countries, sessions and device list in use stay as they
+        are, and no event is emitted. The new sessions are kept, so a client started with these
+        countries logs in to none of them again.
+
+        A country eufy does not serve raises :class:`CountryRefusedError`. A code or captcha
+        raises :class:`LoginChallengeError`: call again with the same ``countries`` and the
+        answer. Without an answer the open question is raised again, with no other code
+        e-mailed (``code_requested`` False). Before any login :class:`LoginLimitedError` is
+        raised while a hold-off runs or the login budget has too few left, one for the answer
+        to a question included. :class:`SessionReplacedError` while another client holds the
+        session; :class:`NoCachedSessionError` before a first device list, or when the client
+        is closed. Every other failure of the cloud is raised as well: a result is always
+        whole. Two calls run one after the other.
+
+        Without ``login`` nothing logs in, no answer is sent and no question is raised: a
+        country with no usable session, or one eufy ended, raises
+        :class:`NoCachedSessionError`, and the session is left for the next ordinary call (a
+        removed country's is dropped, as by any call).
+        """
+        await self._load_cache()
+        async with self._trial_lock:
+            if self._closed:
+                raise NoCachedSessionError("the client is closed; no country tried")
+            self._trial = asyncio.create_task(
+                self.cloud.async_try_countries(
+                    countries,
+                    verify_code=verify_code,
+                    captcha_id=captcha_id,
+                    captcha_answer=captcha_answer,
+                    login_id=login_id,
+                    login=login,
+                )
+            )
+            try:
+                codes, devices = await self._trial
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+                raise NoCachedSessionError("the client was closed") from None
+            finally:
+                self._trial = None
+        listed = {d.device_sn: d for d in self.cloud.cached_devices() if d.device_sn}
+        listed.update((sn, d) for sn, d in self.listed_devices.items() if sn)
+        return CountryTrial(
+            countries=codes,
+            added=tuple(d for sn, d in devices.items() if sn not in listed),
+            removed=tuple(d for sn, d in listed.items() if sn not in devices),
+        )
 
     @property
     def session_replaced(self) -> bool:
@@ -713,7 +817,7 @@ class EufySecurity:
 
     async def async_cloud_status(self) -> CloudStatus:
         """What a login would need and what the budget allows; never contacts the cloud."""
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         return self.cloud.cloud_status()
 
     async def async_firmware_updates(self, *, refresh: bool = False) -> list[FirmwareUpdate]:
@@ -731,6 +835,7 @@ class EufySecurity:
         the download URL and checksum the moment eufy publishes an update, for a Home
         Assistant ``update`` entity.
         """
+        await self._ensure_cache_loaded()
         devices = await self.cloud.async_get_devices(refresh=refresh)
         hubs = frozenset(d.device_sn for d in devices if d.is_station and not d.is_standalone)
         updates: list[FirmwareUpdate] = []
@@ -758,7 +863,8 @@ class EufySecurity:
         with that station's refresh ages from :meth:`async_cloud_status`.
         ``cloud_status`` holds the account-wide rest of it (login need, hold-offs,
         login budget, refresh ages, and per cloud region its session expiry, device
-        count, listing age, login ``country_code`` and whether it is suspended). Never a password, token, key, openudid, owner or
+        count, listing age, login ``country_code`` and whether it is suspended, and the
+        login countries not in use). Never a password, token, key, openudid, owner or
         user id, push credential, full serial, DID or IP. Never contacts the cloud.
         """
         status = await self.async_cloud_status()
@@ -774,6 +880,10 @@ class EufySecurity:
         cloud_status["regions"] = {
             region: {f.name: getattr(state, f.name) for f in fields(state)}
             for region, state in status.regions.items()
+        }
+        cloud_status["countries_waiting"] = {
+            code: {f.name: getattr(state, f.name) for f in fields(state)}
+            for code, state in status.countries_waiting.items()
         }
         summary["cloud_status"] = cloud_status
         return summary
@@ -845,6 +955,7 @@ class EufySecurity:
         scopes = cloud.login_scopes()
         asked = cloud.regions_with_session()
         refused = set(cloud.refused_regions())
+        suspended = set(cloud.suspended_regions())
         listed = set(cloud.regions_to_list())
         invites: list[CloudInvite] = []
         answered: list[str] = []
@@ -862,10 +973,16 @@ class EufySecurity:
             invites=tuple(invites),
             answered=tuple(answered),
             failed=tuple(errors),
-            not_asked=tuple(scope for scope in unasked if scope in listed),
+            not_asked=tuple(
+                scope
+                for scope in unasked
+                if scope in listed or not (scope in refused or scope in suspended)
+            ),
             refused=tuple(scope for scope in unasked if scope in refused),
             suspended=tuple(
-                scope for scope in unasked if scope not in listed and scope not in refused
+                scope
+                for scope in unasked
+                if scope in suspended and scope not in listed and scope not in refused
             ),
         )
         return read, list(errors.values())
@@ -893,11 +1010,13 @@ class EufySecurity:
         captcha_answer: str | None = None,
         login_id: str | None = None,
         take_over: bool = False,
+        scope: str | None = None,
     ) -> None:
         """One real login with ``password``, whatever the cache holds.
 
         The cached password is replaced only on success, and every station's key-refresh
-        latch is released. See :meth:`EufyCloudApi.async_reauthenticate`.
+        latch is released. ``scope``: the one login scope to log in to, as in
+        :meth:`async_login`. See :meth:`EufyCloudApi.async_reauthenticate`.
         """
         await self._ensure_cache_loaded()
         await self.cloud.async_reauthenticate(
@@ -907,6 +1026,7 @@ class EufySecurity:
             captcha_answer=captcha_answer,
             login_id=login_id,
             take_over=take_over,
+            scope=scope,
         )
         self._cloud_succeeded()
 
@@ -1047,6 +1167,12 @@ class EufySecurity:
         return rejected
 
     async def _ensure_cache_loaded(self) -> None:
+        """At the start of a public call: the cache loaded (:meth:`_load_cache`), and saved
+        again if the client was closed, since a call begun after the close uses it on."""
+        await self.cache.async_reopen()
+        await self._load_cache()
+
+    async def _load_cache(self) -> None:
         """Read the store before anything reads or writes the cache.
 
         Without it, a cloud call made before :meth:`async_login` would work from an
@@ -1080,37 +1206,38 @@ class EufySecurity:
         await self._ensure_cache_loaded()
         asked = time.monotonic()
         devices = await self.cloud.async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
-        fetched, order = self.cloud.device_list_source == "fetched", self.cloud.device_list_order
+        left_out, order = self._scopes_left_out(), self.cloud.device_list_order
         first = not self._discovered
         self._discovered = True
-        self._list_fetched = self._list_fetched or fetched
+        self._list_fetched = self._list_fetched or left_out is not None
         before = self.listed_devices
         self._closed = False
-        newest, scan = devices, refresh or rescan_regions
-        while (done := await self._async_build_listed(order, newest, scan=scan)) is None:
+        taken, scan = (order, devices, left_out), refresh or rescan_regions
+        while (done := await self._async_build_listed(taken, scan=scan)) is None:
             if self._closed:
                 return []
-            order, newest = self._taken
+            taken = self._taken
         candidates, built = done
         self._apply_listed(before)
-        if fetched:
-            self._apply_online(devices, asked)
+        if left_out is not None:
+            self._apply_online(devices, asked, left_out)
         self._report_stations_changed(first, built, candidates)
         await self._forget_link_paths({d.device_sn for d in candidates})
         await self._save_kept_lock_states()
         return list(self.stations.values())
 
     async def _async_build_listed(
-        self, order: int, devices: list[CloudDevice], *, scan: bool
+        self, taken: _TakenList, *, scan: bool
     ) -> tuple[list[CloudDevice], frozenset[str]] | None:
         """Apply a discovery's list to the listed devices, the claims and the stations, and
         build the new ones. Returns the list's stations and the serials built before; None,
         with the rest of the list not applied, once a newer list was taken or the client
         closed."""
+        order, devices, _ = taken
         mqtt_locks = await _mqtt_locks(devices)
         if self._overtaken(order) or self._closed:
             return None
-        self._set_listed_devices({d.device_sn: d for d in devices}, order, devices)
+        self._set_listed_devices({d.device_sn: d for d in devices}, taken)
         candidates, children, self.skipped_devices, skipped = _group(
             devices, self._rtc_skip, mqtt_locks
         )
@@ -1179,7 +1306,7 @@ class EufySecurity:
                 sub_devices=sub_devices,
                 cache=self.cache,
                 listed_settings=self._listed_settings,
-                cloud_refresh=self.async_refresh_cloud_state,
+                cloud_refresh=self._refresh_cloud_state,
                 cloud_record=partial(self._read_station_record, serial),
                 login_country=self._login_country_code,
                 lock_cloud=self.cloud,
@@ -1200,14 +1327,22 @@ class EufySecurity:
         a list is applied, with no await in between."""
         return self._taken[0] > order
 
-    def _set_listed_devices(
-        self, records: Mapping[str, CloudDevice], order: int, devices: list[CloudDevice]
-    ) -> None:
+    def _scopes_left_out(self) -> tuple[str, ...] | None:
+        """The login scopes the last device list has no new answer of; None for a list that was
+        not fetched."""
+        scopes = self.cloud.device_list_scopes
+        fetched = self.cloud.device_list_source == "fetched"
+        return scopes.left_out if fetched and scopes is not None else None
+
+    def _set_listed_devices(self, records: Mapping[str, CloudDevice], taken: _TakenList) -> None:
         """Take ``records`` as :attr:`listed_devices`: the one place a device list
-        (``devices``, of ``order``; a discovery's, a cloud-state refresh's) replaces the
-        listed records, before the built stations take theirs."""
-        self._taken = order, devices
+        (``taken``, as :attr:`_taken`; a discovery's, a cloud-state refresh's) replaces the
+        listed records, before the built stations take theirs. A fetched one is told
+        (:class:`~.events.DeviceListFetched`)."""
+        self._taken = taken
         self.listed_devices = MappingProxyType(dict(records))
+        if (left_out := taken[2]) is not None:
+            self._bus.emit(DeviceListFetched(left_out=left_out))
 
     def _apply_to_built_stations(
         self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
@@ -1244,6 +1379,7 @@ class EufySecurity:
             "idle_close": ON_DEMAND_IDLE_CLOSE if on_demand is None else on_demand,
             "expect_channels": station_channels(device, sub_devices),
             "block_aliases": station_block_aliases(device),
+            "paired_channels": device_channels(sub_devices),
             "cloud_problems_reported": True,
             "max_sessions": self._max_sessions,
             "e2e_keys": self._e2e_key_provider(serial),
@@ -1349,7 +1485,7 @@ class EufySecurity:
 
         async def provide() -> CommandIdentity:
             async with self._credentials_lock:
-                await self._ensure_cache_loaded()
+                await self._load_cache()
                 try:
                     account_id = await self.cloud.async_get_station_owner_id(station_sn)
                 except CloudError as err:
@@ -1386,6 +1522,29 @@ class EufySecurity:
         ):
             self.cache.schedule_save()
 
+    def _note_own_key(self, serial: str) -> None:
+        """Remember that a built station's session has a key of its own, and warn once when a
+        later one has none (again after one that had)."""
+        station = self.stations.get(serial)
+        if station is None:
+            return
+        session = station.session
+        if session.own_key:
+            session.own_key_lost = False
+            if self.cache.note_own_key(serial):
+                self.cache.schedule_save()
+        elif (
+            session.own_key is False and not session.own_key_lost and self.cache.had_own_key(serial)
+        ):
+            session.own_key_lost = True
+            _LOGGER.warning(
+                "%s: the connection to this station had an encryption key of its own before and "
+                "now has none: it still works, but anyone in the home network could read or "
+                "imitate it. A firmware update or a change at eufy can be the reason; check the "
+                "network for anything unusual and report this with the debug log",
+                redact_serial(serial),
+            )
+
     def _login_country_code(self) -> str | None:
         """The code of the country the account logs in with; None while unknown."""
         country = self.cloud.login_country
@@ -1394,8 +1553,15 @@ class EufySecurity:
     @property
     def device_list_source(self) -> DeviceListSource | None:
         """How the last device list was obtained (:data:`~.cloud.status.DeviceListSource`):
-        ``"fetched"`` is a whole answer of every scope in use; None before the first list."""
+        ``"fetched"`` is an answer of the cloud, of the scopes :attr:`device_list_scopes`
+        names; None before the first list."""
         return self.cloud.device_list_source
+
+    @property
+    def device_list_scopes(self) -> DeviceListScopes | None:
+        """The login scopes the last device list fetched in this run covers, and those it
+        leaves out; None before the first."""
+        return self.cloud.device_list_scopes
 
     def _report_stations_changed(
         self, first: bool, built: frozenset[str], candidates: Sequence[CloudDevice]
@@ -1534,7 +1700,7 @@ class EufySecurity:
         async def provide(*, cached_only: bool = False) -> Wake | None:
             if not servers:
                 return None
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             if dsk := cloud.cached_dsk_key(serial):
                 return Wake(servers=servers, dsk=dsk)  # no cloud call: no success either
             if cached_only:
@@ -1574,7 +1740,7 @@ class EufySecurity:
         async def fetch(
             *, refresh: bool, cipher_id: int | None, keys_optional: bool
         ) -> P2PCredentials:
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             if cipher_id is None:
                 cipher_id = cache.station_cipher_id(station_sn)
             elif cipher_id != cache.station_named_cipher_id(station_sn):
@@ -1651,7 +1817,7 @@ class EufySecurity:
         inside it becomes a ``CloudProblem``."""
 
         async def provide(key_id: int) -> str | None:
-            await self._ensure_cache_loaded()
+            await self._load_cache()
             try:
                 keys = await self.cloud.async_get_cipher_keys(station_sn, key_id)
             except (CipherUnavailableError, CipherKeyMissingError):
@@ -1994,12 +2160,13 @@ class EufySecurity:
                 serial = device.device_sn
                 self._bus.emit(DevicesChanged(station_sn=serial, firmware=(serial,)))
 
-    def _apply_online(self, devices: Iterable[CloudDevice], asked: float) -> None:
+    def _apply_online(
+        self, devices: Iterable[CloudDevice], asked: float, left_out: Collection[str]
+    ) -> None:
         """Read whether each lock of :meth:`_online_scope` is online from ``devices``, a list
-        the cloud answered whole, asked for at ``asked``. The records a refused login scope
-        keeps in it are from an earlier list and say nothing."""
-        refused = self.cloud.refused_regions()
-        listed = {d.device_sn: d for d in devices if d.region not in refused}
+        the cloud answered, asked for at ``asked``. The records of the scopes ``left_out`` of
+        it are from an earlier list and say nothing."""
+        listed = {d.device_sn: d for d in devices if d.region not in left_out}
         self._lock_online.apply(listed, asked=asked)
 
     def _online_scope(self) -> dict[str, CloudDevice]:
@@ -2453,26 +2620,45 @@ class EufySecurity:
         """Stop everything and persist the cache.
 
         Best effort: one part failing to stop is logged and does not keep the rest
-        running, and the cache is saved regardless.
+        running, and the cache is saved regardless. A cancel of the caller (an
+        ``asyncio.timeout`` around the call) does not cut it short: it is raised once
+        everything has ended.
+
+        Once it returned, this client writes nothing more to its store: the store may be
+        given to a new client or :func:`~.storage.async_forget_account`. A call still running
+        then raises :class:`~.exceptions.StorageError` where it would save, a login the cloud
+        answered included: that session is not kept. Only a public call begun after the close
+        saves again (:meth:`async_login`, :meth:`async_discover` ...), so begin none once the
+        store has another user.
         """
+        await run_to_end(self._close(), _LOGGER, "closing the client")
+
+    async def _close(self) -> None:
+        """The close, in a task of its own. A cancel reaches it only when every task is
+        cancelled (the loop ends): the part under way is then left to the next close."""
         try:
             self._closed = True
+            if self._trial is not None:
+                # Its login must not write to the store after this client's last save.
+                trial = partial(cancel_and_reap, [self._trial], _LOGGER, "the country trial")
+                await _ended("end the country trial", trial)
             self.use_mqtt(None)
             self._listed_locks.close()
             self._lock_online.clear()
             if self._cloud_state_task is not None:
                 task, self._cloud_state_task = self._cloud_state_task, None
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _ended("stop the cloud state refresh", partial(cancel_and_wait, task))
             if self._push is not None:
                 push, self._push = self._push, None
-                await _best_effort("stop the push listener", push.async_stop)
+                if not await _ended("stop the push listener", push.async_stop):
+                    self._push = push
             self._on_push_listening(False, None)
             stations = list(self.stations.values())
             self.stations.clear()
             for station in stations:
-                await _best_effort(f"close {redact_serial(station.serial)}", station.async_close)
+                what = f"close {redact_serial(station.serial)}"
+                if not await _ended(what, station.async_close):
+                    self.stations[station.serial] = station
             if self._claims is not None:
                 self._claims.release(self.cache.account)
             unsubs = list(self._unsubs)
@@ -2483,8 +2669,7 @@ class EufySecurity:
                 except Exception:
                     _LOGGER.warning("unsubscribe failed while closing", exc_info=True)
         finally:
-            if self.cache.loaded:
-                await self.cache.async_save()
+            await self.cache.async_close()
 
     async def async_probe_cloud_session(self) -> None:
         """Ask the cloud whether it still accepts this client's session; raises if not.
@@ -2492,9 +2677,8 @@ class EufySecurity:
         One authenticated device-list fetch on the cached session (its account-wide,
         house and per-house lists: :meth:`EufyCloudApi.async_fetch_devices`), for a
         consumer to run on a long interval (hours) so a kick-out or a lapsed key identity that
-        happens while nothing else talks to the cloud is noticed. Nothing is rebuilt
-        or applied: no :class:`~.events.DevicesChanged`, no station update, no wake;
-        the fetched list replaces the cached one as any refresh does.
+        happens while nothing else talks to the cloud is noticed. The list it fetched is
+        applied as by :meth:`async_refresh_cloud_state`; it wakes no station.
 
         It never falls back to the cached list. A failure is raised (and reported once
         as a :class:`~.events.CloudProblem`, as every cloud failure is):
@@ -2507,14 +2691,9 @@ class EufySecurity:
         region suspended it sends nothing.
         """
         await self._ensure_cache_loaded()
-        try:
-            await self.cloud.async_fetch_devices()
-        except CloudError as err:
-            self._cloud_failed(err, None)
-            raise
-        self._cloud_succeeded()
+        await self._apply_cloud_state(self.cloud.async_fetch_devices)
 
-    async def async_refresh_cloud_state(self) -> int:
+    async def async_refresh_cloud_state(self, *, login: bool = True) -> int:
         """Fetch the device list and apply it to each built station as :meth:`async_discover`
         does: its paired devices (:meth:`Station.update_sub_devices`: a device added, removed,
         moved or listing another firmware emits :class:`~.events.DevicesChanged`, a changed
@@ -2524,11 +2703,17 @@ class EufySecurity:
         are replaced by the fresh ones (a lock no station serves reads its state from there), a
         built station's new paired devices are added and those that left its list dropped; a
         station that appears in or leaves the list waits for the next :meth:`async_discover`.
+        A list the cloud answered emits :class:`~.events.DeviceListFetched` before any of these.
         Then a device no built station serves whose firmware changed emits
         :class:`~.events.DevicesChanged` (:meth:`_apply_listed`). Returns how many station
         values were news; wakes no station and fetches nothing without a station or such a lock
         (:meth:`_copy_locks`). When another call took a newer list meanwhile, that one is
         applied, not this call's own.
+
+        Without ``login`` it costs no login on any path, not even a renewal: a login scope
+        without a usable session, or whose session the cloud no longer accepts, is left out
+        (:attr:`device_list_scopes` names it) and its devices stay as listed last;
+        :class:`~.exceptions.NoCachedSessionError` when that leaves no scope.
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a station
         or such a lock, and once at start when a station has no cloud copy yet or no list was
@@ -2537,14 +2722,22 @@ class EufySecurity:
         cloud failure is raised here, and in that loop reported as a :class:`~.events.CloudProblem`
         and retried at the next interval.
         """
+        await self.cache.async_reopen()
+        return await self._refresh_cloud_state(login=login)
+
+    async def _refresh_cloud_state(self, *, login: bool = True) -> int:
+        """:meth:`async_refresh_cloud_state` for a call already under way (a station's): it
+        does not let a client closed meanwhile save again."""
         if not self.stations:
             # The lock gate reads the listed devices' model data: load it off the loop.
             codes = [(d.product_code, d.device_sn) for d in self.listed_devices.values()]
             await asyncio.to_thread(load_device_data, codes)
             if not self._copy_locks():
                 return 0
-        await self._ensure_cache_loaded()
-        news, _ = await self._apply_cloud_state(partial(self.cloud.async_get_devices, refresh=True))
+        await self._load_cache()
+        news, _ = await self._apply_cloud_state(
+            partial(self.cloud.async_get_devices, refresh=True, login=login)
+        )
         return news
 
     async def _read_station_record(self, serial: str) -> None:
@@ -2557,9 +2750,10 @@ class EufySecurity:
         :class:`~.exceptions.NoCachedSessionError` (nothing sent) without a usable session, and
         :class:`~.exceptions.CommunicationError` when the answer lacks the station.
         """
-        await self._ensure_cache_loaded()
+        await self._load_cache()
         cloud = self.cloud
-        without = set(cloud.regions_to_list()) - set(cloud.regions_with_session())
+        needed = {*cloud.regions_to_list(), cloud.device_region(serial)}
+        without = needed - set(cloud.regions_with_session())
         if without and not cloud.session_replaced:
             raise NoCachedSessionError(
                 f"no usable cloud session for {', '.join(sorted(without))}; not logging in"
@@ -2576,22 +2770,23 @@ class EufySecurity:
     ) -> tuple[int, frozenset[str]]:
         """Apply the device list ``fetch`` returns as :meth:`async_refresh_cloud_state` says.
         Returns how many station values were news, and the built stations whose record the
-        cloud answered just now: none for a list that is a cached one, and without the ones a
-        scope the cloud refuses listed earlier."""
+        cloud answered just now: none for a list that is a cached one, and without those of a
+        scope the list leaves out."""
         asked = time.monotonic()
         try:
             devices = await fetch()
         except CloudError as err:
             self._cloud_failed(err, None)
             raise
-        whole, order = self.cloud.device_list_source == "fetched", self.cloud.device_list_order
-        answered = devices
+        left_out = self._scopes_left_out()
+        answered, taken = devices, (self.cloud.device_list_order, devices, left_out)
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
-        while self._overtaken(order):
-            order, devices = self._taken
+        while self._overtaken(taken[0]):
+            taken = self._taken
+            devices = taken[1]
             await asyncio.to_thread(_load_settings, devices)
-        self._list_fetched = self._list_fetched or whole
+        self._list_fetched = self._list_fetched or left_out is not None
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
         fetched = {d.device_sn for d in devices}
@@ -2605,20 +2800,19 @@ class EufySecurity:
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
         records = {**kept, **fresh, **paired}
-        self._set_listed_devices(records, order, devices)  # before any DevicesChanged
+        self._set_listed_devices(records, taken)  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
-        refused = self.cloud.refused_regions()
         current = frozenset(
             d.device_sn
             for d in devices
-            if whole
-            and d.region not in refused
+            if left_out is not None
+            and d.region not in left_out
             and (station := self.stations.get(d.device_sn)) is not None
             and station.device is d
         )
         self._apply_listed(listed)  # after the stations' DevicesChanged
-        if whole:
-            self._apply_online(answered, asked)
+        if left_out is not None:
+            self._apply_online(answered, asked, left_out)
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news, current
@@ -2634,7 +2828,7 @@ class EufySecurity:
         cached without station parameters), is fetched before this returns, so a first
         ``async_update()`` finds state instead of waking the device. An on-demand station
         or such a lock whose list was not fetched and applied in this run (its state is the
-        cached one, or none; a session probe applies nothing) is fetched by the loop's first
+        cached one, or none) is fetched by the loop's first
         round at once, as the eufy app refreshes its list when it starts, beside the
         stations' start: the cached state serves meanwhile. One fetch serves both. Otherwise
         the cached snapshot serves until the first interval ends.
@@ -2693,7 +2887,10 @@ class EufySecurity:
         )
 
     async def _refresh_cloud_state_logged(self) -> bool:
-        """Refresh the cloud state; whether the cloud answered the device list."""
+        """Refresh the cloud state; whether the cloud answered the device list. Nothing is
+        asked once the client is closed (a start that was under way goes on)."""
+        if self.cache.closed:
+            return False
         try:
             await self.async_refresh_cloud_state()
         except EufySecurityError as err:
@@ -2729,6 +2926,7 @@ class EufySecurity:
     def _on_station_event(self, event: Event) -> None:
         if isinstance(event, ConnectionChanged) and event.connected:
             self._note_link_path(event.station_sn)
+            self._note_own_key(event.station_sn)
         if isinstance(event, SecurityEvent):
             self._deliver(event)
             return
@@ -2825,6 +3023,9 @@ class EufySecurity:
                     active_mode=active,
                     source=admitted.source,
                     origin=GuardModeOrigin.PUSH,
+                    # SCHEDULE alone leaves the mode in force as an earlier frame set it.
+                    authenticated=admitted.authenticated
+                    and (admitted.mode is not None or mode != GuardMode.SCHEDULE),
                 )
             )
 
@@ -2833,7 +3034,9 @@ class EufySecurity:
         self._bus.emit(event)
         in_force = event.mode if event.active_mode is None else event.active_mode
         if isinstance(in_force, GuardMode) and in_force.is_disarmed:
-            alarm = self._alarms.disarmed(event.station_sn, event.source)
+            alarm = self._alarms.disarmed(
+                event.station_sn, event.source, authenticated=event.authenticated
+            )
             if alarm is not None:
                 self._emit_alarm(alarm)
 
@@ -3415,6 +3618,16 @@ async def _best_effort(what: str, stop: Callable[[], Awaitable[None]]) -> None:
         await stop()
     except Exception:
         _LOGGER.warning("could not %s", what, exc_info=True)
+
+
+async def _ended(what: str, stop: Callable[[], Awaitable[None]]) -> bool:
+    """:func:`_best_effort`, and whether ``stop`` ended: False when a cancel cut it short."""
+    try:
+        await _best_effort(what, stop)
+    except asyncio.CancelledError:
+        _LOGGER.debug("could not %s: cancelled", what)
+        return False
+    return True
 
 
 def _log_undisplayable(source: PushPictureSource, data: bytes) -> None:

@@ -9,7 +9,8 @@ unattended.
 The library never decides *where* that lives. It takes a :class:`Store` — anything
 with ``async_load()`` / ``async_save(data)``. Home Assistant's
 ``homeassistant.helpers.storage.Store`` already has exactly that shape and can be
-passed in directly; :class:`JsonFileStore` serves the CLI and scripts, and
+passed in directly, created with ``private=True`` (its default file is readable by every
+user of the host); :class:`JsonFileStore` serves the CLI and scripts, and
 :class:`MemoryStore` serves tests.
 """
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -27,6 +29,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
@@ -57,6 +60,8 @@ CACHE_LAYOUT_VERSION: Final = CACHE_VERSION
 #: Only push delivery state (the dedupe ring, guard-mode stamps) is saved this way:
 #: losing the last few seconds of it costs a redelivered push, not a login.
 DELIVERY_STATE_SAVE_DELAY: Final = 30.0
+#: PBKDF2 rounds of a refused password's hash: a mistyped one can be that of another service.
+HASH_ROUNDS: Final = 600_000
 
 
 class SectionPrivacy(StrEnum):
@@ -76,6 +81,7 @@ CACHE_SECTIONS: Final[Mapping[str, SectionPrivacy]] = MappingProxyType(
         "account": SectionPrivacy.REDACTED,
         "openudid": SectionPrivacy.REDACTED,
         "password": SectionPrivacy.REDACTED,
+        "refused_passwords": SectionPrivacy.REDACTED,
         "cloud": SectionPrivacy.REDACTED,
         "push": SectionPrivacy.REDACTED,
         "devices": SectionPrivacy.REDACTED,
@@ -88,9 +94,9 @@ CACHE_SECTIONS: Final[Mapping[str, SectionPrivacy]] = MappingProxyType(
 
 # What a CACHE_VERSION change keeps for the same account. Everything else is
 # re-derived at the cost of one login; these let that login happen unattended (the
-# password), within the cloud's limits (the hold-off and the login budget), and never
-# after another client took the session over (the replaced latch).
-_KEPT_ACROSS_VERSIONS = ("password", "throttle", "replaced")
+# password, not one eufy refused), within the cloud's limits (the hold-off and the login
+# budget), and never after another client took the session over (the replaced latch).
+_KEPT_ACROSS_VERSIONS = ("password", "refused_passwords", "throttle", "replaced")
 # What async_forget_account keeps: the throttle state, so removing and re-adding an
 # account cannot reset the cloud's limits (the install identity is kept separately).
 _KEPT_WHEN_FORGOTTEN = ("version", "account", "throttle")
@@ -106,6 +112,8 @@ KEPT_PARAMS_KEY: Final = "kept_params"
 _LINK_PATH = "link_path"
 # Per-station flag beside it: that link needed a punch because the LAN reply was blocked.
 _LAN_REPLY_BLOCKED = "lan_reply_blocked"
+# Per-station flag: a session of the station had a key of its own (never the key).
+_HAD_OWN_KEY = "had_own_key"
 # Per-station key of the key override (SessionCache.set_key_override).
 _KEY_OVERRIDE = "key_override"
 # ``cloud.mqtt``: each login scope's MQTT certificate and the device set it was asked for.
@@ -225,7 +233,8 @@ async def async_forget_account(store: Store, *, keep_install_identity: bool = Tr
     the account cannot reset the hold-offs or the login budget; those stamps expire by
     themselves. Keeps the install identity (``openudid`` and the extra countries'
     ``cloud.install_ids``) unless ``keep_install_identity`` is False. Never contacts the
-    cloud; call it instead of deleting the store.
+    cloud; call it instead of deleting the store, once every client on it was closed: a
+    closed one writes nothing back (:meth:`~.client.EufySecurity.async_close`).
     """
     doc = await store.async_load()
     if not doc:
@@ -243,6 +252,7 @@ class SessionCache:
     The document is namespaced so each subsystem owns its own section::
 
         {"version": 2, "account": "<email, lower-case>", "openudid": "…", "password": "…",
+         "refused_passwords": "<salt>$<hash>$…",
          "cloud": {"sessions": {"<region>": {...}}, "listed": {"<region>": {...}},
                    "mqtt": {"<region>": {"certificate": {...}, "devices": ["<serial>-<bind>", …]}}},
          "push": {...}, "replaced": {"at": <epoch s>},
@@ -256,6 +266,7 @@ class SessionCache:
                                    "dsk": {"key": "…", "expiration": <epoch s>},
                                    "link_path": "lan" | "rendezvous",
                                    "lan_reply_blocked": true,
+                                   "had_own_key": true,
                                    "presets": {"<camera serial>": [{...}, …]}}},
          "refresh_attempts": {"owner": <epoch s>},
          "throttle": {"requests": <epoch s>, "login": {"<region>": <epoch s>},
@@ -265,7 +276,7 @@ class SessionCache:
     is scoped to ``account``: loading the cache for a different account discards the
     account-scoped part, so one install can never reuse another account's session or
     keys. A document of another ``version`` keeps only the install identity, the
-    password, the throttle state and the session-replaced latch; the rest is fetched
+    passwords, the throttle state and the session-replaced latch; the rest is fetched
     again. Version 1 (one session, flat in ``cloud``) is
     migrated: its session and devices belong to the region it was logged in to.
 
@@ -279,7 +290,12 @@ class SessionCache:
         self._doc: dict[str, Any] = {}
         self._loaded = False
         self._lock = asyncio.Lock()
-        self._pending_save: asyncio.Task[None] | None = None
+        self._pending_save: asyncio.TimerHandle | None = None
+        self._saving: set[asyncio.Task[None]] = set()  # scheduled saves being written
+        self.countries_asked = ""  # those (and the region option) a refused password counts for
+        self.given_password: object = None  # the client's own, kept hashed if it is a string
+        self._closed = False
+        self._saved_last = False  # the save of the close was written
 
     @property
     def account(self) -> str:
@@ -291,10 +307,17 @@ class SessionCache:
         """Whether the stored document has been read in (by load or a first save)."""
         return self._loaded
 
+    @property
+    def closed(self) -> bool:
+        """Whether nothing is saved: closed (:meth:`async_close`) and not reopened."""
+        return self._closed
+
     async def async_load(self) -> None:
         """Load the document from the store (call once before use)."""
         self._doc = await self._read_store()
         self._loaded = True
+        if "refused_passwords" in self._doc:
+            await asyncio.to_thread(self.password_refused, self.given_password)
 
     async def _read_store(self) -> dict[str, Any]:
         """The stored document, reduced to what this account may see."""
@@ -334,41 +357,92 @@ class SessionCache:
         near-empty one (and the stored ``openudid`` is kept). The document is
         snapshotted on the loop, under the lock, so a store that writes from a
         worker thread never sees it change mid-dump. It writes whatever a
-        :meth:`schedule_save` was waiting for, so that pending save is cancelled.
+        :meth:`schedule_save` was waiting for, so that pending save is cancelled; when
+        this one fails or is cancelled, a new one is scheduled in its place.
+
+        Raises :class:`StorageError`, with nothing written, once the cache is closed.
         """
-        pending, self._pending_save = self._pending_save, None
-        if pending is not None:
-            pending.cancel()  # still sleeping: _save_later clears the handle before it writes
-        async with self._lock:
-            if not self._loaded:
-                self._doc = _merge_over(await self._read_store(), self._doc)
-                self._loaded = True
-            snapshot = copy.deepcopy(self._doc)
-            await self._store.async_save(snapshot)
+        covered = self.cancel_scheduled_save()
+        try:
+            async with self._lock:
+                if self._closed:
+                    raise StorageError("the client was closed meanwhile; nothing was saved")
+                if not self._loaded:
+                    self._doc = _merge_over(await self._read_store(), self._doc)
+                    self._loaded = True
+                await self._write()
+        except BaseException:
+            if covered:
+                self.schedule_save()
+            raise
+
+    async def _write(self) -> None:
+        snapshot = copy.deepcopy(self._doc)
+        await self._store.async_save(snapshot)
         _LOGGER.debug("session cache saved: %s", _describe(snapshot))
+
+    async def async_close(self) -> None:
+        """Save a loaded document a last time; from then on nothing is written to the store,
+        which another cache may use or :func:`async_forget_account` empty: :meth:`async_save`
+        raises and :meth:`schedule_save` does nothing, until :meth:`async_reopen`.
+
+        A save under way ends first. Closing again writes only what an earlier close failed
+        to. A close whose save fails raises its error and closes the cache all the same.
+        """
+        async with self._lock:
+            self._closed = True
+            self.cancel_scheduled_save()
+            if self._loaded and not self._saved_last:
+                await self._write()
+                self._saved_last = True
+
+    async def async_reopen(self) -> None:
+        """Save again after :meth:`async_close`: the client is used on. Does nothing while a
+        close still writes: a call begun then counts as one running at the close."""
+        if self._closed and not self._lock.locked():
+            self._closed = self._saved_last = False
 
     def schedule_save(self, delay: float = DELIVERY_STATE_SAVE_DELAY) -> None:
         """Persist the document within ``delay`` seconds, coalescing repeated calls.
 
-        For state whose loss costs little and which changes often (push delivery
-        state). Everything else saves at once with :meth:`async_save`, which also
-        writes what a pending scheduled save was waiting for. A failed write is
-        logged, not raised. Outside a running loop it does nothing: the next save
-        persists the change.
+        For state whose loss costs little (push delivery state, a session's first
+        accepted call). The earliest of several calls counts. Everything else saves at
+        once with :meth:`async_save`, which also writes what a pending scheduled save was
+        waiting for. A failed write is logged, not raised. Outside a running loop it does
+        nothing: the next save persists the change. Nor does it once the cache is closed.
         """
-        if self._pending_save is not None:
+        if self._closed:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._pending_save = loop.create_task(
-            self._save_later(delay), name="eufy-security-cache-save"
-        )
+        due = loop.time() + delay
+        if self._pending_save is not None:
+            if self._pending_save.when() <= due:
+                return
+            self.cancel_scheduled_save()
+        self._pending_save = loop.call_at(due, self._save_due, loop)
 
-    async def _save_later(self, delay: float) -> None:
-        await asyncio.sleep(delay)
+    def cancel_scheduled_save(self) -> bool:
+        """Drop the save a :meth:`schedule_save` is waiting to make; whether there was one."""
+        pending, self._pending_save = self._pending_save, None
+        if pending is None:
+            return False
+        pending.cancel()  # not due yet: _save_due clears the handle before it writes
+        return True
+
+    def _save_due(self, loop: asyncio.AbstractEventLoop) -> None:
         self._pending_save = None  # from here on the write must not be cancelled
+        # Started at once: a close in between would find neither a timer nor a held lock.
+        task = asyncio.Task(
+            self._save_scheduled(), loop=loop, name="eufy-security-cache-save", eager_start=True
+        )
+        if not task.done():
+            self._saving.add(task)
+            task.add_done_callback(self._saving.discard)
+
+    async def _save_scheduled(self) -> None:
         try:
             await self.async_save()
         except StorageError as err:
@@ -452,9 +526,26 @@ class SessionCache:
 
     def set_password(self, password: str) -> None:
         self._doc["password"] = password
+        self._doc.pop("refused_passwords", None)  # eufy accepts this one
 
     def drop_password(self) -> None:
         self._doc.pop("password", None)
+
+    def password_refused(self, password: object) -> bool:
+        """Whether ``password`` is a string eufy refused, with none accepted since. Slow for one
+        not hashed in this process yet: ask in a thread first."""
+        if not isinstance(password, str) or password in ("", self.password):
+            return False
+        held = str(self._doc.get("refused_passwords") or "")
+        return password_among(held, password, self.countries_asked)
+
+    async def async_refuse_password(self, password: str) -> None:
+        """Remember that eufy refused ``password``, by a slow salted hash."""
+        held = str(self._doc.get("refused_passwords") or "")
+        self._doc["refused_passwords"] = await asyncio.to_thread(
+            with_password, held, password, self.countries_asked
+        )
+        await asyncio.to_thread(self.password_refused, self.given_password)
 
     # ── subsystem sections ───────────────────────────────────────────────────
 
@@ -644,6 +735,17 @@ class SessionCache:
         flag = entry.pop(_LAN_REPLY_BLOCKED, None)
         path = entry.pop(_LINK_PATH, None)
         return flag is not None or path is not None
+
+    def had_own_key(self, serial: str) -> bool:
+        """Whether a session of ``serial`` once ran under a key of its own."""
+        return self.station(serial).get(_HAD_OWN_KEY) is True
+
+    def note_own_key(self, serial: str) -> bool:
+        """Remember that a session of ``serial`` ran under a key of its own; whether that is
+        news."""
+        news = not self.had_own_key(serial)
+        self.station(serial)[_HAD_OWN_KEY] = True
+        return news
 
     # ── device list ──────────────────────────────────────────────────────────
 
@@ -1092,6 +1194,27 @@ def _subsection(parent: dict[str, Any], name: str) -> dict[str, Any]:
     if not isinstance(sec, dict):
         sec = parent[name] = {}
     return sec
+
+
+def with_password(held: str, password: str, context: str = "") -> str:
+    """``held`` (``<salt>$<hash>$…``, empty at first) with ``password``'s slow salted hash in
+    ``context``. Run it in a thread."""
+    held = held or secrets.token_hex(16)
+    digest = _hash(password, held.split("$", 1)[0] + context)
+    return held if digest in held else f"{held}${digest}"
+
+
+def password_among(held: str, password: str, context: str = "") -> bool:
+    """Whether :func:`with_password` put ``password`` into ``held`` in ``context``. Run it in a
+    thread."""
+    salt, *hashes = held.split("$")
+    return bool(hashes) and _hash(password, salt + context) in hashes
+
+
+@lru_cache(maxsize=16)
+def _hash(password: str, salt: str) -> str:
+    secret = password.encode(errors="surrogatepass")
+    return hashlib.pbkdf2_hmac("sha256", secret, salt.encode(), HASH_ROUNDS).hex()
 
 
 def _describe(doc: dict[str, Any]) -> str:

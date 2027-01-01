@@ -5,17 +5,24 @@ from __future__ import annotations
 import aiohttp
 import pytest
 from aioresponses import aioresponses
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import EufyCloudApi
-from eufy_home_security.exceptions import EmptyResponseError, ProtocolError
+from eufy_home_security.exceptions import (
+    EmptyResponseError,
+    LockKeyUnusableError,
+    ProtocolError,
+    UnsupportedError,
+)
 from eufy_home_security.storage import SessionCache
 from eufy_home_security.testing import SYNTHETIC
 
 from .conftest import FakeMega
 
 LOCK = "T8520P2000000001"
-KEY = bytes(range(64))
+_POINT = ec.derive_private_key(7, ec.SECP256R1()).public_key().public_numbers()
+KEY = _POINT.x.to_bytes(32, "big") + _POINT.y.to_bytes(32, "big")
 
 
 async def _api(session: aiohttp.ClientSession, cache: SessionCache) -> EufyCloudApi:
@@ -86,3 +93,36 @@ async def test_a_public_key_that_is_no_hex_raises(
             api = await _api(session, cache)
             with pytest.raises((ProtocolError, EmptyResponseError)):
                 await api.async_get_lock_public_key(LOCK, 2)
+
+
+@pytest.mark.parametrize(
+    ("key_type", "answer"),
+    [
+        (2, "zz"),
+        (2, KEY[:-1].hex()),
+        (2, "04" + KEY.hex()),
+        (2, (KEY[:-1] + bytes([KEY[-1] ^ 1])).hex()),
+        (3, KEY.hex()),
+        (3, "04" + (KEY[:-1] + bytes([KEY[-1] ^ 1])).hex()),
+        (3, " "),
+    ],
+)
+async def test_a_malformed_public_key_is_not_kept(
+    fake_mega: FakeMega, cache: SessionCache, key_type: int, answer: str
+) -> None:
+    """The record corrected in the cloud serves the next command of the same client."""
+    good = KEY.hex() if key_type == 2 else "04" + KEY.hex()
+    fake_mega.lock_public_keys[(LOCK, key_type)] = answer
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = await _api(session, cache)
+            with pytest.raises(LockKeyUnusableError, match="public key") as raised:
+                await api.async_get_lock_public_key(LOCK, key_type)
+            fake_mega.lock_public_keys[(LOCK, key_type)] = good
+            assert await api.async_get_lock_public_key(LOCK, key_type) == bytes.fromhex(good)
+    assert isinstance(raised.value, ProtocolError)
+    assert isinstance(raised.value, UnsupportedError)
+    assert raised.value.device_sn == LOCK
+    assert LOCK not in str(raised.value)
+    assert not answer.strip() or answer not in str(raised.value)

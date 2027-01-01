@@ -20,12 +20,14 @@ from eufy_home_security.exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     CommunicationError,
+    CurrentValueUnknownError,
     DeviceTimeoutError,
     EufySecurityError,
     HandshakeError,
     InviteCodeError,
     LoginChallengeError,
     LoginLimitedError,
+    LoginRefusedError,
     LoginVerificationError,
     ProtocolError,
     RateLimitedError,
@@ -34,6 +36,7 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     UnsupportedConnInitError,
     UnsupportedError,
+    _PasswordUnsentError,
 )
 
 
@@ -56,11 +59,20 @@ def restore_logging() -> Iterator[None]:
         (LoginLimitedError("100028", retry_after=7200), "next login is allowed in 2.0 h"),
         (LoginLimitedError("budget"), "in a while"),
         (SessionReplacedError(code=26084), "ends the other client's session"),
-        (SessionRejectedError("401", code=401), "right after a fresh login"),
+        (SessionRejectedError("401", code=401), "refuses the session of the last login"),
+        (LoginRefusedError("401", code=401), "refused the login"),
         (LoginVerificationError("26006", code=26006), "refused the verification code"),
         (AuthenticationError("bad password"), "check the e-mail and password"),
+        (
+            _PasswordUnsentError("async_login(force=True)"),
+            "refused this password before, so it was not sent again: correct $EUFY_PASSWORD",
+        ),
         (CloudApiError(26006, "nope"), "eufy cloud error: cloud error 26006"),
         (CommandNotAppliedError(1224), "station owner's"),
+        (
+            CurrentValueUnknownError(1298, "no mask on channel 1"),
+            "no mask on channel 1. Nothing was sent: the current value is not known.",
+        ),
         (CommandRejectedError(1253, -1), "the station refused: command 1253 rejected"),
         (AccountRejectedError(1253, -104), "shared with this account, or remove and add it again"),
         (StationUnreachableError("no reply"), "--local-port"),
@@ -80,6 +92,7 @@ def restore_logging() -> Iterator[None]:
 )
 def test_errors_map_to_one_friendly_line(exc: EufySecurityError, needle: str) -> None:
     message = app.describe_error(exc)
+    assert "async_" not in message
     assert needle in message
     assert "\n" not in message
 

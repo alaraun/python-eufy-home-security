@@ -14,11 +14,13 @@ from enum import StrEnum
 from typing import Literal
 
 type DeviceListSource = Literal["fetched", "cache", "fallback", "unsent"]
-"""Where the last device list came from: ``"fetched"`` every scope asked answered now;
+"""Where the last device list came from: ``"fetched"`` the cloud answered now, for the scopes
+:attr:`~.api.EufyCloudApi.device_list_scopes` names;
 ``"cache"`` the cached list, which covers every scope in use (nothing sent);
 ``"fallback"`` the cached list after a refresh the cloud did not answer (a network error
 or a throttle), without devices of scopes no longer in use; ``"unsent"`` every scope in
-use is suspended, so nothing was sent and the cached (empty) list stands."""
+use is suspended, or of a country not asked for any more and without a session, so nothing
+was sent and the cached list stands."""
 
 
 class LoginNeed(StrEnum):
@@ -34,7 +36,8 @@ class LoginNeed(StrEnum):
     CACHED_PASSWORD = "cached_password"  # noqa: S105 — a state name, not a secret
     """No session, but a login can run unattended (a cached or given password)."""
     PASSWORD_REQUIRED = "password_required"  # noqa: S105 — a state name, not a secret
-    """No session and no password to run a login with: a human must supply one."""
+    """No session and no password to run a login with, or a given one eufy refused: a human
+    must supply one."""
     REPLACED = "replaced"
     """The session-replaced latch is set: only a forced login or a take-over logs in."""
 
@@ -43,11 +46,15 @@ class SessionState(StrEnum):
     """The state of one login scope's cached cloud session."""
 
     USABLE = "usable"
-    """A session is held or cached and not expiring within the safety margin."""
+    """This client holds a session and goes on using it until eufy refuses it, also past
+    ``session_expires_in``, or a cached one is not expiring within the safety margin. Past
+    that margin ``async_login`` and ``async_try_countries`` log in again all the same, and the
+    device list leaves out a country not asked for any more (``in_use`` is False)."""
     NONE = "none"
     """No session was ever stored for this scope."""
     EXPIRED = "expired"
-    """The cached session is past (or within the safety margin of) its expiry."""
+    """The cached session, not used by this client yet, is past (or within the safety margin
+    of) its expiry."""
     ENDED = "ended"
     """The cloud answered the session as expired before its expiry, and it was dropped
     (for an extra country's scope on one cluster, typically another login under the
@@ -100,6 +107,40 @@ class RegionStatus:
     """Why this scope does or does not need a login (:class:`SessionState`)."""
 
 
+class CountryRefusal(StrEnum):
+    """Why eufy does not serve a login country yet (:attr:`CountryStatus.refusal`)."""
+
+    LOGIN = "login"
+    """eufy refused the login with this country."""
+    PASSWORD = "password"  # noqa: S105 - a reason, no secret
+    """eufy refused the account's e-mail or password for this country. The stored password is
+    kept: the countries in use log in with it, and it can be right."""
+    SESSION = "session"
+    """The login passed, and eufy refused the session it gave."""
+    VERIFY_CODE = "verify_code"
+    """eufy wants an e-mailed code for this country; none was asked for."""
+    CAPTCHA = "captcha"
+    """eufy wants a captcha answered for this country."""
+    NO_CLUSTER = "no_cluster"
+    """eufy names no cluster for this country: the account cannot log in with it."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CountryStatus:
+    """A login country asked for that is not in use (:attr:`CloudStatus.countries_waiting`)."""
+
+    scope: str | None
+    """What ``async_login(force=True, scope=...)`` logs in to it with; None while eufy has
+    named no cluster for it."""
+    refusal: CountryRefusal | None
+    """Why eufy does not serve it; None while no answer came (no network, a hold-off, a spent
+    login budget)."""
+    next_login_in: float | None
+    """Seconds until the library may try it again by itself, with the next device list when
+    only extra countries changed, else with the next client's ``async_login()``; None when
+    it does not."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CloudStatus:
     """The login, throttle and refresh state of one account, as the cache holds it.
@@ -134,3 +175,8 @@ class CloudStatus:
     """Per station serial the cache holds state for."""
     regions: Mapping[str, RegionStatus] = field(default_factory=dict)
     """Per cloud region (``eu``, ``us``), then per extra country's login scope."""
+    countries_waiting: Mapping[str, CountryStatus] = field(default_factory=dict)
+    """Per country code: each login country asked for that eufy has not served, without those
+    only ``async_try_countries`` asks for. While there is one, the countries before the
+    change stay in use, with their sessions, device list and devices; ``regions`` holds
+    those."""

@@ -281,13 +281,26 @@ def live_audio_of(subheader: bytes | None, payload: bytes, clear: bytes | None) 
     return None if stream_type == _AUDIO_STREAM_AAC else LiveAudio.OTHER
 
 
+def audio_record_label(subheader: bytes | None, payload: bytes) -> str:
+    """The format fields of an AUDIO_FRAME record for a log line, no payload bytes: its
+    variant (:func:`audio_variant`) and its stream type (``"g711, stream type 0"``)."""
+    variant = audio_variant(subheader, payload) if subheader else AudioVariant.AAC
+    if len(payload) <= _AUDIO_STREAM_TYPE_OFFSET:
+        return str(variant)
+    return f"{variant}, stream type {payload[_AUDIO_STREAM_TYPE_OFFSET]}"
+
+
 def media_variant_label(frame_type: int, payload: bytes, subheader: bytes) -> str | None:
-    """``"video:<variant>"`` / ``"audio:<variant>"`` for a media record (diagnostics);
-    None for another frame type."""
+    """``"video:<variant>"`` / ``"audio:<variant>"`` for a media record (diagnostics), with
+    the stream type behind :attr:`AudioVariant.OTHER` (``"audio:other:7"``); None for
+    another frame type."""
     if frame_type == VIDEO_FRAME_TYPE:
         return f"video:{video_variant(subheader)}"
     if frame_type == AUDIO_FRAME_TYPE:
-        return f"audio:{audio_variant(subheader, payload)}"
+        variant = audio_variant(subheader, payload)
+        if variant is AudioVariant.OTHER:
+            return f"audio:{variant}:{payload[_AUDIO_STREAM_TYPE_OFFSET]}"
+        return f"audio:{variant}"
     return None
 
 
@@ -331,8 +344,8 @@ class MediaRecordShape:
     ``"undecodable"``, ``"error"``, ``"other_camera"``, ``"no_nal"`` (no NAL unit left
     once the empty ones are removed), ``"continuation"`` (no start code: the rest of the
     frame before it, joined to it), ``"part_dropped"`` (no start code and no frame to
-    join) or ``"key_pending"`` (held while the key of an end-to-end encrypted recording is
-    fetched)."""
+    join, or the frame grew too large with it and was dropped) or ``"key_pending"`` (held
+    while the key of an end-to-end encrypted recording is fetched)."""
     probe: str = ""
     """For a keyframe that did not decrypt to Annex-B: the body layouts that do start
     with a start code (:func:`keyframe_layout_probe`)."""

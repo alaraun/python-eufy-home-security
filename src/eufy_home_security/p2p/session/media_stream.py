@@ -24,6 +24,7 @@ from ...exceptions import (
     UnsupportedError,
 )
 from ...models import E2EKeyType
+from ..live_audio_log import LiveAudioLog
 from ..media import (
     ANNEX_B_STARTS,
     KEYFRAME_MIN,
@@ -38,6 +39,7 @@ from ..media import (
     VideoCodec,
     VideoVariant,
     _ForeignKeyframeError,
+    audio_record_label,
     drop_empty_nals,
     keyframe_layout_probe,
     live_audio_of,
@@ -50,7 +52,7 @@ from ..media import (
 )
 from ..messages import CMD_START_REALTIME_MEDIA
 from ..talkback import _LIVE_AAC_ELD, _NO_AAC_LC, _OPEN_LIVE_VIEW
-from ..xzyh import FrameType
+from ..xzyh import MAX_FRAME_LEN, FrameType
 from .recorder import CommandResult
 from .stats import MEDIA_SHAPE_RECORDS, MediaCounters, count_capped
 from .wake import WakeBackoff
@@ -67,6 +69,10 @@ _LOGGER = logging.getLogger(__name__)
 
 MEDIA_QUEUE_FRAMES = 250
 """Frames (video and audio together) held for a slow reader before new ones are dropped."""
+
+MEDIA_PICTURE_BYTES = MAX_FRAME_LEN
+"""The largest picture joined from several records; one that grows past it is dropped and
+video resumes at the next keyframe. The largest keyframe measured has 402 kB."""
 
 MEDIA_OTHER_CAMERA_FRAMES = 25
 """A live stream fails when this many frames of another camera arrive before its own."""
@@ -134,8 +140,9 @@ class MediaStream:
     out. Empty NAL units are removed from the joined frame. A keyframe-flagged part joins
     a held keyframe only; after another frame it is a keyframe that did not decode. A part
     whose frame already went out (audio filled the hold) is dropped and video is skipped
-    to the next keyframe, so no delivered video frame lacks a start code. Audio arriving
-    meanwhile is queued behind the held frame, and records dropped before decoding
+    to the next keyframe, so no delivered video frame lacks a start code; so is a frame
+    that grows past :data:`MEDIA_PICTURE_BYTES`. Audio arriving meanwhile is queued
+    behind the held frame, and records dropped before decoding
     (another camera's, another stream's) leave it held, so a frame waits for the next
     decoded video record. When video is lost while a P-frame is held, the P-frame may
     miss its rest and is dropped with the video up to the next keyframe; a held keyframe
@@ -214,6 +221,11 @@ class MediaStream:
         """Whether the current wait for a keyframe is the reader's lag (:attr:`dropped`)."""
         self._started = False
         self._live_audio: LiveAudio | None = None
+        self._audio_log: LiveAudioLog | None = None
+        """The debug log of a live view's audio; None on a recording."""
+        if command == CMD_START_REALTIME_MEDIA:
+            view = f"{session._log_name}: media (cmd {command} ch{channel})"
+            self._audio_log = LiveAudioLog(_LOGGER, view)
         self._wrapped_key: bytes | None = None
         """The RSA-wrapped key of the first keyframe that decoded (pinned)."""
         self._foreign_keyframes = 0
@@ -239,7 +251,8 @@ class MediaStream:
         """The codec the last keyframe's video header named."""
         self._held: MediaFrame | None = None
         """The latest video frame, not yet queued: a continuation record may follow."""
-        self._held_parts: list[bytes] = []
+        self._held_parts: list[bytes | bytearray] = []
+        """The held frame's first record, then every later part of it in one buffer."""
         self._held_audio: list[MediaFrame] = []
         """Audio that arrived while a video frame was held, queued after it."""
         self._last_video_at: float | None = None
@@ -441,7 +454,7 @@ class MediaStream:
             self._log_summary()
             self._closed = True
         self._frames.clear()
-        self._held = None
+        self._held, self._held_parts = None, []
         self._held_audio = []
         self._key_wait = None
         if self._key_task is not None:
@@ -466,10 +479,11 @@ class MediaStream:
         self._release_held()
 
     def _log_summary(self) -> None:
-        """The stream's end-of-stream line, once: how long it ran and what it lost."""
+        """The stream's end-of-stream line, once: how long it ran, what it lost and which
+        audio a live view received."""
         _LOGGER.debug(
             "%s: media (cmd %d ch%d) closed after %.1fs; %d frame(s) dropped for a slow "
-            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)",
+            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)%s",
             self._session._log_name,
             self.command,
             self.channel,
@@ -477,7 +491,12 @@ class MediaStream:
             self.dropped,
             self.skipped,
             self.stalls,
+            self._audio_summary(),
         )
+
+    def _audio_summary(self) -> str:
+        """The audio part of a live view's closing line, empty for a recording."""
+        return "" if self._audio_log is None else f"; {self._audio_log.summary()}"
 
     def _feed(
         self,
@@ -539,6 +558,8 @@ class MediaStream:
         ):
             self._other_camera_frame(camera, is_video)
             return "other_camera"
+        if self._audio_log is not None and frame_type == FrameType.AUDIO_FRAME:
+            self._audio_log.came()
         received_at = self._last_rx = time.monotonic()
         if self._waiting_since is not None:
             _LOGGER.debug(
@@ -611,8 +632,7 @@ class MediaStream:
             if frame is not None and frame.kind is MediaKind.VIDEO:
                 part = not frame.data.startswith(ANNEX_B_STARTS)
                 if part and self._joins_held(frame):
-                    self._continue_held(frame)
-                    return "continuation"
+                    return self._continue_held(frame)
                 self._release_held()  # any other decoded video record ends the hold
             if part and frame is not None and frame.is_keyframe:
                 outcome = "not_annex_b"
@@ -652,6 +672,13 @@ class MediaStream:
             live = live_audio_of(subheader, payload, None if frame is None else frame.data)
             if live is not None:
                 self._live_audio = live
+                if self._audio_log is not None:
+                    other = live is LiveAudio.OTHER
+                    self._audio_log.read(
+                        live,
+                        delivered=frame is not None,
+                        detail=audio_record_label(subheader, payload) if other else "",
+                    )
         if frame is None:
             return "undecodable"
         self._head = frame.data[:SHAPE_HEAD_LEN]
@@ -737,22 +764,41 @@ class MediaStream:
             and (held.is_keyframe or not part.is_keyframe)
         )
 
-    def _continue_held(self, part: MediaFrame) -> None:
+    def _continue_held(self, part: MediaFrame) -> str:
         """Join a record that does not start with a start code to the held frame: the
-        rest of its picture."""
+        rest of its picture. A picture that passes :data:`MEDIA_PICTURE_BYTES` with it is
+        dropped, with the video up to the next keyframe. Returns the record's outcome."""
         counters = self._session._media_counters
         if part.is_keyframe:
             counters.keyframe_continuations += 1
         else:
             counters.pframes_without_start_code += 1
-        self._held_parts.append(part.data)
+        if sum(map(len, self._held_parts)) + len(part.data) > MEDIA_PICTURE_BYTES:
+            self._need_keyframe = True
+            self._lagging = False
+            self._drop_held()
+            if self._throttle.should_log("picture-too-large"):
+                _LOGGER.warning(
+                    "media (cmd %d ch%d): dropping a picture of more than %d bytes; "
+                    "video resumes at the next keyframe",
+                    self.command,
+                    self.channel,
+                    MEDIA_PICTURE_BYTES,
+                )
+            return "part_dropped"
+        if len(self._held_parts) == 1:
+            self._held_parts.append(bytearray())
+        self._held_parts[1] += part.data
+        return "continuation"
 
     def _drop_held_pframe(self) -> None:
-        """Drop a held P-frame when video is lost: the lost record may be its rest. The
-        audio held behind it is queued; a held keyframe is kept."""
-        held = self._held
-        if held is None or held.is_keyframe:
-            return
+        """Drop a held P-frame when video is lost: the lost record may be its rest. A held
+        keyframe is kept."""
+        if self._held is not None and not self._held.is_keyframe:
+            self._drop_held()
+
+    def _drop_held(self) -> None:
+        """Drop the held frame; the audio held behind it is queued."""
         self._held, self._held_parts = None, []
         self._frames.extend(self._held_audio)
         self._held_audio = []
@@ -1067,7 +1113,13 @@ class MediaStream:
             return
         self._opened(error)
         self._session._media_slot.count_failure(error, self.channel)
-        _LOGGER.debug("media (cmd %d ch%d) failed: %s", self.command, self.channel, error)
+        _LOGGER.debug(
+            "media (cmd %d ch%d) failed: %s%s",
+            self.command,
+            self.channel,
+            error,
+            self._audio_summary(),
+        )
         self._closed = True
         self._error = error
         self._wake.set()

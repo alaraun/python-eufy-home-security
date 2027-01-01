@@ -2560,6 +2560,63 @@ def empty_value_reads(
         _count(counts, "read:empty value")
 
 
+def _object_form(
+    raw: Sequence[tuple[Any, dict[str, Any] | None]], param: int
+) -> tuple[str, list[tuple[Any, dict[str, Any] | None]]] | None:
+    """``(member, rows)`` of swept writes ``raw`` that send a body of one named member and
+    store that member's text in ``param``: the same rows, each storing the body itself as
+    JSON text (``{"level": 3}`` for ``3``). None for any other write, and for one with fewer
+    than two different stored texts, which cannot show that a read follows the member."""
+    members: set[str] = set()
+    texts: set[str] = set()
+    rows: list[tuple[Any, dict[str, Any] | None]] = []
+    for value, recipe in raw:
+        body = None if recipe is None else recipe.get("params")
+        if recipe is None or not isinstance(body, dict) or len(body) != 1:
+            return None
+        ((member, part),) = body.items()
+        text = codec.member_text(part)
+        stored = [i["param_value"] for i in _param_dump(recipe) if i["param_type"] == param]
+        if text is None or not stored or any(str(x) != text for x in stored):
+            return None
+        members.add(member)
+        texts.add(text)
+        held = {"cmd": param, "paramValue": json.dumps(body, separators=(",", ":"))}
+        rows.append((value, {"update": held}))
+    if len(members) != 1 or len(texts) < 2:
+        return None
+    return members.pop(), rows
+
+
+def object_form_reads(
+    product_code: str,
+    handler: Path,
+    settings: dict[str, Any],
+    swept: Mapping[str, Sweep],
+    context: codec.Context,
+    *,
+    counts: dict[str, int],
+    wire: codec.WireValues | None = None,
+) -> None:
+    """Add ``read.member`` to each setting with a read whose parameter can also hold the
+    write's one-member body as a JSON object (:func:`_object_form`): held there for every
+    written value, getProperty returns each of them. The library then reads the member's text
+    as it reads the plain value, which stays read as before."""
+    forms = {
+        ident: form
+        for ident, entry in settings.items()
+        if entry["read"] is not None and entry["kind"] != "object"
+        if (form := _object_form(swept[ident].raw, entry["read"]["param"])) is not None
+    }
+    rows = {ident: form[1] for ident, form in forms.items()}
+    for ident, samples in read_samples(
+        product_code, handler, rows, context, counts, wire=wire
+    ).items():
+        if all(codec.decodes_to(s.decoded, s.value) for s in samples):
+            settings[ident]["read"]["member"] = forms[ident][0]
+            _count(counts, "read:object form")
+
+
 def written_params(
     swept: Mapping[str, Mapping[str, Sweep]], written: Collection[str]
 ) -> tuple[dict[int, Any], dict[int, list[str]]]:
@@ -2748,6 +2805,7 @@ def build_context(  # noqa: C901
     joiner.hold_members(product_code, settings, titles, counts)
     view_reads(product_code, handler, settings, context, counts, inverted=inverted)
     span_reads(product_code, handler, settings, context, counts)
+    object_form_reads(product_code, handler, settings, swept, context, counts=counts, wire=wire)
     drop_absent_prior_updates(settings, counts)
     empty_value_reads(
         product_code, handler, settings, context, counts, wire=wire, skip=frozenset(inverted)

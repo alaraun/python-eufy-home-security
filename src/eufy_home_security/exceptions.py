@@ -13,7 +13,9 @@ branch maps onto one decision a caller (Home Assistant, in practice) has to make
   (retry later / mark unavailable).
 * :class:`ProtocolError` — bytes arrived that do not decode (a bug, or a firmware
   change worth reporting).
-* :class:`CommandError` — the station received a command and did not apply it;
+* :class:`CommandError` — a command was not applied: the station received it and did not
+  act on it or refused it; :class:`CurrentValueUnknownError` when it was not sent, because
+  the current value it builds on is not known;
   :class:`AccountRejectedError` when it refused the account the command carried
   (check in the eufy app that the station is shared with this account).
 * :class:`RecordNotFoundError` — no such record or media; its subclass
@@ -28,6 +30,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from .cloud.status import CountryRefusal
     from .devices.garage import GarageDoorState
     from .devices.locks import LockState
     from .station_config import StationConfig
@@ -242,28 +245,86 @@ class NoCachedSessionError(CloudError):
     description fetch: with no cached session, an unloaded session cache or one
     expiring within the safety margin, they refuse before sending anything; when the
     cloud answers the cached session as expired, they raise it instead of logging in
-    again. Also raised, with nothing sent, for a login asked for a region that is no
-    login scope of the account. It is not an :class:`AuthenticationError` — the
-    credentials are not in question, so it must not start a reauth; the next ordinary
-    call that may log in restores the session.
+    again. Also raised, with no login sent, for a login asked for a region or ``scope``
+    that is no login scope of the account (a removed sign-in country). It is not an
+    :class:`AuthenticationError` — the credentials are not in question, so it must not
+    start a reauth; the next ordinary call that may log in restores the session.
     """
+
+
+class CountryRefusedError(CloudError):
+    """eufy does not serve a login country tried with ``async_try_countries``.
+
+    ``country`` is its code, ``reason`` why: ``login`` (eufy refused the login), ``password``
+    (it refused the account's e-mail or password there; the stored password is kept),
+    ``session`` (it refused the session, or another client took it over) or ``no_cluster`` (it
+    names no cluster for the country). ``code`` is the body code of its answer (or HTTP
+    status), 0 without one; the answer's own error is the ``__cause__``. The countries in use
+    are not affected: choose another country. Only ``password`` can be the account's: a
+    reauthentication with a changed password first, then another try.
+    """
+
+    def __init__(
+        self, message: str, *, country: str, reason: CountryRefusal, code: int = 0
+    ) -> None:
+        self.country = country
+        self.reason = reason
+        self.code = code
+        super().__init__(message)
 
 
 class AuthenticationError(CloudError):
-    """The account credentials were rejected."""
+    """The account credentials were rejected, now or before (nothing is sent then), or missing."""
+
+
+class _PasswordUnsentError(AuthenticationError):
+    """The password is one eufy refused before for these login countries: it was not sent."""
 
 
 class SessionRejectedError(AuthenticationError):
-    """The cloud no longer accepts this session and one new login did not help.
+    """The cloud refuses the session a login gave, so another login would not help.
 
-    HTTP 401 without the session-replaced code (26084), or a session-expired code,
-    met again right after a fresh login. ``code`` is the answer's body code (0 when
-    none). Not a takeover by another client: :class:`SessionReplacedError` is that.
+    HTTP 401 without the session-replaced code (26084), or a session-expired code, on a
+    session the cloud has accepted no call on since its login or, when that login needed
+    an e-mailed code, has answered no whole device list on. The e-mail and password (and
+    the code) were accepted. The session is kept and tried by every later call.
+    ``next_login_in`` is how many seconds from now the library waits before a call
+    replaces it by a login of its own: 6 h after the login, then 12 h and 24 h while the
+    cloud keeps refusing. None: it does not replace this session, because its login needed
+    an e-mailed code; the user signs in again (``async_login(force=True)`` or
+    ``async_reauthenticate``, which go out at any time). ``scope`` is the login scope whose
+    session is refused (``"eu"``, an extra country's ``"eu:CH"``): pass it to those calls
+    to sign in to that one alone. ``code`` is the answer's body code (the HTTP status when
+    it has none). Not a takeover by another client: :class:`SessionReplacedError` is that.
+    The subclass :class:`LoginRefusedError` is the other case: no session came of the login.
     """
 
-    def __init__(self, message: str, *, code: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = 0,
+        next_login_in: float | None = None,
+        scope: str | None = None,
+    ) -> None:
         self.code = code
+        self.next_login_in = next_login_in
+        self.scope = scope
         super().__init__(message)
+
+
+class LoginRefusedError(SessionRejectedError):
+    """The cloud refused the login itself like a session it does not accept (HTTP 401 or
+    a session-expired code): the login gave no session.
+
+    Neither the password nor a code was named wrong, so the cached password is kept. With
+    no earlier session cached, nothing works until a login gets through: ask the user.
+    The library's own renewals raise this without contacting the cloud for
+    ``next_login_in`` seconds (6 h, then 12 h and 24 h while it keeps refusing); None when
+    an earlier session is still cached (``login_need`` is then ``NONE``) or no wait runs.
+    ``async_login`` and ``async_reauthenticate`` send a login at any time. ``scope`` is the
+    login scope the login was for.
+    """
 
 
 class LoginChallengeError(AuthenticationError):
@@ -601,6 +662,7 @@ class AccountRejectedError(CommandRejectedError):
 class CommandNotAppliedError(CommandError):
     """The station acknowledged the datagram but never acted on it.
 
+    The subclass :class:`CurrentValueUnknownError` is the other case: nothing was sent.
     A transport ACK is not an application result. The station silently drops a
     command carrying an ``account_id`` it does not recognise — almost always
     because a shared member's own id was used instead of the station owner's.
@@ -620,6 +682,17 @@ class CommandNotAppliedError(CommandError):
             device_sn=device_sn,
             device_sns=device_sns,
         )
+
+
+class CurrentValueUnknownError(CommandNotAppliedError):
+    """Nothing was sent: the write changes one part of a value and has to keep the rest, and
+    the current value is not known.
+
+    The device or the station did not report it to the read just before the write, or
+    reported one that is none of the setting's. ``command`` is the parameter's id (for a mode
+    table the command's). The station did not refuse or ignore anything, and no value
+    changed: try again once the device reports.
+    """
 
 
 class DoorNotMovedError(CommandNotAppliedError):
@@ -762,6 +835,17 @@ class MqttAccountRequiredError(UnsupportedError):
     :meth:`~.client.EufySecurity.use_mqtt`. Raised before anything is sent."""
 
 
+class LockKeyUnusableError(ProtocolError, UnsupportedError):
+    """The cloud's public key of a lock is no key: not hex, or no point of the curve. The
+    lock takes no command wrapped to it, so none is sent. The key is not kept: the next
+    command asks the cloud again."""
+
+
+class DeviceChannelError(UnsupportedError, ValueError):
+    """The cloud lists the device on a channel that the frame of this command cannot carry;
+    nothing was sent. A ``ValueError`` too."""
+
+
 class ServedByOtherAccountError(UnsupportedError):
     """Another account of the process serves the device (see
     :class:`~.identity.StationClaims`), so this client sends it nothing; raised before
@@ -876,7 +960,8 @@ class ConfigChangedError(EufySecurityError):
     """The station's configuration changed since the revision a write was based on.
 
     Raised before anything is sent when a write's ``expect_revision`` differs from the
-    revision of a fresh read. ``config`` is that fresh
+    revision of a fresh read. A read that changed only where values come from
+    (``sources``) does not count. ``config`` is that fresh
     :class:`~.station_config.StationConfig`: show it and let the user redo the edit.
     """
 
@@ -897,7 +982,8 @@ class StorageError(EufySecurityError):
     """The session cache file could not be read, moved aside or written (its permissions,
     a read-only, full or failing disk); the message names the file, the :class:`OSError`
     is the cause. A damaged file is no error: it is moved aside and the cache starts
-    empty."""
+    empty. Also raised by a call that was running when its client was closed, where it would
+    save: nothing was saved, a session it logged in to included."""
 
 
 class MissingDependencyError(EufySecurityError):
@@ -940,9 +1026,9 @@ class StillNotWrittenError(RecordNotFoundError):
     """The device has not written the event's row or still yet: ask again later.
 
     Raised right after a detection: a HomeBase event's history row is missing or has
-    no thumbnail yet, or a standalone device's newest still is older than the event.
-    ``offset`` is that still's time minus the event's, in seconds (None for a
-    HomeBase row).
+    no thumbnail yet, or a standalone device's newest still is older than the event or
+    may be an earlier one's. ``offset`` is that still's time minus the
+    event's, in seconds (None for a HomeBase row).
     """
 
     def __init__(self, message: str, *, offset: float | None = None) -> None:

@@ -35,6 +35,7 @@ from eufy_home_security.storage import MemoryStore
 from eufy_home_security.testing import (
     SYNTHETIC,
     FakeCloud,
+    FakeLock,
     FakeStation,
     build_eufy_security,
     warm_store,
@@ -243,6 +244,28 @@ async def test_a_served_401_costs_one_login_and_a_retry() -> None:
     assert cloud.calls == ["devices", "login", "devices", "houses"]
 
 
+async def test_the_fake_cloud_checks_gtoken_against_the_user_id() -> None:
+    """An account whose login answers two ids is served under ``user_id``; a session under
+    the other one is refused with HTTP 401 before the request is recorded."""
+    cloud = FakeCloud(ap_cloud_user_id=SYNTHETIC.did)
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    assert cloud.gtoken_refusals == []
+    assert store.data is not None
+    for session in store.data["cloud"]["sessions"].values():
+        assert session["user_id"] == SYNTHETIC.account_id
+        session["user_id"] = SYNTHETIC.did
+    cloud.calls.clear()
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    assert await eufy.async_discover(refresh=True)
+    assert cloud.gtoken_refusals == [const.DEVICES_PATH]
+    assert cloud.calls[:2] == ["login", "devices"]
+    answer = await cloud._answer(const.LOGIN_PATH, {})
+    assert (answer["ap_cloud_user_id"], answer["user_id"]) == (
+        SYNTHETIC.did,
+        SYNTHETIC.account_id,
+    )
+
+
 async def test_a_served_429_holds_off_every_later_call() -> None:
     cloud = FakeCloud()
     eufy = await _warm_cloud_client(cloud)
@@ -271,7 +294,8 @@ async def test_a_region_without_a_device_list_answers_a_null_list() -> None:
 
 
 async def test_the_fake_cloud_serves_a_lock_public_key_once_then_none() -> None:
-    cloud = FakeCloud(lock_public_keys={("T8520P2000000001", 2): bytes(range(64))})
+    held = FakeLock(serial="T8520P2000000001", channel=1).public_keys()[("T8520P2000000001", 2)]
+    cloud = FakeCloud(lock_public_keys={("T8520P2000000001", 2): held})
     eufy = await _warm_cloud_client(cloud)
     try:
         key = await eufy.cloud.async_get_lock_public_key("T8520P2000000001", 2)
@@ -280,7 +304,7 @@ async def test_the_fake_cloud_serves_a_lock_public_key_once_then_none() -> None:
             await eufy.cloud.async_get_lock_public_key("T8520P2000000001", 3)
     finally:
         await eufy.async_close()
-    assert key == again == bytes(range(64))
+    assert key == again == held
     assert cloud.calls == ["public_key:T8520***0001", "public_key:T8520***0001"]  # type 2, then 3
 
 

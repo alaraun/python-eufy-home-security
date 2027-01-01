@@ -1,6 +1,6 @@
 """Device-test hooks: a test marked ``needs_node`` runs the generators' Node driver and is
 skipped, with the reason, unless ``node`` of the major ``scripts/package.json`` pins is on
-PATH."""
+PATH. It gets :data:`NODE_TIMEOUT` unless it sets its own."""
 
 from __future__ import annotations
 
@@ -11,6 +11,9 @@ from pathlib import Path
 import pytest
 
 NODE_SUPPORT = Path(__file__).resolve().parents[2] / "scripts" / "gen_models_node.py"
+
+NODE_TIMEOUT = 180
+"""Seconds a generator run may take: about 10 s alone, several times that on a busy runner."""
 
 
 @functools.cache
@@ -29,6 +32,12 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers", "needs_node: runs the Node driver; skipped without Node of the pinned major"
     )
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        if item.get_closest_marker("needs_node") and not item.get_closest_marker("timeout"):
+            item.add_marker(pytest.mark.timeout(NODE_TIMEOUT))
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:

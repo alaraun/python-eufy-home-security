@@ -209,6 +209,7 @@ async def test_a_talk_sends_its_commands_on_the_stations_data_link(
     assert device.refused == []
 
 
+@pytest.mark.usefixtures("quick_stop")
 async def test_a_talk_left_open_over_a_lost_live_call_leaves_the_next_one_alone(
     fake: FakeRtcStation, station: Station
 ) -> None:
@@ -241,6 +242,7 @@ async def test_a_talk_left_open_over_a_lost_live_call_leaves_the_next_one_alone(
     assert [frame for frame, _, _ in sent] == [1005, 1006] * 2
 
 
+@pytest.mark.usefixtures("quick_stop")
 async def test_the_next_view_waits_for_the_stop_of_a_talk_whose_live_call_was_lost(
     fake: FakeRtcStation, station: Station
 ) -> None:
@@ -462,6 +464,7 @@ async def test_any_other_failure_of_the_live_call_leaves_the_link_up(
     assert logins(fake) == 1
 
 
+@pytest.mark.usefixtures("quick_stop")
 @pytest.mark.parametrize("ends", ["hang-up", "connection", "close"])
 async def test_an_open_live_call_that_ends_leaves_the_link_up(
     fake: FakeRtcStation, station: Station, ends: str

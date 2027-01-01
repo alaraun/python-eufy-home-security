@@ -20,6 +20,7 @@ from ..exceptions import (
     StationUnreachableError,
 )
 from ..p2p.session import CommandOutcome
+from ..rtc._tasks import caller_waits, cancel_awaitable
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -160,10 +161,10 @@ class ManagedAlarms:
     async def close(self) -> None:
         """End the managed alarm without a stop (the session closes) and wait for it."""
         if self._run is not None:
-            self._run.closing = True  # a stop or loss in the same step sends no stop either
+            self._run.closing = True  # a stop or loss before the end below sends no stop either
+        await caller_waits()
         task = self.end(ManagedAlarmEnd.CLOSED)
-        if task is not None:
-            task.cancel()  # also a final stop in flight
+        if task is not None and cancel_awaitable(task):  # also a final stop in flight
             await asyncio.wait({task})
 
     async def _repeat(self, run: _Run) -> None:

@@ -38,7 +38,7 @@ from eufy_home_security.p2p.session.media_stream import LiveStream
 from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
-from eufy_home_security.rtc.client import ANSWER_TIMEOUT, DISCOVER_WAITS
+from eufy_home_security.rtc.client import ANSWER_TIMEOUT
 from eufy_home_security.rtc.codec import MessageType
 from eufy_home_security.rtc.data_call import open_data_call
 from eufy_home_security.rtc.data_channel import FIRST_MESSAGE_TIMEOUT
@@ -50,7 +50,6 @@ from eufy_home_security.rtc.media_call import open_media_call
 from eufy_home_security.rtc.media_command import OPEN_TIMEOUT
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import ICE_TIMEOUT
-from eufy_home_security.rtc.signaling import login_retry_delays
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
@@ -67,7 +66,6 @@ from eufy_home_security.testing.rtc_media import (
 from tests.loopback import needs_second_loopback
 from tests.rtc.test_live_stream import Stops, pair, send
 from tests.rtc.test_live_stream import stream as rtc_stream
-from tests.rtc.test_session import _Largest
 
 HUB = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -853,16 +851,16 @@ async def test_a_live_views_own_open_after_waiting_out_a_live_images_call_is_not
 
 def call_steps() -> tuple[float, float]:
     """The bounds of a live call's steps up to its open's answer, and the frame steps after:
-    a slow but working sign-in or the re-login after a 480 (an open takes one of the two),
+    the sign-in or the re-login after a 480 (an open takes one of the two),
     the station's data call and the live call (each: answer, candidate gather, ICE; the
     data call's first message), the open; then the first frame and the fresh-keyframe window."""
-    first_login_wait = login_retry_delays(_Largest())[0]  # type: ignore[arg-type]
-    sign_in = sum(DISCOVER_WAITS) + 2 * first_login_wait
     data_call = (
         session_mod.ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT + FIRST_MESSAGE_TIMEOUT
     )
     live_call = ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT
-    opened = max(sign_in, 2 * RELOGIN_WAIT) + data_call + live_call + OPEN_TIMEOUT
+    opened = (
+        max(live_call_mod.SIGN_IN_TIMEOUT, 2 * RELOGIN_WAIT) + data_call + live_call + OPEN_TIMEOUT
+    )
     return opened, FIRST_FRAME_TIMEOUT + station_mod.FRESH_KEYFRAME_WINDOW
 
 

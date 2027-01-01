@@ -22,7 +22,7 @@ from ...events import (
     Unsubscribe,
 )
 from ...models import STATION_CHANNEL, GuardMode, ValueSource
-from ..params import ACTIVE_MODE_PARAM, GUARD_MODE_PARAM, ParamDump
+from ..params import ACTIVE_MODE_PARAM, GUARD_MODE_PARAM, OwnBlocks, ParamDump
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ class ParamState:
         param: Callable[[int, int], ParamInfo],
         block_aliases: Mapping[int, Sequence[int]] | None,
         expect_channels: Iterable[int],
+        paired_channels: Iterable[int] | None = None,
     ) -> None:
         # param: the parameter's description by (param_id, channel), for log lines.
         self.serial = serial
@@ -88,6 +89,14 @@ class ParamState:
             (tuple(t) for t in self._block_aliases.values() if STATION_CHANNEL in t),
             (STATION_CHANNEL,),
         )
+        self._own = (
+            OwnBlocks(self._station_blocks, known=self._block_aliases)
+            if self._block_aliases
+            else None
+        )
+        """The filing of a standalone device's dumps; None on a hub."""
+        self._paired_channels = None if paired_channels is None else frozenset(paired_channels)
+        self._note_paired()
         self._params: dict[tuple[int, int], str | None] = {}
         self._param_at: dict[tuple[int, int], float] = {}
         """Epoch seconds each parameter's value dates from: its arrival over P2P, or the
@@ -142,6 +151,30 @@ class ParamState:
     @expect_channels.setter
     def expect_channels(self, channels: Iterable[int]) -> None:
         self._expect_channels = frozenset(channels)
+        self._note_paired()
+
+    @property
+    def paired_channels(self) -> frozenset[int]:
+        """The channels of the paired devices: as given, else every expected channel but a
+        standalone device's own. Never 255, the station's."""
+        if self._paired_channels is None:
+            return self._expect_channels.difference(self._station_blocks)
+        return self._paired_channels - {STATION_CHANNEL}
+
+    @paired_channels.setter
+    def paired_channels(self, channels: Iterable[int]) -> None:
+        self._paired_channels = frozenset(channels)
+        self._note_paired()
+
+    def _note_paired(self) -> None:
+        if self._own is not None and self._own.paired != self.paired_channels:
+            self._own.paired = self.paired_channels
+            self._own.forget()
+
+    def link_up(self) -> None:
+        """A new link is up: its dumps tell afresh which ids come under which label."""
+        if self._own is not None:
+            self._own.forget()
 
     def merged_params(self) -> ParamDump:
         dump = ParamDump()
@@ -195,6 +228,7 @@ class ParamState:
             stamps,
             source=EventSource.CLOUD,
             origin_kind=ParamOrigin.CLOUD,
+            authenticated=True,  # over TLS from eufy's servers
         )
         self.complete_dump(None)
         return len(fresh)
@@ -208,20 +242,21 @@ class ParamState:
         )
         self._apply_values(block, values, "local write", ParamOrigin.LOCAL_WRITE, at)
 
-    def apply_notify(self, channel: int, values: Mapping[int, str]) -> None:
+    def apply_notify(
+        self, channel: int, values: Mapping[int, str], *, authenticated: bool = False
+    ) -> None:
         """Merge the values of a parameter notify about ``channel`` (the frame's device).
 
         On a standalone device a notify about one of its paired devices' channels is that
         device's; any other is the standalone device's own, whichever channel the frame
-        names, as a dump's lone block is (:meth:`ingest_dump`).
+        names, as a dump's blocks are (:meth:`ingest_dump`).
         """
         own = next(
             (dev for dev, targets in self._block_aliases.items() if STATION_CHANNEL in targets),
             None,
         )
-        paired = channel in self._expect_channels and channel not in self._station_blocks
-        block = channel if own is None or paired else own
-        self._apply_values(block, values, "notify", ParamOrigin.NOTIFY)
+        block = channel if own is None or channel in self.paired_channels else own
+        self._apply_values(block, values, "notify", ParamOrigin.NOTIFY, authenticated=authenticated)
 
     def _apply_values(
         self,
@@ -230,6 +265,8 @@ class ParamState:
         origin: str,
         kind: ParamOrigin,
         at: float | None = None,
+        *,
+        authenticated: bool = False,
     ) -> None:
         """Merge ``values`` of the dump block labelled ``block``, dated ``at`` (default now);
         signal the listeners."""
@@ -245,14 +282,19 @@ class ParamState:
             },
             aliases=self._block_aliases,
         )
-        self.merge_dump(dump, origin, time.time() if at is None else at, origin_kind=kind)
+        self.merge_dump(
+            dump,
+            origin,
+            time.time() if at is None else at,
+            origin_kind=kind,
+            authenticated=authenticated,
+        )
         self.notify_dump_listeners()
 
     def ingest_dump(self, dump: ParamDump, obj: Mapping[str, Any]) -> None:
-        """Merge a station's 0x044F object; a standalone device's lone block under an
-        unknown label is filed as its own (:meth:`~..params.ParamDump.ingest` ``other``)."""
-        other = self._station_blocks if self._block_aliases else None
-        dump.ingest(obj, aliases=self._block_aliases, other=other)
+        """Merge a station's 0x044F object; a standalone device's blocks are filed as its
+        own whatever their labels (:class:`~..params.OwnBlocks`)."""
+        dump.ingest(obj, own=self._own)
         for label in dump.relabelled:
             if self._throttle.should_log(("relabelled-block", label)):
                 _LOGGER.debug(
@@ -270,11 +312,13 @@ class ParamState:
         *,
         source: EventSource = EventSource.P2P,
         origin_kind: ParamOrigin | None = None,
+        authenticated: bool = False,
     ) -> None:
         """Merge ``dump`` into the held parameters: emit each change, then the guard modes.
 
         ``stamps`` date values by parameter id (a cloud snapshot); others date from ``now``.
-        ``origin_kind`` marks the values as not a dump's (:attr:`param_origins`). A change is
+        ``origin_kind`` marks the values as not a dump's (:attr:`param_origins`);
+        ``authenticated`` goes on the guard-mode change they make. A change is
         a held value that moved; a notify's first value of a parameter is one too, since
         the station sent it because it moved.
         """
@@ -338,7 +382,7 @@ class ParamState:
                 )
         mode, active = dump.guard_mode, dump.active_mode
         if mode is not None or active is not None:
-            self.set_modes(mode, active, source=source)
+            self.set_modes(mode, active, source=source, authenticated=authenticated)
 
     def take_alarm_value(self, channel: int, param_id: int, new: str | None) -> None:
         """File an alarm frame's value as the station's own; emit ParamChanged when it moved."""
@@ -452,8 +496,10 @@ class ParamState:
         active: GuardMode | int | None,
         *,
         source: EventSource = EventSource.P2P,
+        authenticated: bool = False,
     ) -> None:
-        """Apply the modes the station reported; emit :class:`GuardModeChanged` on a change."""
+        """Apply the modes the station reported; emit :class:`GuardModeChanged` on a change,
+        ``authenticated`` when the origin is proven and named the mode in force."""
         before = (self._guard_mode, self._active_mode)
         if not self.apply_modes(mode, active) or self._guard_mode is None:
             return
@@ -467,5 +513,7 @@ class ParamState:
                 active_mode=self._active_mode,
                 source=source,
                 origin=GuardModeOrigin.REPORT,
+                # SCHEDULE alone leaves the mode in force as an earlier frame set it.
+                authenticated=authenticated and (active is not None or mode != GuardMode.SCHEDULE),
             )
         )

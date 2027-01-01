@@ -6,7 +6,8 @@ loads at discovery.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, NoReturn, Protocol
@@ -16,7 +17,7 @@ from ..devices.lock_routes import LockForm
 from ..devices.locks import LockState
 from ..exceptions import GuestAccessError, UnsupportedError
 from ..mqtt.selection import is_mqtt_device
-from .actions import LockAction, LockResult
+from .actions import LockAction, LockDataError, LockResult
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
@@ -173,6 +174,17 @@ def check_control(control: LockControl, device_sn: str, path: LockPath) -> LockF
             device_sn=device_sn,
         )
     return control.form
+
+
+@contextmanager
+def building(device_sn: str) -> Iterator[None]:
+    """Around the building of a command: a missing or malformed value of the cloud records
+    or the host clock (:class:`~.actions.LockDataError`) raises :class:`UnsupportedError`
+    naming it. Every other error is a fault of the code and passes as it is."""
+    try:
+        yield
+    except LockDataError as err:
+        raise UnsupportedError(f"{redact_serial(device_sn)}: {err}", device_sn=device_sn) from err
 
 
 def phase_wait(default: float, deadline: float | None, now: float) -> float:

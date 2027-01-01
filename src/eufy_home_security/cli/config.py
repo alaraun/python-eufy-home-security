@@ -60,7 +60,7 @@ def _add_global_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
         default=default(""),
         help=(
             "login country, ISO 3166 code such as DE; more codes, comma-separated, add"
-            " extra countries (default: the host's IP country)"
+            " extra countries (default: the login country in use, else the host's IP country)"
         ),
     )
     group.add_argument(

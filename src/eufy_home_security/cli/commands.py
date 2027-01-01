@@ -15,6 +15,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -24,9 +25,15 @@ from ..devices.settings import Scope, scope_for_kind
 from ..devices.types import MODELS, DeviceKind
 from ..events import Event
 from ..exceptions import (
+    AuthenticationError,
+    CloudApiError,
     CommandNotAppliedError,
     LoginChallengeError,
+    LoginLimitedError,
+    LoginRefusedError,
     MissingDependencyError,
+    RateLimitedError,
+    SessionRejectedError,
     UnsupportedError,
 )
 from ..models import STATION_CHANNEL, GuardMode
@@ -48,12 +55,16 @@ if TYPE_CHECKING:
     from ..client import EufySecurity
     from ..cloud.api import EufyCloudApi
     from ..cloud.models import CloudDevice
+    from ..cloud.status import CloudStatus
     from ..devices.model_settings import Setting, Value
     from ..mqtt.account import EufyMqttAccount
     from ..p2p.session.media_stream import LiveStream
     from ..station import Station
 
 LOGIN_CHALLENGE_ROUNDS = 3
+_LOGINS_WITH_CODE = 2
+"""Logins of the budget a sign-in with an e-mailed code takes: the one that asks for it and
+its answer."""
 NEW_CAPTCHA_PICTURE = "?"
 """The captcha prompt's answer that fetches a new picture instead (no login)."""
 _MQTT_CONNECT_WAIT = 30.0
@@ -124,7 +135,8 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
 
     The e-mail comes from ``--email``, ``$EUFY_EMAIL`` or the session cache; the
     password from ``$EUFY_PASSWORD`` or a prompt that is only shown if a login
-    actually happens (a cached session needs none). ``--host`` applies to
+    actually happens (a cached session needs none); a typed one is sent even when eufy
+    refused it before, that of the environment only by ``login``. ``--host`` applies to
     ``station_sn`` only (see :func:`_pinned_station_serial`). An option the library
     refuses (a malformed e-mail, country code or local port) raises
     :class:`UsageError`.
@@ -139,12 +151,13 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
         )
 
     async def prompt_password() -> str:
+        eufy.cloud.by_user = True
         return await ctx.ask(f"eufy password for {email}: ", secret=True)
 
     hosts = {station_sn: ctx.args.host} if station_sn and ctx.args.host else None
     ports = {station_sn: ctx.args.local_port} if station_sn and ctx.args.local_port else None
     try:
-        return EufySecurity(
+        eufy = EufySecurity(
             ctx.http_session,
             email,
             ctx.env.get(ENV_PASSWORD) or prompt_password,
@@ -157,6 +170,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
         )
     except ValueError as err:
         raise UsageError(str(err)) from err
+    return eufy
 
 
 def select_station(stations: Sequence[Station], wanted: str | None, *, show: bool) -> Station:
@@ -270,34 +284,181 @@ async def cmd_settings(ctx: Context) -> int:
 
 async def cmd_login(ctx: Context) -> int:
     async with await open_account(ctx) as eufy:
-        answer: dict[str, str] = {}
-        # Running `login` is the user's decision to take the session back.
         if not eufy.cache.loaded:
             await eufy.cache.async_load()
-        force = eufy.session_replaced
-        for attempt in range(1, LOGIN_CHALLENGE_ROUNDS + 1):
-            try:
-                await eufy.async_login(**answer, force=force)
-                break
-            except LoginChallengeError as challenge:
-                if attempt == LOGIN_CHALLENGE_ROUNDS:
-                    # no attempt left to use an answer: do not ask for one
-                    raise UsageError(
-                        f"gave up after {LOGIN_CHALLENGE_ROUNDS} login challenges"
-                    ) from None
-                answer = await _answer_challenge(ctx, eufy, challenge)
-        await eufy.async_discover()
+        eufy.cloud.by_user = True  # a password eufy refused before is sent again
+        # Running `login` is the user's decision to take the account back from another client,
+        # else to replace each session eufy still refuses. The question never logs in.
+        replaced = eufy.session_replaced
+        refused = [] if replaced else await eufy.cloud.async_refused_sessions()
+        left = {str(err.scope) for err in refused if not await _renew_session(ctx, eufy, err)}
+        await _log_in(ctx, eufy, force=replaced)
+        waiting = await _log_in_to_waiting(ctx, eufy)
+        discovered = False
+        if not left:
+            # Its device list accepts the new sessions; the question then has none to ask.
+            with contextlib.suppress(SessionRejectedError):
+                await eufy.async_discover()
+                discovered = True
+        for err in await eufy.cloud.async_refused_sessions():
+            if err.scope not in left:
+                left.add(str(err.scope))
+                _tell_left(err.scope, f"eufy refuses its session ({err})", _LATER)
+        if left:
+            return EXIT_ERROR
+        if not discovered:
+            # No session is left to blame: get the list now, or raise why there is none.
+            await eufy.async_discover()
         # Setup time is when the user can still fix the network: say what it needs.
         paths = await eufy.async_probe_lan()
     print(f"Logged in; session cached in {ctx.store_path}")
     if paths:
         print()
         print(render.render_network(paths, show_serials=ctx.show_serials))
-    return 0
+    return EXIT_ERROR if waiting else 0
+
+
+async def _log_in_to_waiting(ctx: Context, eufy: EufySecurity) -> bool:
+    """Log in to each changed country eufy wants an answer or another password for, asking the
+    user. Whether a country is still not in use; each is told with the reason."""
+    from ..cloud.status import CountryRefusal  # noqa: PLC0415 - the cloud, see Context
+
+    questions = {
+        CountryRefusal.VERIFY_CODE: "an e-mailed code",
+        CountryRefusal.CAPTCHA: "a captcha",
+    }
+    late: dict[str, str] = {}
+    for country, status in (await eufy.async_cloud_status()).countries_waiting.items():
+        # Without a password a changed country is not tried by itself. Without a scope (its
+        # cluster is not known) the login would go to the country in use.
+        missing = (
+            status.refusal is None
+            and status.scope is not None
+            and not (eufy.cache.password or ctx.env.get(ENV_PASSWORD))
+        )
+        if missing or status.refusal is CountryRefusal.PASSWORD:
+            why = "no password is stored" if missing else "eufy refused the password"
+            asks = f"{why} for country {country}; password (Enter to skip): "
+            with contextlib.suppress(
+                AuthenticationError, CloudApiError, RateLimitedError, UsageError, EOFError
+            ):
+                password = await ctx.ask(asks, secret=True)
+                await _log_in(ctx, eufy, force=True, scope=status.scope, password=password)
+            continue
+        question = questions.get(status.refusal) if status.refusal else None
+        if question is None:
+            continue
+        few = _too_few_logins(await eufy.async_cloud_status(), str(status.scope), question)
+        if few is not None:
+            late[country] = f" ({few[0]}; {few[1]})"
+            continue
+        with contextlib.suppress(CloudApiError, RateLimitedError, SessionRejectedError):
+            await _log_in(ctx, eufy, force=True, scope=status.scope)
+    waiting = (await eufy.async_cloud_status()).countries_waiting
+    for country, status in waiting.items():
+        reason = {
+            None: "eufy could not be asked yet",
+            CountryRefusal.LOGIN: "eufy refuses the login",
+            CountryRefusal.PASSWORD: "eufy refuses the e-mail or password for it",
+            CountryRefusal.SESSION: "eufy refuses the session of its login",
+            CountryRefusal.VERIFY_CODE: "eufy wants an e-mailed code",
+            CountryRefusal.CAPTCHA: "eufy wants a captcha answered",
+            CountryRefusal.NO_CLUSTER: "eufy does not know the country",
+        }[status.refusal]
+        print(
+            f"{PROG}: country {country} is not in use: {reason}{late.get(country, '')}; "
+            "the countries before it stay in use",
+            file=sys.stderr,
+        )
+    return bool(waiting)
+
+
+_LATER = f"run `{PROG} login` again later"
+
+
+def _tell_left(scope: str | None, why: str, then: str) -> None:
+    print(f"{PROG}: {scope}: {why}; {then}", file=sys.stderr)
+
+
+def _too_few_logins(
+    status: CloudStatus, scope: str, question: str = "an e-mailed code"
+) -> tuple[str, str] | None:
+    """Why no sign-in to ``scope`` that asks ``question`` is started, and what to run when: the
+    login budget would refuse its answer. None when enough logins are left."""
+    cluster = scope.partition(":")[0]
+    region = next((r for s, r in status.regions.items() if s.partition(":")[0] == cluster), status)
+    free = status.login_budget - region.logins_in_window
+    if free >= _LOGINS_WITH_CODE:
+        return None
+    # All of the budget is back after the window; a login hold-off can be longer.
+    full_in = max(status.login_window, region.next_login_allowed_in)
+    return (
+        f"a sign-in with {question} takes {_LOGINS_WITH_CODE} logins, and {max(free, 0)} "
+        f"of the {status.login_budget} allowed in {render.duration(status.login_window)} are left",
+        f"run `{PROG} login` again in {render.duration(full_in)}",
+    )
+
+
+async def _renew_session(ctx: Context, eufy: EufySecurity, refused: SessionRejectedError) -> bool:
+    """Replace the session of one login scope; False, with the reason and the next step told,
+    when it could not be. A wrong password or code, and an unreachable cloud, raise."""
+    scope, cloud = str(refused.scope), eufy.cloud
+    status = cloud.cloud_status()
+    if scope not in status.regions:
+        return True  # the country lookup of an earlier login ended this scope
+    if refused.next_login_in is None and (late := _too_few_logins(status, scope)) is not None:
+        _tell_left(scope, f"not signed in to: {late[0]}", late[1])
+        return False
+    print(f"eufy refuses the {scope} session; signing in to {scope} again")
+    try:
+        await _log_in(ctx, eufy, force=True, scope=scope)
+    except LoginLimitedError as err:
+        wait = render.duration(err.retry_after)
+        _tell_left(scope, f"not signed in to: {err}", f"run `{PROG} login` again in {wait}")
+    except (LoginRefusedError, CloudApiError) as err:
+        aside = scope in cloud.refused_regions()
+        _tell_left(
+            scope,
+            f"eufy refused the login ({err})",
+            f"run `{PROG} devices --rescan-regions`, then `{PROG} login`" if aside else _LATER,
+        )
+    else:
+        print(f"Signed in to {scope}")
+        return True
+    return False
+
+
+async def _log_in(
+    ctx: Context,
+    eufy: EufySecurity,
+    *,
+    force: bool,
+    scope: str | None = None,
+    password: str | None = None,
+) -> None:
+    """``async_login``, or ``async_reauthenticate`` with ``password``, asking the user for the
+    answer to each challenge."""
+    log_in = (
+        partial(eufy.async_reauthenticate, password)
+        if password
+        else partial(eufy.async_login, force=force)
+    )
+    answer: dict[str, str] = {}
+    for attempt in range(1, LOGIN_CHALLENGE_ROUNDS + 1):
+        try:
+            await log_in(**answer, scope=scope)
+            return
+        except LoginChallengeError as challenge:
+            if attempt == LOGIN_CHALLENGE_ROUNDS:
+                # no attempt left to use an answer: do not ask for one
+                raise UsageError(
+                    f"gave up after {LOGIN_CHALLENGE_ROUNDS} login challenges"
+                ) from None
+            answer = await _answer_challenge(ctx, eufy, challenge, scope)
 
 
 async def _answer_challenge(
-    ctx: Context, eufy: EufySecurity, challenge: LoginChallengeError
+    ctx: Context, eufy: EufySecurity, challenge: LoginChallengeError, scope: str | None
 ) -> dict[str, str]:
     if challenge.kind == "verify_code":
         code = await ctx.ask("eufy e-mailed a verification code; enter it: ")
@@ -312,7 +473,7 @@ async def _answer_challenge(
             )
             if answer != NEW_CAPTCHA_PICTURE:
                 break
-            new = await eufy.async_new_captcha(login_id=challenge.login_id or None)
+            new = await eufy.async_new_captcha(login_id=challenge.login_id or None, scope=scope)
             captcha_id, image = new.captcha_id, new.captcha_image
         return {"captcha_id": captcha_id, "captcha_answer": answer, "login_id": challenge.login_id}
     raise challenge
@@ -1059,12 +1220,13 @@ def _library_version() -> str | None:
 
 def _write_json(path: Path, value: object, *, private: bool) -> None:
     """Write ``value`` as indented JSON; ``private`` files are readable by the owner only
-    and never written through a symbolic link (``OSError``)."""
+    and never written through a symbolic link (``OSError``); Windows has neither guard."""
     text = json.dumps(value, indent=2, default=str) + "\n"
     if not private:
         path.write_text(text, encoding="utf-8")
         return
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)  # Windows has no such flag
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         os.fchmod(fh.fileno(), 0o600)
         fh.write(text)

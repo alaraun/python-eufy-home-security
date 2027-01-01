@@ -142,6 +142,16 @@ async def _wait_until(check: Callable[[], object], timeout: float = 5.0) -> None
             await asyncio.sleep(0.01)
 
 
+async def test_an_own_stations_blocks_without_255_complete_a_read(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.params = {0: {1101: "64"}, 1000: {1101: "65", 1013: "1"}}
+    fake.station.own_labels = (0, 1000)
+    session = make(block_aliases={82: (255, 0)})
+    dump = await session.async_get_params(timeout=5)
+    assert dump.devices == {ch: {1101: "65", 1013: "1"} for ch in (255, 0)}
+
+
 async def test_a_parameter_dump_comes_back_over_the_data_channel(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
@@ -792,6 +802,7 @@ async def test_a_clear_station_gets_clear_commands(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
+                firmware=lambda: CLEAR_FIRMWARE,
             ),
         )
         try:
@@ -802,7 +813,7 @@ async def test_a_clear_station_gets_clear_commands(
             await session.async_close()
     finally:
         await clear.close()
-    assert clear.refused == []  # the query went in clear, as the station's dump came
+    assert clear.refused == []  # the query went in clear, as its firmware says
     assert dump.devices[255][1216] == "Home Base"
     assert session.state_authenticated is False  # nothing authenticates a clear frame
 
@@ -871,13 +882,14 @@ async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
+                firmware=lambda: CLEAR_FIRMWARE,
             ),
         )
         try:
             await session.async_connect()
             await _wait_until(lambda: (255, 1216) in session.params)  # the clear dump came
             await session.async_send_command(
-                1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}, timeout=3.0
+                1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}, timeout=0.5
             )
             link = _link(session)
             assert link._sent_tags == {}
@@ -990,6 +1002,43 @@ async def test_only_a_command_message_answers_the_heartbeat(
     link._on_frame(link._conn, link_mod.NOTIFY_CHANNEL, beat)
     link._conn.sealed = sealed
     assert seen == [(link_mod.NOTIFY_CHANNEL, 0x0473)]
+
+
+@pytest.mark.parametrize("reads", [True, False])
+async def test_only_an_error_of_reading_a_frame_leaves_the_connection_up(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reads: bool,
+) -> None:
+    """Three frames in one message, the first of which raises, then another message."""
+    caplog.set_level(logging.ERROR, logger=link_mod.__name__)
+    session = make()
+    await session.async_get_params()
+    before = session.stats().dropped_undecodable
+    seen: list[int] = []
+    lost: list[Exception] = []
+
+    def dispatch(inbound: Inbound) -> None:
+        seen.append(inbound.type)
+        if inbound.type == 0x0400:
+            raise KeyError("value") if reads else RuntimeError("no loop")
+
+    monkeypatch.setattr(session, "_dispatch", dispatch)
+    monkeypatch.setattr(session, "_on_lost", lost.append)
+    for types in ((0x0400, 0x0401, 0x0400), (0x0402,)):
+        data = b"".join(encode_frame(t, bytes(4), bytes(6)) for t in types)
+        fake.device_channels[-1].send_nowait(data, msg_type=DataMsgType.COMMAND)
+    await _wait_until(lambda: 0x0402 in seen or bool(lost))
+    dropped = session.stats().dropped_undecodable - before
+    lines = [r.getMessage().partition(": ")[2] for r in caplog.records]
+    if reads:
+        assert (seen, lost, dropped) == ([0x0400, 0x0401, 0x0400, 0x0402], [], 2)
+        assert lines == ["WebRTC frame 0x0400 dropped"]
+    else:
+        assert (seen, len(lost), dropped) == ([0x0400], 1, 0)
+        assert lines == ["the WebRTC reader failed"]
 
 
 async def test_the_rtcp_route_is_refused(make: Callable[..., StationSession]) -> None:
@@ -1453,19 +1502,40 @@ def _forged_clear_notify() -> bytes:
     return encode_frame(FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1}', bytes([1, 0, 0xFF, 0, 0, 0]))
 
 
-async def test_a_forged_clear_first_frame_does_not_keep_sealing_off(
-    fake: FakeRtcStation, make: Callable[..., StationSession]
+@pytest.mark.parametrize("sealed_dump_follows", [False, True])
+async def test_a_clear_first_frame_does_not_turn_sealing_off(
+    fake: FakeRtcStation, make: Callable[..., StationSession], sealed_dump_follows: bool
 ) -> None:
+    """The station's firmware decides, as in the eufy app; not what a frame looks like."""
     fake.station.params[255][1224] = "1"
     fake.unasked = [(DataMsgType.NOTIFY, _forged_clear_notify())]
-    fake.dump_on_connect = True  # the station's sealed dump follows the forged frame
+    fake.dump_on_connect = sealed_dump_follows
     session = make()
     await session.async_connect()
-    await _wait_until(lambda: (255, 1224) in session.params)
+    conn = _link(session)._conn
+    assert conn is not None
+    await _wait_until(lambda: conn.sealed is sealed_dump_follows)
 
     dump = await session.async_get_params(timeout=3.0)  # sealed: the fixture checks
 
     assert dump.devices[255][1224] == "1"
+
+
+@pytest.mark.parametrize("firmware", [SEALING_FIRMWARE, CLEAR_FIRMWARE])
+async def test_the_log_names_how_the_station_sends_and_how_commands_go(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    caplog: pytest.LogCaptureFixture,
+    firmware: int,
+) -> None:
+    """A station that sends clear where its firmware says commands are sealed is seen there."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.link")
+    fake.unasked = [(DataMsgType.NOTIFY, _forged_clear_notify())]
+    session = make(firmware=firmware)
+    await session.async_connect()
+    commands = "sealed" if firmware == SEALING_FIRMWARE else "clear"
+    line = f"the station's frames are clear, commands go {commands}"
+    await _wait_until(lambda: line in caplog.text)
 
 
 @pytest.mark.usefixtures("fast_reconnect")
@@ -1603,14 +1673,15 @@ async def test_a_reader_failure_reports_the_link_lost(
 async def test_an_unacknowledged_command_is_sent_once(
     fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.2)
+    monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.1)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.5)
     fake.station.unanswered_commands = {1234}
     session = make()
     await session.async_connect()
     monkeypatch.setattr(_link(session), "acked", lambda *_: False)  # KCP slow to ACK
 
     with pytest.raises(DeviceTimeoutError):
-        await session.async_send_command(1234, channel=0, timeout=1.0)
+        await session.async_send_command(1234, channel=0, timeout=0.5)
 
     assert [m.msg_type for m in fake.device_received] == [DataMsgType.COMMAND]
 

@@ -595,7 +595,9 @@ def _battery_cameras(seen: Iterable[_Seen]) -> frozenset[str]:
         if device.is_standalone
         and device.model is not None
         and device.model.kind in {DeviceKind.CAMERA, DeviceKind.DOORBELL}
-        and reached_on_demand(device.device_sn, device.product_code)
+        and reached_on_demand(
+            device.device_sn, device.product_code, (p.param_id for p in device.cloud_params)
+        )
     )
 
 

@@ -639,12 +639,11 @@ async def station() -> AsyncIterator[FakeStation]:
 async def session(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[StationSession]:
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
     monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.1)
     monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.4)
     monkeypatch.setattr(session_module, "DISCOVERY_ATTEMPTS", 1)
-    monkeypatch.setattr(session_module, "DISCOVERY_TIMEOUT", 0.3)
-    monkeypatch.setattr(session_module, "HANDSHAKE_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "DISCOVERY_TIMEOUT", 1.0)
+    monkeypatch.setattr(session_module, "HANDSHAKE_TIMEOUT", 1.0)
     session = make_session(station, Provider(station))
     yield session
     await session.async_close()

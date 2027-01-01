@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import stat
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -543,10 +545,9 @@ async def test_a_scheduled_save_logs_a_storage_error_once_without_a_traceback(
     await cache.async_load()
     (path / "x").mkdir(parents=True)  # the file's place is taken by a directory
     cache.schedule_save(0)
-    save = cache._pending_save
-    assert save is not None
-    async with asyncio.timeout(5):  # the write runs in a worker thread: wait for it
-        await save
+    async with asyncio.timeout(5):  # a worker thread writes; it can be done before the loop runs
+        while cache._pending_save is not None or cache._saving:
+            await asyncio.sleep(0)
     records = [r for r in caplog.records if "session cache not saved" in r.getMessage()]
     assert len(records) == 1
     assert "could not be written" in records[0].getMessage()
@@ -600,13 +601,91 @@ async def test_an_immediate_save_covers_a_pending_scheduled_one() -> None:
     store = _CountingStore()
     cache = SessionCache(store, "user@example.com")
     await cache.async_load()
-    cache.schedule_save(3600)
+    cache.schedule_save(0.01)
     await cache.async_save()
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.03)
     assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
     cache.schedule_save(0)  # a cancelled save does not block the next schedule
     await asyncio.sleep(0.01)
     assert store.saves == 2
+
+
+async def test_a_dropped_scheduled_save_leaves_no_task() -> None:
+    """Whoever saves or closes and then ends its event loop leaves nothing running."""
+    cache = SessionCache(_CountingStore(), "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(3600)
+    cache.schedule_save(1800)  # replaces the later one
+    await cache.async_save()
+    cache.schedule_save(3600)
+    assert cache.cancel_scheduled_save()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_a_due_save_writes_at_once_or_can_be_dropped() -> None:
+    """No gap between a scheduled save's time and its write in which a close misses it."""
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    seen: list[tuple[bool, int]] = []
+    cache.schedule_save(0)
+    asyncio.get_running_loop().call_later(
+        0, lambda: seen.append((cache.cancel_scheduled_save(), store.saves))
+    )
+    await asyncio.sleep(0.01)
+    [(dropped, saves)] = seen
+    assert dropped is not bool(saves)
+    assert store.saves == saves
+
+
+async def test_a_replaced_scheduled_save_writes_nothing_of_its_own() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(0.02)
+    cache.schedule_save(0)  # replaces it
+    await asyncio.sleep(0.05)
+    assert store.saves == 1
+
+
+async def test_the_earliest_scheduled_save_counts() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(3600)
+    cache.schedule_save(0)
+    cache.schedule_save(3600)
+    await asyncio.sleep(0.01)
+    assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["failed", "cancelled"])
+async def test_a_save_that_did_not_write_leaves_the_scheduled_one_due(
+    scheduled: bool, cancelled: bool
+) -> None:
+    """What a scheduled save was waiting for is not lost with the save that took it over."""
+    gate = asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            await gate.wait()
+            raise OSError("disk full")
+
+    cache = SessionCache(Store(), "user@example.com")
+    await cache.async_load()
+    if scheduled:
+        cache.schedule_save(3600)
+    save = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0)
+    if cancelled:
+        save.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError if cancelled else OSError):
+        await save
+    assert cache.cancel_scheduled_save() is scheduled
 
 
 async def test_a_failed_scheduled_save_is_logged_not_raised(
@@ -617,6 +696,110 @@ async def test_a_failed_scheduled_save_is_logged_not_raised(
     cache.schedule_save(0)
     await asyncio.sleep(0.01)
     assert "session cache not saved" in caplog.text
+    assert not cache.cancel_scheduled_save()  # tried once, not for ever
+
+
+class _GatedStore(_CountingStore):
+    """Each write waits for ``gate``; ``started`` counts the writes begun."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.gate = asyncio.Event()
+        self.started = 0
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.started += 1
+        await self.gate.wait()
+        await super().async_save(data)
+
+
+async def _loaded(store: Store) -> SessionCache:
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    return cache
+
+
+async def test_a_closed_cache_writes_nothing_until_it_is_reopened() -> None:
+    store = _CountingStore()
+    cache = await _loaded(store)
+    cache.schedule_save(3600)
+    await cache.async_close()
+    assert (store.saves, cache.closed) == (1, True)
+    assert not cache.cancel_scheduled_save()
+    cache.schedule_save(3600)
+    assert not cache.cancel_scheduled_save()
+    with pytest.raises(StorageError):
+        await cache.async_save()
+    await cache.async_close()
+    assert store.saves == 1
+
+    await cache.async_reopen()
+    await cache.async_save()
+    cache.schedule_save(0)
+    await asyncio.sleep(0.01)
+    assert store.saves == 3
+    await cache.async_close()
+    assert store.saves == 4
+
+
+async def test_a_close_waits_for_a_save_under_way_and_refuses_those_behind_it() -> None:
+    store = _GatedStore()
+    cache = await _loaded(store)
+    before = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0)
+    closes = [asyncio.create_task(cache.async_close()) for _ in range(2)]
+    await asyncio.sleep(0)
+    behind = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0.01)
+    assert store.started == 1
+    assert not any(task.done() for task in (before, *closes, behind))
+    store.gate.set()
+    await asyncio.gather(before, *closes)
+    with pytest.raises(StorageError):
+        await behind
+    assert store.saves == 2
+
+
+@pytest.mark.parametrize("cut", ["failed", "cancelled"])
+async def test_a_second_close_writes_what_the_first_could_not(cut: str) -> None:
+    store = _GatedStore(fail=cut == "failed")
+    cache = await _loaded(store)
+    closing = asyncio.create_task(cache.async_close())
+    await asyncio.sleep(0)
+    if cut == "cancelled":
+        closing.cancel()
+    store.gate.set()
+    with pytest.raises(OSError if cut == "failed" else asyncio.CancelledError):
+        await closing
+    with pytest.raises(StorageError, match="closed"):
+        await cache.async_save()
+    store.fail = False
+    assert store.data is None
+    await cache.async_close()
+    assert store.data is not None
+
+
+async def test_closing_a_cache_never_loaded_writes_nothing() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_close()
+    with pytest.raises(StorageError):
+        await cache.async_save()
+    assert store.saves == 0
+
+
+async def test_a_call_begun_during_the_last_save_does_not_reopen_the_cache() -> None:
+    store = _GatedStore()
+    cache = await _loaded(store)
+    closing = asyncio.create_task(cache.async_close())
+    await asyncio.sleep(0)
+    await cache.async_reopen()
+    store.gate.set()
+    await closing
+    assert cache.closed
+    assert store.saves == 1
+    await cache.async_reopen()
+    assert not cache.closed
 
 
 async def test_save_before_load_merges_over_the_stored_document() -> None:
@@ -1113,3 +1296,101 @@ async def test_a_carried_time_ahead_of_the_clock_keeps_no_reading_out(
     assert cache.set_device_param(solo, 1101, "90", now - 5) is not refused
     (entry,) = cache.cached_devices() or []
     assert [p["param_value"] for p in entry["params"]] == ["87" if refused else "90"]
+
+
+# ── refused passwords ────────────────────────────────────────────────────────
+
+
+async def test_a_refused_password_is_stored_as_a_slow_salted_hash() -> None:
+    """One salt per document, so that a password is hashed once however many are refused."""
+    documents = []
+    for _ in range(2):
+        store = MemoryStore()
+        cache = SessionCache(store, SYNTHETIC.email)
+        await cache.async_load()
+        for password in ("one", "two", "one"):
+            await cache.async_refuse_password(password)
+        await cache.async_save()
+        assert store.data is not None
+        documents.append(store.data["refused_passwords"].split("$"))
+    (salt, one, two), (other_salt, *_) = documents
+    assert len(salt) == 32
+    assert salt != other_salt
+    for password, stored in (("one", one), ("two", two)):
+        slow = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600_000)
+        assert stored == slow.hex()
+
+
+async def test_a_given_password_is_hashed_once_and_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads: list[int] = []
+
+    def slow(*_args: object) -> bytes:
+        threads.append(threading.get_ident())
+        return b"hash"
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", slow)
+    store = MemoryStore()
+    cache = SessionCache(store, SYNTHETIC.email)
+    cache.given_password = "given"
+    await cache.async_load()
+    assert not cache.password_refused("given")
+    assert threads == []  # none was refused
+    await cache.async_refuse_password("other")
+    await cache.async_save()
+    after_restart = SessionCache(store, SYNTHETIC.email)
+    after_restart.given_password = "another"  # a password hashed in this process stays so
+    await after_restart.async_load()
+    assert len(threads) == 3
+    for held, given in ((cache, "given"), (after_restart, "another")):
+        assert [held.password_refused(given) for _ in range(3)] == [True] * 3
+        assert not held.password_refused("")
+    assert len(threads) == 3
+    assert threading.get_ident() not in threads
+
+
+@pytest.mark.parametrize("stored", [None, "", "salt", 5, ["salt"], {"a": 1}])
+async def test_a_record_of_refused_passwords_it_cannot_read_refuses_none(stored: object) -> None:
+    doc = {"version": CACHE_VERSION, "account": SYNTHETIC.email, "refused_passwords": stored}
+    cache = SessionCache(MemoryStore(doc), SYNTHETIC.email)
+    cache.given_password = "one"
+    await cache.async_load()
+    assert not cache.password_refused("one")
+    await cache.async_refuse_password("one")
+    assert cache.password_refused("one")
+
+
+async def test_a_password_with_a_byte_that_is_no_text_can_be_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(storage, "HASH_ROUNDS", 1)
+    cache = SessionCache(MemoryStore(), SYNTHETIC.email)
+    cache.given_password = "caf\udce9"
+    await cache.async_refuse_password("another")
+    await cache.async_save()
+    await cache.async_load()
+    assert not cache.password_refused("caf\udce9")
+    await cache.async_refuse_password("caf\udce9")
+    assert cache.password_refused("caf\udce9")
+    assert not cache.password_refused("caf")
+
+
+async def test_refused_passwords_stay_with_the_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over a change of the layout, not for another account nor once it is forgotten."""
+    monkeypatch.setattr(storage, "HASH_ROUNDS", 1)
+    store = MemoryStore()
+    cache = SessionCache(store, SYNTHETIC.email)
+    await cache.async_refuse_password("one")
+    await cache.async_save()
+    assert store.data is not None
+    old_layout = MemoryStore({**store.data, "version": CACHE_VERSION + 1})
+    for held, account, refused in (
+        (old_layout, SYNTHETIC.email, True),
+        (store, "other@example.com", False),
+    ):
+        cache = SessionCache(held, account)
+        await cache.async_load()
+        assert cache.password_refused("one") is refused
+    await async_forget_account(store)
+    assert "refused_passwords" not in store.data

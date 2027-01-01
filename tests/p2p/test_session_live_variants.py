@@ -1134,16 +1134,17 @@ async def test_every_record_held_during_a_slow_key_fetch_is_delivered(
 
 @pytest.mark.parametrize("pause", [0, 0.001])
 async def test_records_after_the_replay_queue_behind_its_backlog_for_a_reader_keeping_up(
-    e2e_hb2: FakeStation, pause: float
+    e2e_hb2: FakeStation, monkeypatch: pytest.MonkeyPatch, pause: float
 ) -> None:
     """The key arrives halfway through a recording opened by path: the records arriving
     while the reader works through the replayed backlog are queued behind it, not dropped
     as if the reader were slow."""
-    e2e_hb2.recording_frames = 800
+    monkeypatch.setattr(media_stream_module, "MEDIA_QUEUE_FRAMES", 100)
+    e2e_hb2.recording_frames = 240
 
     class Keys(_Keys):
         async def __call__(self, key_id: int) -> str | None:
-            while e2e_hb2.media_frames_sent < 400:
+            while e2e_hb2.media_frames_sent < 120:  # and as many audio records
                 await asyncio.sleep(0.005)
             return await super().__call__(key_id)
 

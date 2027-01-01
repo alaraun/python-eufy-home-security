@@ -108,7 +108,9 @@ from eufy_home_security.exceptions import (
     CommandUnsupportedError,
     CommunicationError,
     ConfigChangedError,
+    CurrentValueUnknownError,
     DeviceBusyError,
+    DeviceChannelError,
     DeviceTimeoutError,
     LiveStreamLimitError,
     PinProtectedKeyError,
@@ -432,7 +434,7 @@ async def test_a_radar_distance_write_is_refused_when_the_fresh_read_lacks_the_d
     await paired_t8213.async_update()
     del fake.params[1]
     sent_before = len(fake.received)
-    with pytest.raises(CommandNotAppliedError, match="channel 1") as err:
+    with pytest.raises(CurrentValueUnknownError, match="channel 1") as err:
         await paired_t8213.async_set_setting(
             "detection_radar_sensitivity_advanced_angle_c", 2, device_sn=_T8213_SN
         )
@@ -568,6 +570,51 @@ async def _own_doorbell(
             await station.async_update()
             station.apply_cloud_device(device)
         yield station
+    finally:
+        await station.async_close()
+
+
+async def test_a_camera_labelling_its_dump_0_and_1000_has_a_state(fake: FakeStation) -> None:
+    """A T8360 on its own sends no 255 block: its state, settings source and device entry
+    all read the values of both labels, and a later value keeps them in step."""
+    serial = "T8360P2000054321"
+    device = CloudDevice(
+        device_sn=serial,
+        device_type=82,
+        name="Nursery",
+        p2p_did=SYNTHETIC.did,
+        station_sn=serial,
+        channel=0,
+    )
+    fake.serial, fake.static_key = serial, static_key(serial, fake.did)
+    fake.params = {0: {1101: "64", 1142: "-50"}, 1000: {1101: "65", 1013: "1"}}
+    fake.own_labels = (0, 1000)
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        serial,
+        credentials,
+        host="127.0.0.1",
+        port=fake.discovery_port,
+        block_aliases=station_block_aliases(device),
+        expect_channels=station_channels(device, ()),
+    )
+    station = Station(device, session)
+    try:
+        await station.async_update()
+        state = station.state
+        assert state is not None
+        assert set(state.devices) == {0}
+        own = state.devices[0]
+        assert (own.serial, own.battery, own.wifi_rssi) == (serial, 65, -50)
+        assert own.params == state.params == {1101: "65", 1142: "-50", 1013: "1"}
+        assert state.setting_params[1013] == "1"
+        session.apply_local_params(0, {1013: "0"})
+        state = station.state
+        assert state is not None
+        assert state.setting_params[1013] == state.devices[0].params[1013] == "0"
     finally:
         await station.async_close()
 
@@ -718,7 +765,7 @@ async def test_a_split_write_over_a_cloud_value_without_the_two_parts_is_refused
     fake: FakeStation, cloud: object
 ) -> None:
     async with _own_doorbell(fake, {}, _cloud_1705(cloud)) as station:
-        with pytest.raises(CommandNotAppliedError, match="not a number of the two") as err:
+        with pytest.raises(CurrentValueUnknownError, match="not a number of the two") as err:
             await station.async_set_setting(_QUALITY, 9)
         assert (err.value.command, _ecb_1705(fake)) == (1705, [])
 
@@ -746,7 +793,7 @@ async def test_a_split_write_into_a_value_without_the_two_parts_is_refused(
     paired_t8213: Station, fake: FakeStation, stored: str
 ) -> None:
     fake.params[1][1705] = stored
-    with pytest.raises(CommandNotAppliedError, match="1705") as err:
+    with pytest.raises(CurrentValueUnknownError, match="1705") as err:
         await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
     assert (err.value.command, _ecb_1705(fake)) == (1705, [])
 
@@ -783,7 +830,7 @@ async def test_a_split_write_is_refused_when_the_fresh_read_is_incomplete(
 
             monkeypatch.setattr(station.session, "async_get_params", back_after_one)
         fake.param_queries = 0
-        with pytest.raises(CommandNotAppliedError, match="does not report") as err:
+        with pytest.raises(CurrentValueUnknownError, match="does not report") as err:
             await station.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
         assert (err.value.command, _ecb_1705(fake)) == (1705, [])
         assert fake.param_queries == station_mod.READBACK_ATTEMPTS
@@ -858,6 +905,7 @@ async def test_a_split_write_is_confirmed_by_the_whole_value(
     text = "the station accepted the change, but parameter 1705 on channel 1 " + text
     with pytest.raises(CommandNotAppliedError, match=text) as err:
         await paired_t8213.async_set_setting(_ENCODING, 1, device_sn=_T8213_SN)
+    assert not isinstance(err.value, CurrentValueUnknownError)  # it was sent
     assert (err.value.command, _ecb_1705(fake)) == (1705, [(1, 1)])
     assert _cached(paired_t8213, 1, 1705) == (after or "6")
 
@@ -889,6 +937,7 @@ async def test_a_split_write_that_takes_a_moment_is_confirmed(
     assert [(e.old, e.new) for e in changes] == [("6", "1")]
 
 
+@pytest.mark.real_param_settle
 async def test_a_split_write_that_lands_after_seconds_is_confirmed(
     paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -974,6 +1023,69 @@ async def test_two_split_writes_of_one_device_at_once_both_land(
     first = 3 if order[0] == _QUALITY else 6
     assert _ecb_1705(fake) == [(1, first), (1, 8)]
     assert fake.params[1][1705] == "8"
+
+
+_LOITERING = {
+    "detection_loitering_detection_switch": 2706,
+    "detection_loitering_detection_range": 2707,
+    "detection_loitering_detection_length": 2708,
+}
+
+
+@pytest.mark.parametrize(
+    ("stored", "values"),
+    [
+        (
+            ('{"radar_wd_switch":1}', '{"radar_wd_distance":3}', '{"radar_wd_time":6}'),
+            [True, 2, 5],
+        ),
+        (
+            ('{"radar_wd_switch":0}', '{"radar_wd_distance":1}', '{"radar_wd_time":1}'),
+            [False, 0, 0],
+        ),
+        (("1", "3", "6"), [True, 2, 5]),
+        (("0", "1", "1"), [False, 0, 0]),
+        # an object without the member, with one that is no number, a nested or broken one
+        (("{}", '{"radar_wd_time":3}', '{"radar_wd_distance":3}'), [None] * 3),
+        (
+            ('{"radar_wd_switch":"x"}', '{"radar_wd_distance":"x"}', '{"radar_wd_time":null}'),
+            [None] * 3,
+        ),
+        (
+            ('{"radar_wd_switch":[1]}', '{"radar_wd_distance":{"a":3}}', '{"radar_wd_time":'),
+            [None] * 3,
+        ),
+    ],
+    ids=["objects-on", "objects-off", "plain-on", "plain-off", "no-member", "no-number", "broken"],
+)
+async def test_a_doorbells_loitering_settings_read_from_either_form(
+    paired_t8213: Station, fake: FakeStation, stored: tuple[str, ...], values: list[object]
+) -> None:
+    """Each parameter holds the plain value or an object with that one value."""
+    fake.params[1].update(zip(_LOITERING.values(), stored, strict=True))
+    state = await paired_t8213.async_update()
+    assert [state.setting(key, device_sn=_T8213_SN) for key in _LOITERING] == values
+
+
+@pytest.mark.parametrize("product", ["T8214", "T8214C"])
+@pytest.mark.parametrize(
+    ("stored", "value"),
+    [('{"enable":1}', True), ('{"enable":0}', False), ("1", True), ("0", False)],
+)
+async def test_a_doorbells_auto_response_switch_reads_from_either_form(
+    fake: FakeStation, product: str, stored: str, value: bool
+) -> None:
+    station = await _standalone(
+        fake, f"{product[:5]}P2000054321", raw={"device_new_pn": product}, update=False
+    )
+    try:
+        for block in fake.params.values():
+            block[6437] = stored
+        state = await station.async_update()
+        assert station.setting("device_response_timeout_switch").product_code == product
+        assert state.setting("device_response_timeout_switch") is value
+    finally:
+        await station.async_close()
 
 
 async def test_an_unreported_radar_zone_reads_standard_where_the_distance_applies(
@@ -1156,7 +1268,7 @@ async def test_a_write_whose_view_mode_is_not_reported_sends_nothing(
 ) -> None:
     fake.params[1].pop(6243, None)
     sent = len(fake.received)
-    with pytest.raises(CommandNotAppliedError, match="parameter 6243"):
+    with pytest.raises(CurrentValueUnknownError, match="parameter 6243"):
         await paired_t8170.async_set_setting("record_resolution", 1, device_sn=_T8170_SN)
     assert all(r["cmd"] != 2731 for r in fake.received[sent:])
 
@@ -1230,11 +1342,10 @@ async def test_a_shared_bit_write_without_the_current_mask_sends_nothing(
     child: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.0)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)  # each read is quick
     fake.params[STATION_CHANNEL].pop(1283, None)
     sent = len(fake.received)
     async with asyncio.timeout(1):  # the real delay would wait 0.8 s between reads
-        with pytest.raises(CommandNotAppliedError, match="blind"):
+        with pytest.raises(CurrentValueUnknownError, match="blind"):
             await child.async_set_setting("notification_ignore_switch", True)
     assert all(r["cmd"] != 1283 for r in fake.received[sent:])
 
@@ -3602,9 +3713,21 @@ async def test_a_device_missing_from_the_dump_is_named_and_nothing_is_sent(
         channel=5,
     )
     hub = Station(STATION, station.session, sub_devices=[CAMERA, MOTION_SENSOR, absent])
-    with pytest.raises(CommandNotAppliedError, match=r"channels \[5\] are missing") as err:
+    with pytest.raises(CurrentValueUnknownError, match=r"channels \[5\] are missing") as err:
         await hub.async_set_mode_actions("away", {SENSOR_SN: {"notification": False}})
     assert err.value.device_sns == ("T8160P2000099999",)
+    assert fake.mode_tables_received == []
+
+
+async def test_a_flag_of_a_device_without_a_reported_mask_is_refused_unsent(
+    station: Station, fake: FakeStation
+) -> None:
+    """The dump has the device but not its action for the mode, while others report theirs."""
+    _mode_table_blocks(fake)
+    del fake.params[16][1239]
+    hub = _matrix_hub(station)
+    with pytest.raises(CurrentValueUnknownError, match="current mask on channel 16"):
+        await hub.async_set_mode_actions("away", {SENSOR_SN: {"notification": False}})
     assert fake.mode_tables_received == []
 
 
@@ -3654,6 +3777,7 @@ async def test_async_event_image_thumbnail_returns_jpeg(
     assert image.data == b"\xff\xd8JFIF\x00\x01\x02"
     assert image.content_type == JPEG_CONTENT_TYPE
     assert image.record_id == 20260916 * HISTORY_RECORD_COUNTER + 42
+    assert (image.recorded_at, image.started_at) == (None, None)  # the event carries the time
 
 
 _V8_STILL = b"v8_eufysecurity" + bytes(64)
@@ -3703,6 +3827,7 @@ async def test_async_event_image_trigger_frame_returns_hevc_keyframe(
     assert image.data == MEDIA_KEYFRAME
     assert image.content_type == HEVC_CONTENT_TYPE
     assert image.record_id == 20260916 * HISTORY_RECORD_COUNTER + 42
+    assert (image.recorded_at, image.started_at) == (None, None)  # the event has the time
 
 
 async def test_async_event_image_live_opens_the_camera(station: Station, fake: FakeStation) -> None:
@@ -3717,6 +3842,7 @@ async def test_async_event_image_live_opens_the_camera(station: Station, fake: F
     assert image.data == MEDIA_KEYFRAME
     assert image.content_type == HEVC_CONTENT_TYPE
     assert image.record_id is None
+    assert (image.recorded_at, image.started_at) == (None, None)
 
     opens = [o for o in fake.received if o["cmd"] == 1003]
     assert len(opens) == 1
@@ -8520,7 +8646,7 @@ async def test_standalone_async_camera_image_thumbnail_rejects_non_jpeg_stills(
     _assert_still_refusal(info.value, data)
 
 
-def _standalone_detection(at: datetime) -> SecurityEvent:
+def _standalone_detection(at: datetime, *, unique_id: str | None = None) -> SecurityEvent:
     return SecurityEvent(
         source=EventSource.CLOUD,
         station_sn="T8170P2000054321",
@@ -8528,25 +8654,40 @@ def _standalone_detection(at: datetime) -> SecurityEvent:
         msg_type=18,
         event_type=3102,
         event_time_ms=int(at.timestamp() * 1000),
+        unique_id=unique_id,
     )
+
+
+def _newest_event_still(fake: FakeStation, taken: datetime) -> bytes:
+    """Make the still named ``taken`` the camera's newest; its JPEG."""
+    path = f"/media/mmcblk0p1/Camera00/event/{taken:%Y%m%d%H%M%S}_snapshot.jpg"
+    fake.event_summaries = {
+        "T8170P2000054321": {"event_count": 3, "crop_hb3_path": path, "crop_cloud_path": ""}
+    }
+    image = b"\xff\xd8\xff\xe0" + f"{taken:%H%M%S}".encode() + bytes(400) + b"\xff\xd9"
+    fake.images[path] = v1_still(image, "T8170P2000054321", did=SYNTHETIC.did)
+    return image
 
 
 @pytest.mark.parametrize(
     ("still_after", "outcome"),
-    [(2.0, "image"), (-1.0, "image"), (-5.0, "not written yet"), (90.0, "replaced")],
+    [
+        (2.0, "image"),
+        (-10.0, "image"),
+        (-12.0, "image"),
+        (-15.0, "image"),
+        (-16.0, "not written yet"),
+        (-45.0, "not written yet"),
+        (30.0, "image"),
+        (31.0, "replaced"),
+    ],
 )
 async def test_a_standalone_detection_gets_its_own_still(
     standalone_station: Station, fake: FakeStation, still_after: float, outcome: str
 ) -> None:
     """The newest still counts as the detection's only within the window around it."""
     trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
-    taken = trigger + timedelta(seconds=still_after)
-    path = f"/media/mmcblk0p1/Camera00/event/{taken:%Y%m%d%H%M%S}_snapshot.jpg"
-    fake.event_summaries = {
-        "T8170P2000054321": {"event_count": 3, "crop_hb3_path": path, "crop_cloud_path": ""}
-    }
-    image = b"\xff\xd8\xff\xe0" + bytes(400) + b"\xff\xd9"
-    fake.images[path] = v1_still(image, "T8170P2000054321", did=SYNTHETIC.did)
+    image = _newest_event_still(fake, trigger + timedelta(seconds=still_after))
     event = _standalone_detection(trigger)
     if outcome == "image":
         cam_img = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
@@ -8559,6 +8700,156 @@ async def test_a_standalone_detection_gets_its_own_still(
         assert isinstance(info.value, StillNotWrittenError) is (outcome == "not written yet")
         if isinstance(info.value, StillNotWrittenError):
             assert info.value.offset == pytest.approx(still_after, abs=1.0)
+
+
+async def test_an_earlier_detections_still_is_not_a_later_ones(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A still returned for one detection is "not written yet" to the next, though its time
+    fits, until the camera has a newer one; its own detection still gets it."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    first = _standalone_detection(trigger)
+    second = _standalone_detection(trigger + timedelta(seconds=5))
+    image = _newest_event_still(fake, trigger - timedelta(seconds=9))
+    for _ in range(2):
+        shown = await standalone_station.async_event_image(first, ImageSource.THUMBNAIL)
+        assert shown.data == image
+        with pytest.raises(StillNotWrittenError, match="not written yet") as info:
+            await standalone_station.async_event_image(second, ImageSource.THUMBNAIL)
+        assert info.value.offset == -14.0
+
+    newer = _newest_event_still(fake, trigger - timedelta(seconds=4))
+    shown = await standalone_station.async_event_image(second, ImageSource.THUMBNAIL)
+    assert shown.data == newer
+    third = _standalone_detection(trigger + timedelta(seconds=10))
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(third, ImageSource.THUMBNAIL)
+
+
+async def test_a_fresh_detection_does_not_get_the_still_of_the_one_before(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A still well before the detection counts only once the camera had time to write a
+    newer one, whether or not an earlier detection was asked for."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=3))
+    event = _standalone_detection(trigger)
+    clock = SimpleNamespace(time=lambda: trigger.timestamp() + 11.9, monotonic=time.monotonic)
+    monkeypatch.setattr("eufy_home_security.station.time", clock)
+    with pytest.raises(StillNotWrittenError, match="not written yet") as info:
+        await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert info.value.offset == -3.0
+    clock.time = lambda: trigger.timestamp() + 12
+    shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert shown.data == image
+
+
+async def test_a_fresh_detection_gets_a_still_at_its_time(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=2))
+    clock = SimpleNamespace(time=trigger.timestamp, monotonic=time.monotonic)
+    monkeypatch.setattr("eufy_home_security.station.time", clock)
+    shown = await standalone_station.async_event_image(
+        _standalone_detection(trigger), ImageSource.THUMBNAIL
+    )
+    assert shown.data == image
+
+
+async def test_two_pushes_of_one_detection_a_second_apart_get_its_still(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger)
+    for after, unique_id in ((0.5, "a"), (1.5, "b")):
+        event = _standalone_detection(trigger + timedelta(seconds=after), unique_id=unique_id)
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+
+
+@pytest.mark.parametrize(
+    ("session_id", "body", "text"),
+    [
+        ("20261002204840", {"file_path": "/a/20261002204838.dat"}, "+0s from its session, +2s"),
+        ("clip-7", {"file_path": "/a/clip.dat"}, "- from its session, -"),
+        (None, {}, "- from its session, -"),
+        ("20269902204840", {}, "- from its session, -"),
+    ],
+)
+async def test_the_log_compares_the_still_with_the_names_a_push_carries(
+    *,
+    standalone_station: Station,
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    session_id: str | None,
+    body: dict[str, str],
+    text: str,
+) -> None:
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    _newest_event_still(fake, trigger - timedelta(seconds=10))
+    event = dataclasses.replace(
+        _standalone_detection(trigger), session_id=session_id, raw={"payload": json.dumps(body)}
+    )
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
+        await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+    assert f"newest still is -10.0s from the event, {text} from its clip" in caplog.text
+    assert ".dat" not in caplog.text
+
+
+async def test_a_still_serves_every_detection_of_its_recording(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A later detection of the same recording gets the returned still, and so does one at
+    the first one's time; a later one of another recording does not."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger - timedelta(seconds=5))
+    for after, unique_id in ((0, "clip1"), (0, "clip3"), (6, "clip1")):
+        event = _standalone_detection(trigger + timedelta(seconds=after), unique_id=unique_id)
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+    other = _standalone_detection(trigger + timedelta(seconds=3), unique_id="clip2")
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(other, ImageSource.THUMBNAIL)
+
+
+async def test_a_still_returned_too_early_is_still_the_nearer_detections(
+    standalone_station: Station, fake: FakeStation
+) -> None:
+    """A detection asked late gets the next one's still; the next one gets it too, since it
+    lies nearer, and from then on it is that one's."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger + timedelta(seconds=13))
+    for after in (0, 18):
+        event = _standalone_detection(trigger + timedelta(seconds=after))
+        shown = await standalone_station.async_event_image(event, ImageSource.THUMBNAIL)
+        assert shown.data == image
+    with pytest.raises(StillNotWrittenError):
+        await standalone_station.async_event_image(
+            _standalone_detection(trigger + timedelta(seconds=26)), ImageSource.THUMBNAIL
+        )
+
+
+async def test_a_still_that_failed_to_load_is_not_an_earlier_detections(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a returned still belongs to its detection."""
+    trigger = datetime(2026, 10, 2, 20, 48, 50).astimezone()
+    image = _newest_event_still(fake, trigger)
+
+    async def no_reply(path: str, *, timeout: float | None = None) -> Any:
+        raise DeviceTimeoutError("no reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(standalone_station.session, "async_fetch_still", no_reply)
+        with pytest.raises(DeviceTimeoutError):
+            await standalone_station.async_event_image(
+                _standalone_detection(trigger), ImageSource.THUMBNAIL
+            )
+    shown = await standalone_station.async_event_image(
+        _standalone_detection(trigger + timedelta(seconds=5)), ImageSource.THUMBNAIL
+    )
+    assert shown.data == image
 
 
 async def test_a_standalone_detection_passes_the_callers_timeout_to_each_query(
@@ -9545,6 +9836,48 @@ async def test_motion_test_mode_loopback(fake: FakeStation) -> None:
         await hub.async_close()
 
 
+async def test_motion_test_mode_exit_on_a_channel_its_scalar_cannot_carry(
+    fake: FakeStation,
+) -> None:
+    """The exit's scalar carries channels up to 50; nothing is sent for a higher one."""
+    for channel, error in ((50, None), (51, DeviceChannelError)):
+        hub = _loopback_motion_hub(fake)
+        hub.sub_devices = tuple(dataclasses.replace(d, channel=channel) for d in hub.sub_devices)
+        fake.params[channel] = dict(fake.params[16])
+        fake.motion_test_channels.add(channel)
+        fake.ecb_received.clear()
+        try:
+            if error is None:
+                await hub.async_set_motion_test_mode(SENSOR_SN, False)
+                assert fake.ecb_received == [(1610, 50, 0)]
+                continue
+            with pytest.raises(error) as raised:
+                await hub.async_set_motion_test_mode(SENSOR_SN, False)
+        finally:
+            await hub.async_close()
+        assert isinstance(raised.value, UnsupportedError)
+        assert fake.ecb_received == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("own_bound", [True, False], ids=["slow", "times-out"])
+async def test_motion_test_mode_that_never_connects_is_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, own_bound: bool
+) -> None:
+    """Nothing went out, so the station refused nothing."""
+    hub = _motion_test_hub()
+
+    async def connect() -> None:
+        if own_bound:
+            await asyncio.sleep(30)
+        raise DeviceTimeoutError("no handshake")
+
+    monkeypatch.setattr(hub.session, "async_connect", connect)
+    words = "not sent within 0.05 s" if own_bound else "no handshake"
+    with pytest.raises(DeviceTimeoutError, match=words):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_motion_test_mode_rejects_wrong_value_and_dump_before_notify(
     monkeypatch: pytest.MonkeyPatch, enabled: bool
@@ -9698,3 +10031,77 @@ async def test_a_split_write_looks_for_its_window_after_the_station_s_result(
     monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
     outcome = await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
     assert outcome is CommandOutcome.APPLIED
+
+
+class _ClosingStation:
+    """A station whose parts record their close; ``held`` waits for ``release`` first,
+    ``failing`` raises. ``shares``: its live calls run on the session's login."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        held: str = "",
+        failing: str = "",
+        shares: bool = False,
+    ) -> None:
+        self.closed: list[str] = []
+        self.release = asyncio.Event()
+        self._held, self._failing = held, failing
+
+        async def credentials(**_: Any) -> P2PCredentials:
+            raise AssertionError("no connect")
+
+        self.station = Station(STATION, StationSession(STATION.device_sn, credentials))
+        slot = property(lambda _station: SimpleNamespace() if shares else None)
+        monkeypatch.setattr(Station, "_rtc_slot", slot)
+        live = SimpleNamespace(close=functools.partial(self._close, "live calls"))
+        monkeypatch.setattr(self.station, "_rtc_live", live)
+        alarm, session = (functools.partial(self._close, n) for n in ("managed alarm", "session"))
+        monkeypatch.setattr(self.station._managed, "close", alarm)
+        monkeypatch.setattr(self.station.session, "async_close", session)
+        self.timer = asyncio.get_running_loop().call_later(60, lambda: None)
+        self.station._alarms.siren_expiry[0] = self.timer
+
+    async def _close(self, part: str) -> None:
+        if part == self._held:
+            await self.release.wait()
+        if part == self._failing and part not in self.closed:
+            self.closed.append(part)
+            raise RuntimeError(f"{part} did not close")
+        self.closed.append(part)
+
+
+@pytest.mark.parametrize("shares", [False, True])
+@pytest.mark.parametrize("held", ["managed alarm", "session", "live calls"])
+async def test_a_timeout_around_a_station_close_is_raised_once_it_is_closed(
+    monkeypatch: pytest.MonkeyPatch, held: str, shares: bool
+) -> None:
+    parts = _ClosingStation(monkeypatch, held=held, shares=shares)
+
+    async def bounded() -> None:
+        async with asyncio.timeout(0.01):
+            await parts.station.async_close()
+
+    closing = asyncio.create_task(bounded())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    parts.release.set()
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await closing
+    first = ["managed alarm", "live calls"] if shares else ["managed alarm"]
+    assert parts.closed == [*first, "session", "live calls"]
+    assert parts.timer.cancelled()
+
+
+@pytest.mark.parametrize("shares", [False, True])
+@pytest.mark.parametrize("failing", ["session", "live calls"])
+async def test_a_part_of_a_station_that_fails_to_close_leaves_no_other_open(
+    monkeypatch: pytest.MonkeyPatch, failing: str, shares: bool
+) -> None:
+    parts = _ClosingStation(monkeypatch, failing=failing, shares=shares)
+    with pytest.raises(RuntimeError, match=f"{failing} did not close"):
+        await parts.station.async_close()
+    assert set(parts.closed) == {"managed alarm", "session", "live calls"}
+    assert parts.timer.cancelled()

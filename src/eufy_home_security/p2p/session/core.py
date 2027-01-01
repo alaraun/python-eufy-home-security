@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import struct
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from ...exceptions import (
     CameraWakeError,
     CommandRejectedError,
     CommandUnsupportedError,
+    ProtocolError,
 )
 from ..messages import (
     CAMERA_WAKE_CODES,
@@ -30,6 +32,17 @@ if TYPE_CHECKING:
     from .recorder import SessionRecorder
 
 _LOGGER = logging.getLogger(__name__)
+
+FRAME_READ_ERRORS: Final = (
+    ProtocolError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    ArithmeticError,
+    struct.error,
+)
+"""What reading a frame of another shape than expected raises. It costs that frame only."""
 
 _RECORDING_COMMANDS = frozenset({CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW})
 

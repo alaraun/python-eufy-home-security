@@ -42,7 +42,7 @@ from eufy_home_security.devices.model_settings import (
 from eufy_home_security.devices.param_info import STATE_PARAM_INFO
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.settings import Scope, SettingUnit, mode_table_setting
-from eufy_home_security.devices.types import DeviceKind, model_for_serial
+from eufy_home_security.devices.types import DeviceKind, connects_on_demand, model_for_serial
 from eufy_home_security.exceptions import ModelDataError, UnsupportedError
 from eufy_home_security.p2p.mode_actions import ACTION_FLAGS, MODE_DELAY_CHOICES
 from eufy_home_security.testing import SYNTHETIC
@@ -321,6 +321,52 @@ def test_reached_on_demand_takes_the_app_list_or_the_battery_device_flag(
     serial: str, code: str | None, expected: bool
 ) -> None:
     assert reached_on_demand(serial, code) is expected
+
+
+@pytest.mark.parametrize(
+    ("code", "listed", "expected"),
+    [
+        ("T8191", (), True),  # the app files it under battery cameras
+        ("T8126", (), True),  # among others
+        ("T8360", (), False),
+        ("T8360", (1101, 2111), True),
+        ("T8360", (7013, 2111, 1101), True),
+        ("T8360", (1101,), False),  # a mains camera can list it
+        ("T8360", (2111,), False),
+        ("T8212", (1101, 2111), True),  # a doorbell
+        ("T85M2", (1101, 2111), False),  # a lock
+        ("T90H1", (1101, 2111), False),  # a station
+    ],
+)
+def test_reached_on_demand_without_a_settings_file_takes_the_signs_of_a_battery(
+    code: str, listed: tuple[int, ...], expected: bool
+) -> None:
+    assert code not in bundled_codes()
+    assert reached_on_demand(f"{code}P0000000001", code, listed) is expected
+
+
+def test_reached_on_demand_takes_the_serials_model_for_a_code_without_a_file() -> None:
+    """A product code the library has no file of yet, on the serial of a known battery model."""
+    assert "T9ZZZ" not in bundled_codes()
+    assert reached_on_demand("T8172P0000000001", "T9ZZZ") is True
+    assert reached_on_demand("T8410P0000000001", "T9ZZZ") is False
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        code
+        for code in bundled_codes()
+        if (model := model_for_serial(f"{code}P0000000001"))
+        and model.kind in {DeviceKind.CAMERA, DeviceKind.DOORBELL}
+    ],
+)
+def test_the_listed_parameters_of_a_model_with_a_settings_file_decide_nothing(code: str) -> None:
+    """The wired T8203 lists both, and a mains camera's entry may keep old values."""
+    serial = f"{code[:5]}P0000000001"
+    flag = settings_of(code, standalone=True).get(BATTERY_DEVICE_FLAG)
+    declared = connects_on_demand(serial) or (flag is not None and flag.default is True)
+    assert reached_on_demand(serial, code, (1101, 2111)) is declared
 
 
 @pytest.mark.parametrize(

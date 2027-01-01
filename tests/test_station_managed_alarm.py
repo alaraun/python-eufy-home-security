@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import gc
+import logging
 import math
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
 import pytest
@@ -36,10 +37,12 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
+from eufy_home_security.rtc._tasks import run_to_end
 from eufy_home_security.station import ManagedAlarm, Station
 from eufy_home_security.station.managed_alarm import ManagedAlarms
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import FakeStation
+from tests.awaited_close import WAYS, Close
 
 HUB = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -1014,6 +1017,32 @@ async def test_a_stop_during_a_close_raises_and_sends_nothing() -> None:
     assert _managed(owner.events) == [(True, None), (False, ManagedAlarmEnd.CLOSED)]
 
 
+async def test_a_close_waits_until_the_run_has_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request that takes a while to end after its cancel."""
+    requests = _Requests()
+    began, ended = asyncio.Event(), False
+
+    async def start(_device_sn: str) -> CommandOutcome:
+        nonlocal ended
+        began.set()
+        try:
+            await asyncio.sleep(5)
+        finally:
+            await asyncio.sleep(0.02)
+            ended = True
+        return CommandOutcome.DELIVERED
+
+    monkeypatch.setattr(requests, "trigger_device_alarm", start)
+    managed = ManagedAlarms(_Owner(), requests)
+    starting = asyncio.create_task(managed.start(SN, 5.0, 0.2))
+    async with asyncio.timeout(2):
+        await began.wait()
+        await run_to_end(managed.close(), logging.getLogger(__name__), "closing")
+        assert ended
+        with pytest.raises(ManagedAlarmEndedError, match="closed"):
+            await starting
+
+
 @pytest.mark.parametrize("how", ["stop", "lost"])
 async def test_a_close_in_the_same_step_as_a_stop_or_loss_sends_no_stop(how: str) -> None:
     """A stop call or a loss report and the station's close, both before the run's task
@@ -1030,7 +1059,8 @@ async def test_a_close_in_the_same_step_as_a_stop_or_loss_sends_no_stop(how: str
         stopping = asyncio.Task(managed.stop(SN), loop=loop, eager_start=True)
     else:
         managed.on_connection_lost(lost)
-    closing = asyncio.Task(managed.close(), loop=loop, eager_start=True)
+    close = run_to_end(managed.close(), logging.getLogger(__name__), "closing")
+    closing = asyncio.Task(close, loop=loop, eager_start=True)
     async with asyncio.timeout(1):
         await closing
     assert [sent for sent, _ in requests.sent] == ["start"]
@@ -1042,3 +1072,32 @@ async def test_a_close_in_the_same_step_as_a_stop_or_loss_sends_no_stop(how: str
     with pytest.raises(StationUnreachableError, match="closed") as err:
         await stopping
     assert (off.reason, off.error) == (ManagedAlarmEnd.STOPPED, err.value)
+
+
+@pytest.mark.parametrize("through", WAYS)
+async def test_a_station_close_awaited_in_its_managed_alarm_closes_the_station(
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    through: Callable[[Close], Coroutine[Any, Any, None]],
+) -> None:
+    """As a credential provider does that the alarm's request asks."""
+    station = _station(fake)
+    events = _changes(station)
+    sent: list[str] = []
+
+    async def start(device_sn: str) -> None:
+        sent.append(device_sn)
+        if len(sent) == 2:
+            await through(station.async_close)
+            raise AssertionError("the alarm ran on")
+
+    monkeypatch.setattr(station._managed._alarms, "trigger_device_alarm", start)
+    await station.async_start_managed_alarm(SN, duration=5, interval=INTERVAL)
+    task = station._managed.task
+    assert task is not None
+    done, _ = await asyncio.wait({task}, timeout=3)
+    assert done
+    assert station.session._closed
+    assert sent == [SN, SN]
+    assert _managed(events) == [(True, None), (False, ManagedAlarmEnd.CLOSED)]
+    assert _cmds(fake) == []  # no final stop

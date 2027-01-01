@@ -35,6 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
+from .devices.locks import PUSH_METHODS, PUSH_STATES, PUSH_USER_EVENTS
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
     from .cloud.status import DeviceListSource
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import GarageDoorSource, GarageDoorState
-    from .devices.locks import LockState, LockStateSource
+    from .devices.locks import LockMethod, LockState, LockStateSource
     from .devices.online import OnlineSource
     from .p2p.storage_info import StorageInfo
     from .station import StationState
@@ -712,18 +713,27 @@ class PushFieldReader:
         ``alarm_type`` is the inner ``type``, lifted only on alarm and alarm-delay
         pushes (elsewhere ``type`` means something else). ``guard_mode`` is not
         included: read it with :meth:`guard_mode`, after the event time.
+
+        ``nick_name`` is lifted on an IDENTITY_PERSON event, where the eufy app shows it as
+        the recognised person, and on a lock push whose ``event_type`` is in
+        :data:`~.devices.locks.PUSH_USER_EVENTS`, where it is the lock's user. On other
+        pushes it can be an account's name and is left unlifted.
         """
         msg_type = coerce_int(inner.get("msg_type"))
+        event_type = coerce_int(inner.get("event_type"))
+        person_name = payload_text(inner.get("person_name"))
+        if person_name is None and (
+            event_type == DetectionType.IDENTITY_PERSON or event_type in PUSH_USER_EVENTS
+        ):
+            person_name = payload_text(inner.get("nick_name"))
         alarm = msg_type in (PushMessageType.ALARM, PushMessageType.ALARM_DELAY)
         return {
             "channel": coerce_int(inner.get("channel")),
             "device_name": payload_text(inner.get("name"))
             or payload_text(inner.get("device_name")),
             "msg_type": msg_type,
-            "event_type": coerce_int(inner.get("event_type")),
-            "person_name": (
-                payload_text(inner.get("person_name")) or payload_text(inner.get("nick_name"))
-            ),
+            "event_type": event_type,
+            "person_name": person_name,
             "push_count": coerce_int(inner.get("push_count")),
             "short_form": "a" in inner,
             "alarm_type": coerce_int(inner.get("type")) if alarm else None,
@@ -764,7 +774,7 @@ _EPOCH_MS_MIN: Final = 100_000_000_000
 """An epoch value at or above this is milliseconds, below it seconds (year 5138 vs 1973)."""
 
 
-def _row_time(
+def row_time(
     value: str | None, offset: object, zone: tzinfo | None = None, near: datetime | None = None
 ) -> datetime | None:
     """A history row time (``YYYY-MM-DD HH:MM:SS`` in the row's ``±HHMM`` offset, or an
@@ -1011,7 +1021,9 @@ class SecurityEvent:
         A ``msg_type`` 14 (MOTION_SENSOR) push is MOTION whatever its ``e`` and
         ``event_type`` say, as the eufy app shows it. A doorbell press (3103) stays
         DOORBELL_PRESS on any push, as the eufy app's lock and doorbell push paths take a
-        press from the ``event_type`` alone.
+        press from the ``event_type`` alone. A code that sets a lock's state
+        (:data:`~.devices.locks.PUSH_STATES`) names no detection on a SECURITY push,
+        whatever its ``person_name`` and ``fetch_id`` say.
         """
         meanings = self._line_meanings()
         if meanings is not None and self.event_type in meanings.event_types:
@@ -1021,6 +1033,8 @@ class SecurityEvent:
         wire = _enum_or_none(DetectionType, self.event_type)
         if self.msg_type != PushMessageType.SECURITY or wire is DetectionType.DOORBELL_PRESS:
             return wire
+        if self.event_type in PUSH_STATES:
+            return None
         if self.person_name is not None:
             return DetectionType.IDENTITY_PERSON
         if self.fetch_id is None:
@@ -1032,6 +1046,16 @@ class SecurityEvent:
         if FETCH_ID_PET in (self.fetch_id, str(self.event_type)):
             return DetectionType.PET
         return wire if wire in PERSON_KINDS else DetectionType.PERSON
+
+    @property
+    def lock_method(self) -> LockMethod | None:
+        """How a lock's push says it was locked or unlocked; None for every other event,
+        a fault or offline push included.
+
+        Read from :attr:`event_type` alone (:data:`~.devices.locks.PUSH_METHODS`; declared,
+        eufy app), so it means something for a lock only.
+        """
+        return None if self.event_type is None else PUSH_METHODS.get(self.event_type)
 
     @property
     def detection_evidence(self) -> Evidence | None:
@@ -1176,12 +1200,12 @@ class HistoryRecord:
         valid offset is read in the host's zone (stations keep local time). An epoch
         value (seconds or milliseconds) is UTC. None when it does not parse.
         """
-        return _row_time(self.start_time, self.raw.get("time_zone"))
+        return row_time(self.start_time, self.raw.get("time_zone"))
 
     @property
     def ended_at(self) -> datetime | None:
         """``end_time`` as an aware time, read as :attr:`started_at`."""
-        return _row_time(self.end_time, self.raw.get("time_zone"))
+        return row_time(self.end_time, self.raw.get("time_zone"))
 
     def times_near(
         self, near: datetime, zone: tzinfo | None = None
@@ -1191,8 +1215,8 @@ class HistoryRecord:
         clock set back), as the reading nearer ``near``."""
         offset = self.raw.get("time_zone")
         return (
-            _row_time(self.start_time, offset, zone, near),
-            _row_time(self.end_time, offset, zone, near),
+            row_time(self.start_time, offset, zone, near),
+            row_time(self.end_time, offset, zone, near),
         )
 
     @property
@@ -1276,6 +1300,13 @@ class GuardModeChanged:
     ``source`` is the channel that delivered it, ``origin`` what it was taken from: the
     station's own state (``REPORT``; with ``source`` P2P a live report) or an arming
     push (``PUSH``, either channel).
+
+    ``authenticated`` speaks for the mode in force, not for the selected one: True when a
+    frame or push of proven origin (:attr:`AlarmChanged.authenticated`; a parameter dump or
+    notify also under an RSA session's own key, the cloud's copy too) named it, as a mode in
+    force or by selecting a mode other than SCHEDULE. False when SCHEDULE was reported
+    alone, since the mode in force is then the one held before; for a ``0x047F`` report of an
+    RSA session; and for the result of this client's own arm. Not part of equality.
     """
 
     station_sn: str
@@ -1283,6 +1314,7 @@ class GuardModeChanged:
     source: EventSource
     active_mode: GuardMode | int | None = None
     origin: GuardModeOrigin = GuardModeOrigin.REPORT
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1308,6 +1340,13 @@ class AlarmChanged:
     equality. ``event_time`` is the time the change carries itself (UTC): an alarm
     push's :attr:`SecurityEvent.event_time_ms`, the station's trigger time where the
     push's payload names one; None for a P2P frame or a disarm, which carry none.
+
+    ``authenticated`` says whether the frame or push behind this change proves its origin
+    and the state: True for a P2P frame under GCM and for a cloud push; a disarm that ended
+    the alarm passes on its own (:attr:`GuardModeChanged.authenticated`). False means it
+    could be forged, not that it is: a genuine station can send its state under the static
+    key, and the alarm frames of an RSA session always read False. True proves origin, not
+    freshness: a recorded frame can be sent again within the session. Not part of equality.
     """
 
     station_sn: str
@@ -1319,6 +1358,7 @@ class AlarmChanged:
     stop_source: AlarmStopSource | None = None
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
     event_time: datetime | None = None
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1338,6 +1378,7 @@ class AlarmDelayChanged:
     that moved, and the alarm's tone frame its channel once the alarm starts.
 
     ``at`` is when the library saw the frame (UTC, the host clock); not part of equality.
+    ``authenticated``: the frame came under GCM (:attr:`AlarmChanged.authenticated`).
     """
 
     station_sn: str
@@ -1348,6 +1389,7 @@ class AlarmDelayChanged:
     seconds: int | None = None
     """Seconds until the alarm sounds, on a start."""
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
+    authenticated: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1664,6 +1706,22 @@ class StationsChanged:
     added: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     source: DeviceListSource | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceListFetched:
+    """A device list the cloud answered was applied to
+    :attr:`~.client.EufySecurity.listed_devices`, whether or not anything in it changed.
+
+    Emitted for each list a discovery, a cloud-state refresh or a session probe fetched, not
+    for a cached one, once ``listed_devices`` holds it and before the :class:`DevicesChanged`
+    and :class:`StationsChanged` of the same list. Only a fetched record carries
+    :attr:`~.cloud.models.CloudDevice.mac_address`. ``left_out`` names the login scopes the
+    list has no new answer of: their devices are the ones listed last. Two overlapping calls
+    can tell the same list twice.
+    """
+
+    left_out: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2025,8 +2083,10 @@ class AlarmTracker:
     :class:`~.client.EufySecurity` holds one for the account:
 
     * :meth:`report` takes an :class:`AlarmChanged` from a station session (the
-      station's own frames, authenticated): applied at once, stamped with the host
-      clock;
+      station's alarm frames, taken under any encryption: one in clear or under the
+      static key proves nothing about its origin, see :attr:`AlarmChanged.authenticated`):
+      applied at once, stamped with the host clock. One that repeats the known state changes
+      nothing, whatever it proves;
     * :meth:`push` turns an ALARM push into an :class:`AlarmChanged`, or None. A push
       that is unauthenticated, older than :data:`ALARM_PUSH_MAX_AGE_SECONDS`, or older
       than the station's last transition (a late trigger after the alarm ended) is
@@ -2079,14 +2139,24 @@ class AlarmTracker:
             stop_source=None if alarming else _enum_or_none(AlarmStopSource, event.alarm_type),
             at=_utc_ms(now),
             event_time=None if event.event_time_ms is None else _utc_ms(event.event_time_ms),
+            authenticated=event.authenticated,
         )
 
-    def disarmed(self, station_sn: str, source: EventSource) -> AlarmChanged | None:
-        """End the station's alarm on a disarm; None when none was on."""
+    def disarmed(
+        self, station_sn: str, source: EventSource, *, authenticated: bool = False
+    ) -> AlarmChanged | None:
+        """End the station's alarm on a disarm, whose ``authenticated`` the end takes; None
+        when none was on."""
         now = self._now_ms()
         if not self._apply(station_sn, False, now):
             return None
-        return AlarmChanged(station_sn=station_sn, alarming=False, source=source, at=_utc_ms(now))
+        return AlarmChanged(
+            station_sn=station_sn,
+            alarming=False,
+            source=source,
+            at=_utc_ms(now),
+            authenticated=authenticated,
+        )
 
     def _apply(self, station_sn: str, alarming: bool, at_ms: int) -> bool:
         if self.alarming(station_sn) == alarming:
@@ -2277,6 +2347,7 @@ type Event = (
     | AccountMismatch
     | DevicesChanged
     | StationsChanged
+    | DeviceListFetched
     | StationStateChanged
     | DetectedEventsCounted
     | RecordedEventsCounted

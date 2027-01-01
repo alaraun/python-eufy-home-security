@@ -537,7 +537,7 @@ def inverse_read(kind: str, samples: Sequence[ReadSample]) -> Any:
     return {"param": cmd, "map": {s.param_value: s.value for s in samples}}
 
 
-def _member_text(part: Any) -> str | None:
+def member_text(part: Any) -> str | None:
     """A scalar member as the text a parameter holds (a string as is, a number or bool
     as its JSON text); None for anything else."""
     if isinstance(part, str):
@@ -571,8 +571,8 @@ def member_read(kind: str, samples: Sequence[ReadSample]) -> dict[str, Any] | No
         m
         for m in cast(dict[str, Any], stored[0])
         if all(
-            _member_text(cast(dict[str, Any], o).get(m)) == str_form(s.value)
-            and _member_text(cast(dict[str, Any], a).get(m)) == str_form(s.value)
+            member_text(cast(dict[str, Any], o).get(m)) == str_form(s.value)
+            and member_text(cast(dict[str, Any], a).get(m)) == str_form(s.value)
             for o, a, s in zip(stored, answers, samples, strict=True)
         )
     ]

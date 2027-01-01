@@ -17,7 +17,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from eufy_home_security.devices.types import MODELS, DeviceKind
-from eufy_home_security.exceptions import ProtocolError, UnsupportedError
+from eufy_home_security.exceptions import DeviceChannelError, ProtocolError, UnsupportedError
 from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p import _json, crypto, messages
 from eufy_home_security.p2p.messages import (
@@ -518,8 +518,10 @@ def test_a_string_command_number_outside_a_u16_is_refused(number: int) -> None:
 def test_encode_ecb_scalar_frame_rejects_non_scalar_and_bad_caller_input() -> None:
     with pytest.raises(UnsupportedError):
         messages.encode_ecb_scalar_frame(SYNTHETIC.static_key, 1167, 10, "OWNERID")  # a delay
-    with pytest.raises(ValueError, match="channel"):
+    with pytest.raises(DeviceChannelError, match="channel") as raised:
         messages.encode_ecb_scalar_frame(SYNTHETIC.static_key, 1250, 0, "OWNERID", channel=51)
+    assert isinstance(raised.value, UnsupportedError)
+    assert isinstance(raised.value, ValueError)
     with pytest.raises(ValueError, match="ASCII"):
         messages.encode_ecb_scalar_frame(SYNTHETIC.static_key, 1250, 0, "öwner")
     with pytest.raises(ValueError, match="127"):

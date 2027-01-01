@@ -288,6 +288,27 @@ async def test_a_failed_transport_ends_the_channel() -> None:
         await chan.close()
 
 
+@pytest.mark.parametrize("steps", range(6))
+async def test_a_cancelled_close_still_closes_the_transport(steps: int) -> None:
+    """``steps``: the loop steps the close has made when it is cancelled."""
+    closes: list[bool] = []
+
+    class Transport(_Pipe):
+        async def close(self) -> None:
+            closes.append(True)
+
+    chan = KcpDataChannel(Transport(asyncio.Queue(), asyncio.Queue()))
+    await asyncio.sleep(0.01)  # its tasks run
+    closing = asyncio.create_task(chan.close())
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.wait({closing})
+    await chan.close()
+    assert closes == [True]
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
 async def test_a_closed_channel_refuses_reads_and_sends() -> None:
     chan = KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()))
     reader = asyncio.ensure_future(chan.recv_message())

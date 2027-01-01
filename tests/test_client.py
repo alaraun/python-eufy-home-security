@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
 import re
+import threading
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from ipaddress import IPv4Address, IPv4Network, IPv6Network
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -26,7 +30,12 @@ from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, HttpSession, _SessionExpiredError
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
+from eufy_home_security.cloud.models import (
+    CloudDevice,
+    CloudInvite,
+    DeviceListScopes,
+    LoginCaptcha,
+)
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
 from eufy_home_security.devices.lock_routes import LockForm
@@ -88,6 +97,7 @@ from eufy_home_security.exceptions import (
     ServedByOtherAccountError,
     SessionReplacedError,
     StationUnreachableError,
+    StorageError,
     UnsupportedError,
     VideoEncryptedPictureError,
 )
@@ -124,8 +134,14 @@ from eufy_home_security.p2p.transport import RENDEZVOUS_PORT, ConnectPath, PPPPT
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.push.decode import decode_push
+from eufy_home_security.rtc._tasks import cancel_and_wait
 from eufy_home_security.station import Station
-from eufy_home_security.storage import CACHE_SECTIONS, CACHE_VERSION, MemoryStore
+from eufy_home_security.storage import (
+    CACHE_SECTIONS,
+    CACHE_VERSION,
+    MemoryStore,
+    async_forget_account,
+)
 from eufy_home_security.testing import (
     SYNTHETIC,
     FakeCloud,
@@ -143,6 +159,7 @@ from eufy_home_security.testing.cloud import (
     thing_description,
 )
 from eufy_home_security.testing.locks import FakeLock
+from tests.awaited_close import WAYS, Close
 from tests.p2p.test_transport import _PunchToServer
 
 OTHER_STATION_SN = "T8030P2000054321"
@@ -212,6 +229,7 @@ class StubCloud:
         self.scanned_codes: list[list[str]] = []
         self.device_list_source: DeviceListSource | None = "fetched"
         self.device_list_order = 0
+        self.device_list_scopes: DeviceListScopes | None = DeviceListScopes()
 
     def refused_regions(self) -> list[str]:
         return []
@@ -220,7 +238,7 @@ class StubCloud:
         self.logins.append(kwargs)
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         return [
             CloudDevice(
@@ -316,6 +334,7 @@ async def test_discover_groups_devices_under_their_station() -> None:
     assert [d.device_sn for d in home.sub_devices] == [SYNTHETIC.camera_sn]
     assert home.session.host == SYNTHETIC.station_ip
     assert home.session.expect_channels == home.channels  # every probe waits for them
+    assert home.session.paired_channels == {0}
     assert stations[OTHER_STATION_SN].session.host == "192.0.2.20"
     assert isinstance(eufy.cloud, StubCloud)
     assert eufy.cloud.logins == [
@@ -325,6 +344,7 @@ async def test_discover_groups_devices_under_their_station() -> None:
             "captcha_answer": None,
             "login_id": "lid-42",
             "force": False,
+            "scope": None,
         }
     ]
     assert store.data is not None  # the cache was persisted on close
@@ -336,7 +356,9 @@ async def test_a_new_captcha_is_asked_of_the_cloud_without_a_login() -> None:
             super().__init__(*args, **kwargs)
             self.pictures: list[str | None] = []
 
-        async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+        async def async_new_captcha(
+            self, *, login_id: str | None = None, scope: str | None = None
+        ) -> LoginCaptcha:
             self.pictures.append(login_id)
             return LoginCaptcha(captcha_id="cap-2", captcha_image="data:,", region="eu")
 
@@ -389,6 +411,7 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud)
         home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        assert home.session.paired_channels == {0}  # the camera on the station's own channel
         eufy.subscribe(events.append)
         cloud.calls.clear()
 
@@ -414,6 +437,7 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         assert eufy.listed_devices[SYNTHETIC.camera_sn].name == "Porch"
         assert NEW_CAMERA_SN in eufy.listed_devices
         assert home.session.expect_channels == {0, 1}
+        assert home.session.paired_channels == {0, 1}  # 0 is the camera's, not the station's own
         cloud.devices.remove(new)
         camera["device_channel"] = 2
         await eufy.async_refresh_cloud_state()
@@ -606,7 +630,7 @@ class BadSerialCloud(StubCloud):
     """
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         devices = await super().async_get_devices(refresh=refresh)
         return [
@@ -1440,13 +1464,10 @@ async def test_a_station_and_a_lock_needing_a_start_fetch_share_one() -> None:
 
 
 @pytest.mark.parametrize("lock", [False, True], ids=["station", "station-and-lock"])
-@pytest.mark.parametrize("before_start", ["nothing", "probe"])
-async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
-    before_start: str, lock: bool
-) -> None:
+async def test_an_on_demand_stations_cached_state_is_fetched_at_start(lock: bool) -> None:
     """A warm start gives a station reached on demand its cached state; with no list fetched
-    in this run (a session probe applies none), the loop's first round fetches the list at
-    start, not after the interval, and one fetch serves a lock no station serves too."""
+    in this run, the loop's first round fetches the list at start, not after the interval, and
+    one fetch serves a lock no station serves too."""
     device = on_demand_station("87", 1_600_000_000.0)
     devices = [device]
     if lock:
@@ -1463,8 +1484,6 @@ async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
         station = eufy.stations[ON_DEMAND_SN]
         assert station.state is not None
         assert station.state.devices[0].battery == 87
-        if before_start == "probe":
-            await eufy.async_probe_cloud_session()
         device["params"] = [{"param_type": 1101, "param_value": "50", "update_time": 1.6e9 + 1}]
         cloud.calls.clear()
         await eufy.async_start(push=False)
@@ -1478,13 +1497,13 @@ async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
 
 
 @pytest.mark.parametrize("kind", ["lock", "on-demand"])
-@pytest.mark.parametrize("fetch", ["discover", "refresh"])
+@pytest.mark.parametrize("fetch", ["discover", "refresh", "probe"])
 async def test_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
     fetch: str, kind: str
 ) -> None:
-    """A list fetched in this run (by a discovery or a cloud-state refresh) needs no start
-    fetch for a lock no station serves or a station reached on demand, also after a later
-    discovery read the cached list."""
+    """A list fetched in this run (by a discovery, a cloud-state refresh or a session probe)
+    needs no start fetch for a lock no station serves or a station reached on demand, also after
+    a later discovery read the cached list."""
     if kind == "lock":
         device = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
     else:
@@ -1501,7 +1520,10 @@ async def test_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
             await eufy.async_discover(refresh=True)
         else:
             await eufy.async_discover()
-            await eufy.async_refresh_cloud_state()
+            if fetch == "refresh":
+                await eufy.async_refresh_cloud_state()
+            else:
+                await eufy.async_probe_cloud_session()
         await eufy.async_discover()
         assert eufy.device_list_source == "cache"
         cloud.calls.clear()
@@ -4156,6 +4178,320 @@ async def test_close_is_best_effort_and_forgets_the_stations(
     assert store.data is not None  # saved despite the failure
 
 
+CLOSE_PARTS = ["refresh", "push", "station A", "station B", "unsubscribe", "save"]
+
+
+class ClosingClient:
+    """A client whose parts record their end in ``ended``; those in ``held`` wait for
+    ``release`` first, and ``entered`` says that one does."""
+
+    def __init__(self, *held: str) -> None:
+        self.ended: list[str] = []
+        self.held = held
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        parts = self
+
+        class Store(MemoryStore):
+            async def async_save(self, data: dict[str, Any]) -> None:
+                await parts.end("save")
+
+        self.eufy = EufySecurity(no_session(), SYNTHETIC.email, "pw", store=Store())
+        self.eufy._push = cast("Any", SimpleNamespace(async_stop=lambda: self.end("push")))
+        self.eufy._unsubs.append(lambda: self.ended.append("unsubscribe"))
+        for serial in ("A", "B"):
+            stop = partial(self.end, f"station {serial}")
+            self.eufy.stations[serial] = cast(
+                "Station", SimpleNamespace(serial=serial, async_close=stop)
+            )
+
+    async def end(self, part: str) -> None:
+        if part in self.held and not self.release.is_set():
+            self.entered.set()
+            await self.release.wait()
+        self.ended.append(part)
+
+    async def _refresh(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await self.end("refresh")
+
+    async def start(self) -> EufySecurity:
+        await self.eufy.cache.async_load()
+        self.eufy._cloud_state_task = asyncio.create_task(self._refresh())
+        await asyncio.sleep(0)
+        return self.eufy
+
+
+@pytest.mark.parametrize("held", ["refresh", "push", "station A", "station B", "save"])
+async def test_a_timeout_around_a_close_is_raised_once_everything_has_ended(held: str) -> None:
+    parts = ClosingClient(held)
+    eufy = await parts.start()
+
+    async def bounded() -> None:
+        async with asyncio.timeout(0.01):
+            await eufy.async_close()
+
+    closing = asyncio.create_task(bounded())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        parts.release.set()
+        with pytest.raises(TimeoutError):
+            await closing
+    assert parts.ended == CLOSE_PARTS
+    assert eufy.stations == {}
+
+
+@pytest.mark.parametrize("through", WAYS)
+@pytest.mark.parametrize("ender", ["_cloud_state_task", "_trial"])
+async def test_a_close_awaited_in_a_task_it_ends_closes_everything(
+    ender: str, through: Callable[[Close], Coroutine[Any, Any, None]]
+) -> None:
+    """The client's list refresh or country trial, as a password callable does."""
+    parts = ClosingClient()
+    eufy = await parts.start()
+    ran_on = False
+
+    async def runs() -> None:
+        nonlocal ran_on
+        await through(eufy.async_close)
+        ran_on = True
+
+    refresh = eufy._cloud_state_task
+    task = asyncio.create_task(runs())
+    setattr(eufy, ender, task)
+    done, _ = await asyncio.wait({task}, timeout=2)
+    assert done
+    assert task.cancelled()
+    assert not ran_on
+    assert parts.ended == (CLOSE_PARTS if ender == "_trial" else CLOSE_PARTS[1:])
+    assert eufy.stations == {}
+    if ender != "_trial" and refresh is not None:
+        await cancel_and_wait(refresh)  # replaced above
+
+
+async def test_a_close_goes_on_past_a_country_trial_when_every_task_is_cancelled() -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+    release = asyncio.Event()
+
+    async def trial() -> Any:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+
+    eufy._trial = asyncio.create_task(trial())
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(eufy.async_close())
+    await asyncio.sleep(0)
+    for task in asyncio.all_tasks() - {asyncio.current_task()}:
+        task.cancel()
+    async with asyncio.timeout(2):
+        await asyncio.wait({closing})
+    assert closing.cancelled()
+    assert parts.ended == CLOSE_PARTS
+
+
+async def test_a_cancelled_close_whose_save_fails_ends_cancelled(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=client_module.__name__)
+    parts = ClosingClient("station A")
+    eufy = await parts.start()
+    failing = AsyncMock(side_effect=StorageError("disk full"))
+    monkeypatch.setattr(eufy.cache._store, "async_save", failing)
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        closing.cancel()
+        await asyncio.sleep(0)
+        parts.release.set()
+        await asyncio.wait({closing})
+    assert closing.cancelled()
+    assert "closing the client failed: StorageError('disk full')" in caplog.text
+
+
+async def test_a_close_logs_the_error_that_ended_the_refresh_and_stops_the_rest(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+
+    async def broken() -> None:
+        raise RuntimeError("a bug in the refresh")
+
+    eufy._cloud_state_task = asyncio.create_task(broken())
+    await asyncio.sleep(0)
+    await eufy.async_close()
+    assert parts.ended == CLOSE_PARTS[1:]
+    (record,) = [r for r in caplog.records if "cloud state refresh" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info
+    assert str(record.exc_info[1]) == "a bug in the refresh"
+
+
+@pytest.mark.parametrize("held", ["refresh", "push", "station A", "save"])
+async def test_a_second_close_ends_what_an_interrupted_one_left(held: str) -> None:
+    """Every task cancelled, as when the loop ends: the part under way is cut short, the
+    close goes on with the rest, and the next one ends that part. Only one close saves."""
+    parts = ClosingClient(held)
+    eufy = await parts.start()
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+        await asyncio.wait({closing})
+        assert closing.cancelled()
+        rest = [part for part in CLOSE_PARTS if part != held]
+        assert [part for part in parts.ended if part != held] == rest
+        parts.release.set()
+        await eufy.async_close()
+    ends = [part for part in parts.ended if part != "save"]
+    if held == "refresh":  # its task is gone with the cancel
+        ends.insert(0, held)
+    assert sorted(ends) == sorted(CLOSE_PARTS[:-1])
+    assert parts.ended.count("save") == 1
+    assert eufy.stations == {}
+
+
+async def test_a_second_close_during_a_close_does_not_wait_for_the_first() -> None:
+    parts = ClosingClient("station A")
+    eufy = await parts.start()
+    closing = asyncio.create_task(eufy.async_close())
+    async with asyncio.timeout(2):
+        await parts.entered.wait()
+        await eufy.async_close()
+        assert not closing.done()
+        assert parts.ended == ["refresh", "push", "unsubscribe", "save"]
+        parts.release.set()
+        await closing
+    assert parts.ended[4:] == ["station A", "station B"]  # nothing saved after a close returned
+
+
+async def test_a_close_started_inside_an_event_callback_has_begun_when_it_returns() -> None:
+    parts = ClosingClient()
+    eufy = await parts.start()
+    closes: list[asyncio.Task[None]] = []
+
+    def on_event(event: Event) -> None:
+        if closes:
+            return
+        loop = asyncio.get_running_loop()
+        closes.append(asyncio.Task(eufy.async_close(), loop=loop, eager_start=True))
+        assert eufy._closed
+
+    eufy.subscribe(on_event)
+    eufy._on_push_listening(True, None)
+    async with asyncio.timeout(2):
+        await closes[0]
+    assert parts.ended == CLOSE_PARTS
+
+
+async def test_a_start_still_running_at_the_close_asks_and_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its push part ends after the close; its local part would refresh the list for a
+    lock no station serves, now and on its interval."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_self: StubPush) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(StubPush, "async_start", held)
+    cloud = FakeCloud(devices=[wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store, cloud_state_refresh=0.01)
+        await eufy.async_discover()
+        starting = asyncio.create_task(eufy.async_start())
+        await entered.wait()
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten, asked = copy.deepcopy(store.data), len(cloud.calls)
+        release.set()
+        await starting
+        await asyncio.sleep(0.05)
+        assert store.data == forgotten
+        assert len(cloud.calls) == asked
+        await eufy.async_close()
+        assert store.data == forgotten
+
+
+async def test_a_refresh_still_loading_model_data_at_the_close_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client with a lock and no station loads that data before it asks the cloud."""
+    cloud = FakeCloud(devices=[wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    entered, release = threading.Event(), threading.Event()
+
+    def held(_codes: object) -> None:
+        entered.set()
+        release.wait(5)
+
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store)
+        await eufy.async_discover()
+        monkeypatch.setattr("eufy_home_security.client.load_device_data", held)
+        refresh = asyncio.create_task(eufy.async_refresh_cloud_state())
+        await asyncio.to_thread(entered.wait, 5)
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten = copy.deepcopy(store.data)
+        release.set()
+        await asyncio.wait({refresh})
+        assert store.data == forgotten
+        assert isinstance(refresh.exception(), StorageError)
+
+
+async def test_a_station_read_still_running_at_the_close_saves_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cloud refresh that follows the read lists the account's lock again."""
+    cloud = FakeCloud(devices=[station_device(), camera_device(), wifi_lock(WIFI_LOCK_SN)])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_station: Station, *, wake: bool = False) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(Station, "async_update", held)
+    async with aiohttp.ClientSession() as http, asyncio.timeout(5):
+        eufy = account(http, cloud, store=store)
+        (station,) = await eufy.async_discover()
+        reading = asyncio.create_task(station.async_get_config(refresh=True))
+        await entered.wait()
+        await eufy.async_close()
+        await async_forget_account(store)
+        forgotten = copy.deepcopy(store.data)
+        release.set()
+        await asyncio.wait({reading})
+        assert store.data == forgotten
+        assert isinstance(reading.exception(), StorageError)
+
+
+async def test_a_close_whose_save_fails_writes_nothing_later() -> None:
+    """The account may be forgotten right after it: a late save would bring it back."""
+
+    class FailingStore(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            raise StorageError("disk full")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(http, SYNTHETIC.email, "pw", store=FailingStore())
+        await eufy.cache.async_load()
+        eufy.cache.schedule_save(3600)
+        with pytest.raises(StorageError):
+            await eufy.async_close()
+    assert not eufy.cache.cancel_scheduled_save()
+
+
 # ── diagnostics: the redacted cache summary ─────────────────────────────────
 
 _ECC_KEY = "5eed" * 16  # a synthetic cipher-40 key (hex)
@@ -4177,6 +4513,7 @@ def _populated_store() -> MemoryStore:
         "guard_event_ms": {SYNTHETIC.station_sn: int(now * 1000)},
     }
     doc["replaced"] = {"at": int(now)}
+    doc["refused_passwords"] = "synthetic-salt$synthetic-hash"
     doc["refresh_attempts"] = {"owner": now - 60}
     station = doc["stations"][SYNTHETIC.station_sn]
     station["key_refresh"] = now - 30
@@ -5007,7 +5344,8 @@ async def test_a_lock_that_is_its_own_station_reads_its_battery_from_the_device_
         ("T8530P0000000000", True, True),  # a lock off the list, the battery device flag
         ("T84A1P0000000000", False, False),  # wired wall light: the flag declared False
         ("T8203P0000000000", False, True),  # a doorbell listing a battery, without the flag
-        ("T8191P0000000000", False, None),  # a camera without settings: unknown
+        ("T8191P0000000000", True, None),  # no settings; a battery camera by the app's category
+        ("T8360P0000000000", False, None),  # a camera without settings: unknown
         ("T8030P0000000000", False, False),  # a HomeBase: declares no battery level
     ],
 )
@@ -5021,6 +5359,41 @@ async def test_a_station_is_reached_on_demand_by_the_app_list_or_the_battery_dev
         assert station.connects_on_demand is on_demand
         assert station.has_battery() is battery
         await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("own_station", "listed", "on_demand"),
+    [(True, (1101, 2111), True), (True, (1101,), False), (False, (1101, 2111), False)],
+    ids=["both", "no charging source", "paired"],
+)
+def test_a_camera_without_settings_is_reached_on_demand_by_its_own_list_entry(
+    own_station: bool, listed: tuple[int, ...], on_demand: bool
+) -> None:
+    """A camera paired to a HomeBase lists both on mains too."""
+    sn = "T8360P0000000000"
+    entry = standalone_device(
+        sn, params=[{"param_type": pid, "param_value": "1"} for pid in listed]
+    ) | ({} if own_station else {"parent_sn": SYNTHETIC.station_sn})
+    device = CloudDevice.from_api(entry)
+    assert (sn in client_module._on_demand_stations([device])) is on_demand
+
+
+async def test_a_camera_reached_on_demand_by_its_list_entry_stays_so_after_a_restart() -> None:
+    """The cached entry decides as the fetched one, for the station and the setup choice."""
+    params = [
+        {"param_type": pid, "param_value": "1", "update_time": 1600000000.0} for pid in (1101, 2111)
+    ]
+    store = MemoryStore()
+    cloud = FakeCloud(devices=[standalone_device("T8360P0000000000", params=params)])
+    async with aiohttp.ClientSession() as http:
+        for _ in range(2):
+            eufy = account(http, cloud, store=store)
+            (station,) = await eufy.async_discover()
+            assert station.connects_on_demand is True
+            (choice,) = await eufy.async_station_choices(timeout=0.1)
+            assert choice.connects_on_demand is True
+            await eufy.async_close()
+    assert cloud.calls.count("devices") == 1
 
 
 @pytest.mark.parametrize(
@@ -5522,7 +5895,7 @@ class FirmwareCloud(StubCloud):
         self.checks: list[tuple[str, str, str]] = []
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         return [
             CloudDevice(
@@ -5616,17 +5989,14 @@ def _problems(events: list[Event]) -> list[CloudProblem]:
     return [e for e in events if isinstance(e, CloudProblem)]
 
 
-async def test_the_session_probe_fetches_once_and_applies_nothing() -> None:
+async def test_the_session_probe_fetches_the_list_once() -> None:
     async with aiohttp.ClientSession() as http:
         cloud = FakeCloud()
         eufy = account(http, cloud)
         await eufy.async_discover()
-        events: list[Event] = []
-        eufy.subscribe(events.append)
         cloud.calls.clear()
         await eufy.async_probe_cloud_session()
         assert cloud.calls == ["devices", "houses"]
-        assert events == []  # no DevicesChanged, no CloudProblem
         await eufy.async_close()
 
 
@@ -5885,6 +6255,7 @@ async def test_the_link_path_is_saved_only_when_it_changes(
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud, store=store)
         stations = {s.serial: s for s in await eufy.async_discover()}
+        saves.clear()  # the discovery's: its first accepted call
         session = stations[SYNTHETIC.station_sn].session
         up = ConnectionChanged(station_sn=SYNTHETIC.station_sn, connected=True)
         eufy._on_station_event(up)  # still lan
@@ -6138,6 +6509,7 @@ async def test_a_station_whose_lan_reply_is_blocked_shows_it_on_its_lan_path(
     assert fake.searches > 0  # searched at its address, and ignored
 
 
+@pytest.mark.real_param_settle
 async def test_no_local_networks_means_no_station_is_on_link(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6278,12 +6650,12 @@ async def test_an_unbundled_model_is_listed_read_only_after_one_request() -> Non
 
 
 # T81A0: a serial prefix whose bundled settings declare the flag; the cloud's code wins.
-@pytest.mark.parametrize("sn", ["T8191P0000000000", "T81A0P0000000000"])
+@pytest.mark.parametrize("sn", ["T8360P0000000000", "T81A0P0000000000"])
 @pytest.mark.parametrize("listed_battery", [True, False])
 async def test_an_unbundled_station_keeps_a_held_session_whatever_its_listing(
     sn: str, listed_battery: bool
 ) -> None:
-    """The decision reads bundled settings of the cloud's product code only: a cloud
+    """The decision reads no thing description the cloud serves: a cloud
     listing that may arrive on a later discovery cannot change it after the station is
     built."""
     td = unbundled_td()
@@ -7515,3 +7887,23 @@ async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> No
                 await eufy.async_close()
     finally:
         fake.stop()
+
+
+async def test_a_change_made_while_a_close_saves_writes_nothing_later() -> None:
+    gate, started = asyncio.Event(), asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            started.set()
+            await gate.wait()
+            await super().async_save(data)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(http, SYNTHETIC.email, "pw", store=Store())
+        await eufy.cache.async_load()
+        close = asyncio.create_task(eufy.async_close())
+        await started.wait()
+        eufy.cache.schedule_save(3600)
+        gate.set()
+        await close
+    assert not eufy.cache.cancel_scheduled_save()
