@@ -9,6 +9,9 @@ the call's ICE as all of a live call's packets (so with no SRTCP index to keep):
   sender report and its age), about every :data:`REPORT_INTERVAL`;
 - in front of the next part, when the picture cannot go on, a picture loss indication (PLI,
   RFC 4585 section 6.3.1) for the video's SSRC: the request for a new keyframe;
+- a receiver estimated maximum bitrate (REMB): :data:`REMB_BITRATE` for the SSRCs of the
+  report, halved when packets were lost, down to :data:`REMB_FLOOR`. The first one goes out at once and is repeated every :data:`EARLY_INTERVAL` until
+  video comes, so the sender knows it before it paces the first keyframe;
 - a receiver reference time (RFC 3611 section 4.4).
 
 A keyframe is asked for at once when the receiver begins to wait for one (packets lost, a
@@ -17,7 +20,12 @@ keyframe without its parameter sets or one that does not open), again every
 not; never twice within :data:`KEYFRAME_WAIT`, and on the timers only while video packets
 arrive and no keyframe is arriving. The app has lost packets sent again first (NACK) and asks for
 a keyframe when that fails; the client sends no NACK, so it asks as soon as the packets are given
-up. NACK, REMB and transport-wide congestion feedback are not sent, nor reports on the audio.
+up. NACK and transport-wide congestion feedback are not sent, nor reports on the audio.
+The REMB names no measured bitrate (library choice), so a path that cannot carry the first one
+loses packets until it is lowered; after :data:`REMB_RISE` without a loss it doubles again, up to
+:data:`REMB_BITRATE`. Without any, an NVR S4 Max
+(T8N00) paces a keyframe over 0.6 s or more, and a large one does not come whole at the start of a
+view; with one that comes only after the first video packet, the first two still do not (reported).
 Declared (eufy app); see ``docs/protocol/rtc-signaling.md`` § Feedback.
 """
 
@@ -43,7 +51,12 @@ _LOGGER = logging.getLogger(__name__)
 FEEDBACK_SSRC: Final = 1
 """The sender SSRC of the feedback: the eufy app's for a client that sends no video."""
 REPORT_INTERVAL: Final = 1.0
-"""The mean time between two receiver reports; each wait is 0.5 to 1.5 of it, the first 0.5."""
+"""The mean time between two receiver reports once video came; each wait is 0.5 to 1.5 of it."""
+EARLY_INTERVAL: Final = 0.1
+"""The time between two reports before the first video packet (library choice)."""
+EARLY_PERIOD: Final = 20.0
+"""How long from the connection on the reports go out every :data:`EARLY_INTERVAL` without video;
+then they wait as they do once video came."""
 REPORT_STALE: Final = 8.0
 """An SSRC silent this long is left out of the reports."""
 KEYFRAME_WAIT: Final = 0.2
@@ -63,6 +76,19 @@ RTCP_RR: Final = 201
 RTCP_PSFB: Final = 206
 RTCP_XR: Final = 207
 _PLI: Final = 1
+_REMB: Final = 15
+REMB_BITRATE: Final = 20_000_000
+"""The bandwidth, in bits per second, the client says it can take (library choice, not measured:
+above what a 4K camera sends; the eufy app measures it, at most 30 Mbit/s)."""
+REMB_FLOOR: Final = 1_250_000
+"""The lowest bandwidth the client names (library choice): about what an NVR S4 Max spreads a
+keyframe over without a REMB (0.6 s for one of 100 packets)."""
+REMB_HOLD: Final = 0.5
+"""The least time between two halvings: packets lost before the sender knew the last one do not
+lower it again."""
+REMB_RISE: Final = 10.0
+"""The time without a loss after which the bandwidth doubles again, up to :data:`REMB_BITRATE`."""
+_REMB_MANTISSA_BITS: Final = 18
 _NTP_EPOCH: Final = 2_208_988_800
 """Seconds from the NTP epoch (1900) to the Unix one."""
 
@@ -146,6 +172,23 @@ def picture_loss(ssrc: int) -> bytes:
     return struct.pack("!BBHII", 0x80 | _PLI, RTCP_PSFB, 2, FEEDBACK_SSRC, ssrc)
 
 
+def bandwidth_estimate(ssrcs: list[int], bitrate: int) -> bytes:
+    """A receiver estimated maximum bitrate (REMB, draft-alvestrand-rmcat-remb-03): the
+    ``bitrate`` the client can take over all of ``ssrcs``."""
+    exponent = max(0, bitrate.bit_length() - _REMB_MANTISSA_BITS)
+    return struct.pack(
+        f"!BBHII4sI{len(ssrcs)}I",
+        0x80 | _REMB,
+        RTCP_PSFB,
+        4 + len(ssrcs),
+        FEEDBACK_SSRC,
+        0,
+        b"REMB",
+        len(ssrcs) << 24 | exponent << _REMB_MANTISSA_BITS | bitrate >> exponent,
+        *ssrcs,
+    )
+
+
 def reference_time(unix_time: float) -> bytes:
     """An extended report with the receiver reference time ``unix_time`` (seconds)."""
     ntp = int((unix_time + _NTP_EPOCH) * 0x100000000) & 0xFFFFFFFFFFFFFFFF
@@ -190,7 +233,8 @@ class MediaFeedback:
         self._reception: OrderedDict[int, Reception] = OrderedDict()
         self._sender_reports: OrderedDict[int, tuple[int, float]] = OrderedDict()
         now = clock()
-        self._report_at = now + REPORT_INTERVAL / 2
+        self._report_at = now
+        self._early_until = now + EARLY_PERIOD
         self._frame_at = now
         """When the wait for a frame began: the last frame, request or elapsed wait."""
         self._asked_at: float | None = None
@@ -200,6 +244,10 @@ class MediaFeedback:
         """When the last packet of a keyframe came."""
         self._breaks = 0
         self._broken = False
+        self._bitrate = REMB_BITRATE
+        self._lost = 0
+        self._lowered_at: float | None = None
+        self._steady_since = now
         self._wake = asyncio.Event()
         receiver.on_video = self.video
 
@@ -255,15 +303,33 @@ class MediaFeedback:
         self._asked_at = self._frame_at = now
         return ssrc
 
+    def estimate(self, now: float) -> int:
+        """The bitrate to name at ``now``: half the last one when packets were lost since."""
+        lost, self._lost = self._receiver.stats.lost > self._lost, self._receiver.stats.lost
+        held = self._lowered_at is not None and now - self._lowered_at < REMB_HOLD
+        if lost and not held:
+            self._bitrate = max(REMB_FLOOR, self._bitrate // 2)
+            self._lowered_at = now
+        if lost:
+            self._steady_since = now
+        elif now - self._steady_since >= REMB_RISE:
+            self._bitrate = min(REMB_BITRATE, self._bitrate * 2)
+            self._steady_since = now
+        return self._bitrate
+
     def compound(self, now: float, ask: int | None) -> bytes:
         """The compound packet at ``now``, with a keyframe request to SSRC ``ask``."""
-        blocks = [
-            reception.block(ssrc, self._sender_reports.get(ssrc), now)
+        heard = [
+            ssrc
             for ssrc, reception in self._reception.items()
             if now - reception.heard < REPORT_STALE
         ]
+        blocks = [
+            self._reception[ssrc].block(ssrc, self._sender_reports.get(ssrc), now) for ssrc in heard
+        ]
         request = b"" if ask is None else picture_loss(ask)
-        return receiver_report(blocks) + request + reference_time(self._wall_clock())
+        estimate = bandwidth_estimate(heard, self.estimate(now))
+        return receiver_report(blocks) + request + estimate + reference_time(self._wall_clock())
 
     async def run(self) -> None:
         """Send the feedback until cancelled; a send that fails is logged at DEBUG."""
@@ -272,7 +338,11 @@ class MediaFeedback:
             now = self._clock()
             ask = self.take_request(now)
             if ask is not None or now >= self._report_at:
-                self._report_at = now + REPORT_INTERVAL * self._rng.uniform(0.5, 1.5)
+                self._report_at = now + (
+                    EARLY_INTERVAL
+                    if self._video is None and now < self._early_until
+                    else REPORT_INTERVAL * self._rng.uniform(0.5, 1.5)
+                )
                 try:
                     await self._send(self.compound(now, ask))
                 except (EufySecurityError, OSError) as err:

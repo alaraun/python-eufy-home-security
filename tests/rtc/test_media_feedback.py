@@ -14,6 +14,7 @@ from eufy_home_security.rtc import media_feedback as mod
 from eufy_home_security.rtc.frame_crypto import MediaCipher
 from eufy_home_security.rtc.live_call import start_live
 from eufy_home_security.rtc.live_media import RtcMediaReceiver
+from eufy_home_security.rtc.media import RtpPacket
 from eufy_home_security.rtc.media_feedback import (
     MediaFeedback,
     Reception,
@@ -284,10 +285,11 @@ async def test_a_break_sends_the_request_without_waiting_for_a_timer(
     task = asyncio.ensure_future(bench.feedback.run())
     try:
         await asyncio.sleep(0.02)
-        assert bench.sent == []
+        assert len(bench.sent) == 1  # the first report
+        bench.sent.clear()
         bench.feed(*bench.unit(nals=NO_SETS[H264]))
         await asyncio.sleep(0.05)
-        assert [[p[0] for p in rtcp_packets(sent)] for sent in bench.sent] == [[201, 206, 207]]
+        assert [[p[0] for p in rtcp_packets(sent)] for sent in bench.sent] == [[201, 206, 206, 207]]
     finally:
         task.cancel()
 
@@ -337,18 +339,72 @@ def test_the_compound_packet_is_report_request_reference_time() -> None:
     bench = playing()
     bench.feedback.rtcp(bytes.fromhex("80c800065ec0ffeee900000140000000000000000000000100000002"))
     bench.now += 0.25
-    report, request, reference = rtcp_packets(bench.feedback.compound(bench.now, VIDEO_SSRC))
+    report, request, estimate, reference = rtcp_packets(
+        bench.feedback.compound(bench.now, VIDEO_SSRC)
+    )
     assert (report[:2], request[:2], reference[:2]) == ((201, 1), (206, 1), (207, 0))
+    assert estimate[:2] == (206, 15)
+    assert estimate[2][16:] == VIDEO_SSRC.to_bytes(4)
     assert report[2][4:8] == VIDEO_SSRC.to_bytes(4)
     assert report[2][20:28].hex() == "0001400000004000"  # the report's time, 0.25 s ago
     kinds = [p[:2] for p in rtcp_packets(bench.feedback.compound(bench.now, None))]
-    assert kinds == [(201, 1), (207, 0)]
+    assert kinds == [(201, 1), (206, 15), (207, 0)]
+
+
+def test_the_bandwidth_estimate_names_the_bitrate_and_the_video() -> None:
+    """draft-alvestrand-rmcat-remb-03 section 2.2: 6 bits of exponent, 18 of mantissa."""
+    packet = mod.bandwidth_estimate([VIDEO_SSRC, 7], 20_000_000)
+    assert packet[:4].hex() == "8fce0006"
+    assert packet[4:16] == mod.FEEDBACK_SSRC.to_bytes(4) + bytes(4) + b"REMB"
+    word = int.from_bytes(packet[16:20])
+    assert word >> 24 == 2
+    assert (word & 0x3FFFF) << (word >> 18 & 0x3F) == 20_000_000
+    assert packet[20:] == VIDEO_SSRC.to_bytes(4) + (7).to_bytes(4)
+    assert mod.bandwidth_estimate([], 5_000)[16:].hex() == "00001388"  # no exponent needed
+
+
+def test_the_bandwidth_estimate_goes_out_before_the_first_video() -> None:
+    """It then names no SSRC: the sender's is not known yet."""
+    bench = Bench()
+    report, estimate, reference = rtcp_packets(bench.feedback.compound(bench.now, None))
+    assert (report[:2], estimate[:2], reference[:2]) == ((201, 0), (206, 15), (207, 0))
+    assert estimate[2][-4:].hex() == "001e625a"
+
+
+def test_lost_packets_halve_the_bandwidth_estimate_down_to_the_floor() -> None:
+    bench = playing()
+    assert bench.feedback.estimate(bench.now) == 20_000_000
+    lose_a_packet(bench)
+    word = int.from_bytes(rtcp_packets(bench.feedback.compound(bench.now, None))[1][2][12:16])
+    assert (word & 0x3FFFF) << (word >> 18 & 0x3F) == 10_000_000
+    bench.receiver.stats.lost += 5
+    assert bench.feedback.estimate(bench.now + 0.4) == 10_000_000  # sent before it could know
+    assert bench.feedback.estimate(bench.now + 9) == 10_000_000  # no loss since: it stays
+    bench.receiver.stats.lost += 1
+    assert bench.feedback.estimate(bench.now + 9.1) == 5_000_000
+    bench.receiver.stats.lost += 1
+    assert bench.feedback.estimate(bench.now + 9.7) == 2_500_000  # 0.6 s later: lowered again
+    named = []
+    for second in range(11, 14):
+        bench.receiver.stats.lost += 1
+        named.append(bench.feedback.estimate(bench.now + second))
+    assert named == [1_250_000, 1_250_000, 1_250_000]
+
+
+def test_the_bandwidth_estimate_rises_again_after_10_s_without_a_loss() -> None:
+    bench = playing()
+    lose_a_packet(bench)
+    assert bench.feedback.estimate(bench.now) == 10_000_000
+    bench.receiver.stats.lost += 1
+    named = [bench.feedback.estimate(bench.now + s) for s in (1, 10.9, 11.1, 21, 21.2, 40)]
+    assert named == [5_000_000, 5_000_000, 10_000_000, 10_000_000, 20_000_000, 20_000_000]
 
 
 def test_a_silent_ssrc_leaves_the_report_after_8_s() -> None:
     bench = playing()
     assert rtcp_packets(bench.feedback.compound(bench.now + 7.9, None))[0][1] == 1
-    assert rtcp_packets(bench.feedback.compound(bench.now + 8, None))[0][1] == 0
+    report, estimate, _ = rtcp_packets(bench.feedback.compound(bench.now + 8, None))
+    assert (report[1], estimate[2][16:]) == (0, b"")
 
 
 def test_forward_error_correction_is_no_video_of_the_report() -> None:
@@ -372,11 +428,13 @@ def test_the_ssrcs_kept_are_bounded() -> None:
     assert len(bench.feedback._sender_reports) == 16
 
 
-async def test_the_first_report_comes_after_half_the_interval_then_at_random_waits(
+async def test_reports_go_out_at_once_and_often_until_video_then_at_random_waits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert (mod.REPORT_INTERVAL, mod.KEYFRAME_WAIT, mod.FRAME_WAIT) == (1.0, 0.2, 3.0)
+    assert (mod.EARLY_INTERVAL, mod.REPORT_INTERVAL) == (0.1, 1.0)
+    assert (mod.KEYFRAME_WAIT, mod.FRAME_WAIT) == (0.2, 3.0)
     monkeypatch.setattr(mod, "REPORT_INTERVAL", 0.2)
+    monkeypatch.setattr(mod, "KEYFRAME_WAIT", 10.0)
     loop = asyncio.get_running_loop()
     at: list[float] = []
     spread: list[tuple[float, float]] = []
@@ -390,18 +448,47 @@ async def test_the_first_report_comes_after_half_the_interval_then_at_random_wai
             return b
 
     receiver = RtcMediaReceiver(None, trailer_channel=None)
+    feedback = MediaFeedback(send, receiver, rng=Spread())
     began = loop.time()
-    task = loop.create_task(MediaFeedback(send, receiver, rng=Spread()).run())
-    await asyncio.sleep(0.55)
+    task = loop.create_task(feedback.run())
+    await asyncio.sleep(0.15)
+    assert spread == []
+    sender = FakeRtcMediaSender(H264, key=None, trailer_channel=None, ssrc=VIDEO_SSRC)
+    for packet in sender.access_unit(delta_frame(H264), 0):
+        read = RtpPacket.read(packet)
+        assert isinstance(read, RtpPacket)
+        feedback.video(read, True)
+    await asyncio.sleep(0.4)
     task.cancel()
-    assert [round(t - began, 1) for t in at] == [0.1, 0.4]
+    assert [round(t - began, 1) for t in at] == [0.0, 0.1, 0.2, 0.5]
     assert spread == [(0.5, 1.5)] * 2
-    assert receiver.stats.reports_sent == 2
+    assert receiver.stats.reports_sent == 4
     assert receiver.stats.keyframes_requested == 0
 
 
+async def test_the_frequent_reports_end_when_no_video_comes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert mod.EARLY_PERIOD == 20.0
+    monkeypatch.setattr(mod, "EARLY_PERIOD", 0.25)
+    monkeypatch.setattr(mod, "KEYFRAME_WAIT", 10.0)
+    loop = asyncio.get_running_loop()
+    at: list[float] = []
+
+    async def send(_datagram: bytes) -> None:
+        at.append(loop.time())
+
+    feedback = MediaFeedback(send, RtcMediaReceiver(None, trailer_channel=None))
+    began = loop.time()
+    task = loop.create_task(feedback.run())
+    await asyncio.sleep(0.7)
+    task.cancel()
+    # The report at 0.3 s is past the period: the next one waits 0.5 to 1.5 s.
+    assert [round(t - began, 1) for t in at] == [0.0, 0.1, 0.2, 0.3]
+
+
 async def test_a_failed_send_does_not_end_the_feedback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mod, "REPORT_INTERVAL", 0.02)
+    monkeypatch.setattr(mod, "EARLY_INTERVAL", 0.02)
     tries: list[int] = []
 
     async def send(_datagram: bytes) -> None:
@@ -447,19 +534,22 @@ async def test_the_picture_goes_on_after_a_loss(codec: VideoCodec) -> None:
     assert stream.receive_stats.lost > 0
 
 
-async def test_a_call_without_loss_reports_and_asks_for_nothing() -> None:
+async def test_a_call_without_loss_reports_and_asks_for_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mod, "REPORT_INTERVAL", 0.2)
     device = FakeLiveDevice(sender_report_interval=0.1)
     try:
         async with asyncio.timeout(5):
             stream, _client = await view(device)
-            while len(device.rtcp) < 2:
+            while not device.rtcp or rtcp_packets(device.rtcp[-1])[0][2][20:24] in (b"", bytes(4)):
                 await anext(stream)
             await stream.aclose()
     finally:
         await device.close()
     assert device.keyframe_requests == []
-    report, reference = rtcp_packets(device.rtcp[1])
-    assert (report[:2], reference[:2]) == ((201, 1), (207, 0))
+    report, estimate, reference = rtcp_packets(device.rtcp[-1])
+    assert (report[:2], estimate[:2], reference[:2]) == ((201, 1), (206, 15), (207, 0))
     assert fields(report[2][4:])[:2] == (0, 0)
     assert report[2][20:24] == (SENDER_REPORT_NTP >> 16 & 0xFFFFFFFF).to_bytes(4)
     assert stream.receive_stats.sender_reports > 0
