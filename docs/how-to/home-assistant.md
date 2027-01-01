@@ -4092,7 +4092,7 @@ code. `profile_for_serial(...).support(...)` answers the same per model, `DECLAR
 the library sends the actions under *some* station; prefer `ptz_support`.
 
 Storing, deleting, picturing a slot and changing the default each need an action of
-their own, which some models lack (a T8173 declares no store). Ask
+their own, which some models lack (a T8423 declares no change of the default). Ask
 `station.ptz_action_support(device_sn, action)` with `PtzAction.STORE`, `DELETE`,
 `SET_DEFAULT` or `SLOT_PICTURE` (exported from the package root). It grades like
 `ptz_support`, from the same generated data: `UNKNOWN` when a capability the action needs
@@ -4336,8 +4336,8 @@ before `UnsupportedError`, their base classes):
 |---|---|---|
 | `PresetSlotsFullError` (`slots`, `in_use`) | 5 slots are stored and `preset` is not one of them; nothing was sent when the cached read already showed it | `HomeAssistantError("all 5 preset slots are in use; delete a preset first")` |
 | `CommandNotAppliedError`, otherwise | the camera took the write but the read-back shows no store; with `err.command == 6242`, the store took but the slot did not become the default | `HomeAssistantError` |
-| `PtzActionUnsupportedError` (`action`) | the model has no such action through this station: `ptz_action_support(device_sn, err.action)` is `UNKNOWN` (a T8173 has no store, so any save); nothing sent | `ServiceValidationError` naming the action, never "no preset slot *n*" |
-| `UnsupportedError`, otherwise | a model without pan/tilt presets, or `preset` outside the camera's range (0–9); nothing sent | `ServiceValidationError` |
+| `PtzActionUnsupportedError` (`action`) | the model has no such action through this station: `ptz_action_support(device_sn, err.action)` is `UNKNOWN`; nothing sent. In the current data only `async_set_default_preset` on a T8423 raises it | `ServiceValidationError` naming the action, never "no preset slot *n*" |
+| `UnsupportedError`, otherwise | a model without pan/tilt presets or without pan/tilt control through this station (a T8423 has no control), or `preset` outside the camera's range (0–9); nothing sent | `ServiceValidationError` |
 | `DeviceBusyError` | a live or preset image capture holds the camera; nothing sent | `HomeAssistantError("capture in progress")` |
 | `CommandRejectedError` | the camera refused: code 1 to the command and its one resend (still moving), or -502 for the default (`confirm` wanted) | `HomeAssistantError` |
 | `CommunicationError` | the camera could not be reached or woken | `HomeAssistantError` |
