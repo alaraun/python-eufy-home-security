@@ -1429,6 +1429,7 @@ class Station:
         session.add_notify_listener(self._ptz.on_notify)
         session.add_notify_listener(self._garage.on_notify)
         session.add_notify_listener(self._lock_control.on_notify)
+        session.add_channel_notify_listener(self._lock_control.on_status_notify)
         session.subscribe(self._on_session_event)
         self._history = StationHistory(self)
 

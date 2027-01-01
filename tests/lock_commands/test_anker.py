@@ -384,3 +384,49 @@ def test_1930_answer_with_an_empty_payload_names_it() -> None:
 def test_1930_malformed_answer_raises_protocol_error(answer: dict[str, object]) -> None:
     with pytest.raises(ProtocolError):
         anker.parse_1930_reply(answer, _request_1930())
+
+
+# ── 1955: the status report ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("payload", "status"),
+    [
+        ({"slState": 4, "trigger": 2, "slBattery": "90"}, anker.AnkerStatus(4, 2)),
+        ({"slState": "3", "trigger": "0"}, anker.AnkerStatus(3, 0)),
+        ({"slState": 0}, anker.AnkerStatus(0, None)),
+        ({"slState": 4, "trigger": 2**31 - 1}, anker.AnkerStatus(4, 2**31 - 1)),
+        ({"slState": 4, "trigger": -(2**31)}, anker.AnkerStatus(4, -(2**31))),
+    ],
+)
+def test_1955_status_reads_the_state_and_the_trigger(
+    payload: dict[str, object], status: anker.AnkerStatus
+) -> None:
+    assert anker.parse_status_1955(payload) == status
+
+
+@pytest.mark.parametrize("trigger", [None, "hand", True, 2.0, [2], 2**31, -(2**31) - 1])
+def test_1955_status_with_an_unreadable_trigger_says_so(trigger: object) -> None:
+    status = anker.parse_status_1955({"slState": 4, "trigger": trigger})
+    assert status == anker.AnkerStatus(4, anker.TRIGGER_UNREADABLE)
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        (None, "without a JSON object"),
+        ({}, "without an integer slState"),
+        ({"slState": None}, "without an integer slState"),
+        ({"slState": True}, "without an integer slState"),
+        ({"slState": "locked"}, "without an integer slState"),
+        ({"slState": [4]}, "without an integer slState"),
+        ({"slState": 2**31}, "without an integer slState"),
+        ({"slState": 10}, "unknown slState 10"),
+        ({"slState": -1}, "unknown slState -1"),
+    ],
+)
+def test_1955_status_without_a_state_code_raises(
+    payload: dict[str, object] | None, reason: str
+) -> None:
+    with pytest.raises(ProtocolError, match=reason):
+        anker.parse_status_1955(payload)

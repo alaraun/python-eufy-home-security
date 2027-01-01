@@ -7,7 +7,8 @@ lock, 0 = unlock; ``userId`` the member's ``admin_user_id``; an absent ``shortUs
 ``userId`` is left out). In the encrypted form the object gains ``seq_num``, is AES-128-CBC encrypted
 under a random 16-byte key and the serial IV, and travels base64 as ``payload``; ``key``
 is the hex of the ECIES (P-256, the lock's public key) of that AES key's upper-case hex
-text. The plain form sends the object itself.
+text. The plain form sends the object itself. The lock reports its state in a notify of its
+own, 1955 (:func:`parse_status_1955`).
 
 **1930** a cm on/off body ``A1 02 <short user id> A2 01 <slOperation> A3 04 <u32 LE
 time> A4 <len> <name>``, AES-128-CBC under the serial IV, in an Anker cm frame
@@ -34,7 +35,9 @@ from typing import Final
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from ..devices.locks import CODE_STATES
 from ..exceptions import LockReplyMismatchError, ProtocolError
+from ..p2p._json import json_int
 from ..p2p.crypto import ecies_encrypt
 from . import frames
 from .actions import (
@@ -53,6 +56,16 @@ from .actions import (
 
 COMMAND_1961: Final = 1961
 COMMAND_1930: Final = 1930
+STATUS_1955: Final = 1955
+"""The notify in which a lock of the 1961 form reports its state."""
+TRIGGER_MANUAL: Final = 0
+"""``trigger`` of a status report: the lock was turned by hand."""
+TRIGGER_QUERY: Final = 1
+"""``trigger`` of a status report: the answer to a status query."""
+TRIGGER_APP: Final = 2
+"""``trigger`` of a status report: a lock or unlock command."""
+TRIGGER_UNREADABLE: Final = "unreadable"
+"""Stands for a ``trigger`` that is there but no 32-bit integer."""
 CM_ON_OFF: Final = 8
 VERSION_ECC: Final = 18
 VERSION_ECDH: Final = 20
@@ -192,6 +205,38 @@ def parse_1961_result(code: int) -> LockReply:
     """The 1961 command's result code: 0 accepted, anything else refused (the form names no
     "already there" code)."""
     return LockReply(code, LockResult.ACCEPTED if code == 0 else LockResult.REFUSED)
+
+
+@dataclass(frozen=True, slots=True)
+class AnkerStatus:
+    """A 1955 status report: the lock-state code and what made the lock send it (None: not
+    named; :data:`TRIGGER_UNREADABLE`)."""
+
+    state_code: int
+    trigger: int | str | None
+
+
+def _int32(value: object) -> int | None:
+    """:func:`json_int` within 32 bits, as the eufy app reads these members; else None."""
+    number = json_int(value)
+    return number if number is not None and -(2**31) <= number < 2**31 else None
+
+
+def parse_status_1955(payload: Mapping[str, object] | None) -> AnkerStatus:
+    """The status report in a 1955 notify's ``payload`` object (``slState``, ``trigger``; its
+    battery level, door state and opening direction are not read). :class:`ProtocolError` for
+    no object, or an ``slState`` that is missing, no integer or no lock-state code."""
+    if payload is None:
+        raise ProtocolError("lock status report without a JSON object")
+    code = _int32(payload.get("slState"))
+    if code is None:
+        raise ProtocolError("lock status report without an integer slState")
+    if code not in CODE_STATES:
+        raise ProtocolError(f"lock status report with the unknown slState {code}")
+    if "trigger" not in payload:
+        return AnkerStatus(code, None)
+    trigger = _int32(payload["trigger"])
+    return AnkerStatus(code, TRIGGER_UNREADABLE if trigger is None else trigger)
 
 
 def cm_on_off_body(action: LockAction, user: AnkerUser, *, timestamp: int) -> bytes:

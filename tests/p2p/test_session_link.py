@@ -201,6 +201,32 @@ async def test_a_notification_reaches_the_listeners_through_the_link() -> None:
     assert seen == [({"cmd": 9999, "payload": {"x": 1}}, FrameCipher.GCM)]
 
 
+async def test_a_channel_listener_gets_the_channel_the_frame_names(station: FakeStation) -> None:
+    """Both kinds of listener see a notify once, until each unsubscribes."""
+    session = _p2p_session(station)
+    channels: list[int] = []
+    plain: list[object] = []
+    await session.async_connect()
+    stop = session.add_channel_notify_listener(lambda _obj, _cipher, ch: channels.append(ch))
+    stop_plain = session.add_notify_listener(lambda obj, _cipher: plain.append(obj["cmd"]))
+    try:
+        station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 9999}, device_channel=7)
+        async with asyncio.timeout(3):
+            while len(plain) < 1:
+                await asyncio.sleep(0.01)
+        stop()
+        station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 9998}, device_channel=8)
+        async with asyncio.timeout(3):
+            while len(plain) < 2:
+                await asyncio.sleep(0.01)
+        stop_plain()
+    finally:
+        await session.async_close()
+    assert channels == [7]
+    assert plain == [9999, 9998]
+    assert session._notify_listeners == []
+
+
 async def test_a_lost_link_fails_the_waiting_request_and_reports_the_outage() -> None:
     session, link = _session(answer=False)
     events: list[Event] = []

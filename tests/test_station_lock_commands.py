@@ -48,6 +48,7 @@ from eufy_home_security.p2p.crypto import FRAME_PLAIN
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.session.recorder import CommandResult, Purpose
+from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.station import lock_control as lock_control_module
 from eufy_home_security.testing import (
@@ -2989,5 +2990,587 @@ async def test_an_answer_whose_time_is_no_number_fails_with_a_typed_error(
     try:
         with pytest.raises(ProtocolError, match="8 hex digits"):
             await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()
+
+
+# ── the 1961 locks' own status report (1955) ─────────────────────────────────
+
+LOCK_1961 = "T8520P2000000001"
+PLAIN_1961 = "T8530P2000000001"
+
+
+@pytest.fixture
+def status_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wait for the lock's state that a report ends long before it runs out."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 3.0)
+
+
+def _status_lock(serial: str = LOCK_1961, channel: int = 1, **changes: Any) -> FakeLock:
+    return FakeLock(serial=serial, channel=channel, status_1955=True, **changes)
+
+
+def _reading(station: Station, serial: str = LOCK_1961) -> tuple[LockState, LockStateSource] | None:
+    reading = station.lock_state(serial)
+    return None if reading is None else (reading.state, reading.source)
+
+
+def _lock_changes(events: list[Event]) -> list[tuple[LockState, LockStateSource, bool]]:
+    return [(e.state, e.source, e.changed) for e in events if isinstance(e, LockStateChanged)]
+
+
+async def _taken_command(
+    station: Station, lock: FakeLock, action: LockAction = LockAction.LOCK
+) -> asyncio.Task[LockState]:
+    """A command the lock took and says nothing about yet."""
+    lock.report = False
+    send = station.async_lock if action is LockAction.LOCK else station.async_unlock
+    task = asyncio.create_task(send(lock.serial))
+    await _until(
+        lambda: (_reading(station, lock.serial) or (None, None))[1] is LockStateSource.COMMAND
+    )
+    return task
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("serial", [LOCK_1961, PLAIN_1961])
+async def test_a_1961_lock_is_confirmed_by_its_own_status_report(
+    fake: FakeStation, serial: str
+) -> None:
+    lock = _status_lock(serial)
+    station = await _hub(fake, _lock(serial), lock)
+    events = _events(station)
+    try:
+        assert await station.async_lock(serial) is LockState.LOCKED
+        assert await station.async_unlock(serial) is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+    reports = [c for c in _lock_changes(events) if c[1] is not LockStateSource.COMMAND]
+    assert reports == [
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+        (LockState.UNLOCKED, LockStateSource.LOCK, True),
+    ]
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1961_lock_that_is_its_own_station_is_confirmed_on_any_channel(
+    fake: FakeStation,
+) -> None:
+    """The lock is the station: its frame's channel is not looked at."""
+    lock = _status_lock()
+    fake.locks[lock.channel] = lock
+    fake.params[lock.channel] = {6000: "3"}
+    own = _lock(LOCK_1961, station_sn=LOCK_1961, p2p_did=SYNTHETIC.did)
+    station = Station(own, _session(fake), lock_cloud=_Cloud(lock))
+    await station.async_update()
+    try:
+        locking = await _taken_command(station, lock)
+        lock.channel = 9
+        lock.send_status(fake, trigger=2)
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_before_the_stations_result_confirms_the_command(
+    fake: FakeStation,
+) -> None:
+    lock = _status_lock(result=False)
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    events = _events(station)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1961))
+        await _until(lambda: bool(lock.received))
+        lock.state_code = 4
+        lock.send_status(fake, trigger=2)
+        await _until(lambda: _reading(station) == (LockState.LOCKED, LockStateSource.LOCK))
+        lock._result(fake, 1961, 0)
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _lock_changes(events) == [(LockState.LOCKED, LockStateSource.LOCK, True)]
+
+
+@pytest.mark.usefixtures("short_lock_waits")
+async def test_a_status_report_of_the_other_state_is_shown_and_confirms_nothing(
+    fake: FakeStation,
+) -> None:
+    lock = _status_lock(move_to=3)
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await station.async_lock(LOCK_1961)
+        await _until(lambda: _reading(station) == (LockState.UNLOCKED, LockStateSource.LOCK))
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_of_a_stuck_bolt_fails_the_command(fake: FakeStation) -> None:
+    lock = _status_lock(move_to=5)
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        with pytest.raises(LockNotMovedError) as raised:
+            await station.async_lock(LOCK_1961)
+    finally:
+        await station.async_close()
+    assert raised.value.state is LockState.INTERMEDIATE
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("trigger", [0, 1, 2, None])
+async def test_a_1961_lock_moved_without_a_command_reports_its_state(
+    fake: FakeStation, trigger: int | None, as_text: bool
+) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    events = _events(station)
+    lock.state_code = 4
+    try:
+        for _ in range(2):
+            lock.send_status(fake, as_text=as_text, **{"trigger": trigger})  # type: ignore[arg-type]
+        await _until(lambda: len(_lock_changes(events)) == 2)
+        reading = station.lock_state(LOCK_1961)
+    finally:
+        await station.async_close()
+    assert reading is not None
+    assert (reading.state, reading.source, reading.raw) == (
+        LockState.LOCKED,
+        LockStateSource.LOCK,
+        "4",
+    )
+    assert _lock_changes(events) == [
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+        (LockState.LOCKED, LockStateSource.LOCK, False),  # the duplicate
+    ]
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("trigger", [0, 1])
+async def test_the_first_status_report_after_a_command_is_not_about_it_when_its_trigger_is_not(
+    fake: FakeStation, trigger: int
+) -> None:
+    """A turn by hand or a query's answer on its way at the send; the next report counts
+    whatever its trigger."""
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.send_status(fake, trigger=trigger)
+        await _until(lambda: station._locks.taken(LOCK_1961).source is LockStateSource.LOCK)  # type: ignore[union-attr]
+        assert _reading(station) == (LockState.LOCKING, LockStateSource.COMMAND)
+        assert not locking.done()
+        lock.send_status(fake, trigger=trigger)
+        async with asyncio.timeout(1):  # by the report, not by the silence after it
+            assert await locking is LockState.LOCKED
+        # The next command starts over.
+        unlocking = await _taken_command(station, lock, LockAction.UNLOCK)
+        lock.send_status(fake, trigger=trigger)
+        await asyncio.sleep(0.05)
+        assert not unlocking.done()
+        lock.send_status(fake, trigger=2)
+        assert await unlocking is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("short_lock_waits")
+async def test_a_turn_by_hand_to_the_asked_state_stands_for_a_silent_lock(
+    fake: FakeStation,
+) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.send_status(fake, trigger=0)
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("moving", [2, 6, 7])
+async def test_a_status_report_of_a_moving_lock_gives_no_state(
+    fake: FakeStation, moving: int
+) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    events = _events(station)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.send_status(fake, trigger=2, slState=moving)
+        lock.send_status(fake, trigger=0)  # the second report since the send
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _lock_changes(events) == [
+        (LockState.LOCKING, LockStateSource.COMMAND, True),
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+    ]
+
+
+@pytest.mark.usefixtures("short_lock_waits")
+@pytest.mark.parametrize("moves", [True, False])
+async def test_a_lock_that_moved_and_then_fell_silent_is_not_taken_to_be_where_it_was(
+    fake: FakeStation, moves: bool
+) -> None:
+    lock = _status_lock(state_code=4)
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        if moves:
+            lock.send_status(fake, trigger=2, slState=7)
+            with pytest.raises(DeviceTimeoutError, match="locked state"):
+                await locking
+        else:
+            assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_moving_lock_with_nothing_reported_before_has_no_reading(
+    fake: FakeStation,
+) -> None:
+    lock = _status_lock()
+    fake.locks[1] = lock
+    fake.params[1] = {1101: "80"}
+    station = Station(STATION, _session(fake), sub_devices=[_lock(LOCK_1961)])
+    await station.async_update()
+    try:
+        lock.send_status(fake, slState=7)
+        lock.send_status(fake, slState=4)
+        await _until(lambda: _reading(station) is not None)
+        assert _reading(station) == (LockState.LOCKED, LockStateSource.LOCK)
+        lock.send_status(fake, slState=7)
+        await _until(lambda: station._locks.unsettled(LOCK_1961))
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_confirms_only_the_lock_on_its_channel(fake: FakeStation) -> None:
+    first, second = _status_lock(), _status_lock("T8520P2000000002", 2)
+    fake.locks |= {1: first, 2: second}
+    fake.params |= {1: {1912: "3"}, 2: {1912: "3"}}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_lock(first.serial, 1), _lock(second.serial, 2)],
+        lock_cloud=_Cloud(first, second),
+    )
+    await station.async_update()
+    try:
+        one = await _taken_command(station, first)
+        two = await _taken_command(station, second)
+        second.send_status(fake, trigger=2)
+        assert await two is LockState.LOCKED
+        assert not one.done()
+        assert _reading(station, first.serial) == (LockState.LOCKING, LockStateSource.COMMAND)
+        first.send_status(fake, trigger=2)
+        assert await one is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    ("others", "channel", "taken"),
+    [
+        ([], 1, True),
+        ([], 255, False),  # the frame names the station: which lock is not known
+        ([], 2, False),  # the lock is listed on channel 1: a device the list does not name
+        ([(SYNTHETIC.camera_sn, 1)], 1, False),  # two devices on the channel
+        ([("T8520P2000000002", 2)], 255, False),  # which of the two is not known
+        ([(SYNTHETIC.camera_sn, 3)], 3, False),
+        ([(LOCK_1940, 3)], 3, False),  # a lock of another form
+    ],
+    ids=["own", "station", "unlisted", "shared", "two-locks", "camera", "other-form"],
+)
+async def test_a_status_report_on_another_channel(
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    others: list[tuple[str, int]],
+    channel: int,
+    taken: bool,
+) -> None:
+    lock = _status_lock()
+    fake.locks[1] = lock
+    fake.params[1] = {1912: "3"}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_lock(LOCK_1961), *(_lock(sn, ch) for sn, ch in others)],
+        lock_cloud=_Cloud(lock),
+    )
+    await station.async_update()
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.channel = channel
+        lock.send_status(fake, trigger=2)
+        if not taken:
+            await _until(lambda: "names no lock that sends it" in caplog.text)
+            assert not locking.done()
+            assert all(
+                (_reading(station, sn) or (None, None))[1] is not LockStateSource.LOCK
+                for sn, _ in [(LOCK_1961, 1), *others]
+            )
+            locking.cancel()
+            return
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("own", [0, 1])
+async def test_an_unlisted_neighbours_report_does_not_move_a_listed_lock(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, own: int
+) -> None:
+    """A lock on channel 2 the device list does not name says locked: the lock listed on
+    its own channel stays unlocked, and the drop is logged without a serial."""
+    station = await _hub(fake, _lock(LOCK_1961, own), _status_lock(LOCK_1961, own))
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        _status_lock("T8520P2000000002", 2, state_code=4).send_status(fake)
+        await _until(lambda: "channel 2 names no lock that sends it" in caplog.text)
+        assert _reading(station) == (LockState.UNLOCKED, LockStateSource.P2P)
+    finally:
+        await station.async_close()
+    assert STATION.device_sn not in caplog.text
+
+
+@pytest.mark.parametrize("channel", [None, -1])
+async def test_a_lock_without_a_known_channel_takes_no_report(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, channel: int | None
+) -> None:
+    """Nothing says that the report is this lock's."""
+    device = _lock(LOCK_1961, **{"channel": channel})  # type: ignore[arg-type]
+    station = Station(STATION, _session(fake), sub_devices=[device])
+    await station.async_update()
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        _status_lock(state_code=4).send_status(fake)
+        await _until(lambda: "channel 1 names no lock that sends it" in caplog.text)
+        assert _reading(station) is None
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    "trigger", ["hand", True, 1.0, 2.0, [2], pytest.param(10**4000, id="huge")]
+)
+async def test_an_unreadable_trigger_does_not_confirm(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, trigger: object
+) -> None:
+    """It is taken as a report that is not about the command; its state still counts."""
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.send_status(fake, **{"trigger": trigger})  # type: ignore[arg-type]
+        await _until(lambda: station._locks.taken(LOCK_1961).source is LockStateSource.LOCK)  # type: ignore[union-attr]
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        lock.send_status(fake, trigger=2)
+        async with asyncio.timeout(1):
+            assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert max(len(r.getMessage()) for r in caplog.records) < 200
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_push_dated_before_a_report_of_the_other_state_confirms_nothing(
+    fake: FakeStation,
+) -> None:
+    """Locked, then turned back by hand: the late push of the first must not confirm the
+    command."""
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        await asyncio.sleep(0.02)
+        push = _lock_push(262, 0, LOCK_1961)
+        await asyncio.sleep(0.02)
+        lock.send_status(fake, trigger=0, slState=3)
+        await _until(lambda: station._locks.taken(LOCK_1961).source is LockStateSource.LOCK)  # type: ignore[union-attr]
+        assert station.note_lock_push(push) is True
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        locking.cancel()
+    finally:
+        await station.async_close()
+
+
+async def test_every_status_report_is_logged(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A repeated one too: a log shows what the lock said to each command."""
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    events = _events(station)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        for state, trigger in ((4, 0), (4, 0), (4, 2), (3, 2), (4, 0)):
+            lock.send_status(fake, trigger=trigger, slState=state)
+        await _until(lambda: len(_lock_changes(events)) == 5)
+    finally:
+        await station.async_close()
+    lines = [r.getMessage() for r in caplog.records if "the lock reported" in r.getMessage()]
+    assert [line.partition("reported ")[2] for line in lines] == [
+        "state 4 (trigger 0)",
+        "state 4 (trigger 0)",
+        "state 4 (trigger 2)",
+        "state 3 (trigger 2)",
+        "state 4 (trigger 0)",
+    ]
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"payload": None},
+        {"payload": "no json"},
+        {"payload": "[4]"},
+        {"payload": [4]},
+        {"payload": {"trigger": 2}},
+        {"payload": {"slState": {"x": 1}, "trigger": 2}},
+        {"payload": {"slState": 77, "trigger": 2}},
+        {"payload": {"slState": 10**4000, "trigger": 2}},
+    ],
+)
+async def test_an_unreadable_status_report_changes_nothing(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, body: dict[str, Any]
+) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    events = _events(station)
+    caplog.set_level("DEBUG")
+    try:
+        locking = await _taken_command(station, lock)
+        for _ in range(3):
+            fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1955} | body, device_channel=1)
+        lock.send_status(fake, trigger=2)
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert [state for state, *_ in _lock_changes(events)] == [LockState.LOCKING, LockState.LOCKED]
+    lines = [r.getMessage() for r in caplog.records]
+    dropped = [line for line in lines if "dropping a lock status report" in line]
+    assert len(dropped) == 1
+    assert len(dropped[0]) < 200
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert LOCK_1961 not in caplog.text
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_after_a_reconnect_confirms_the_command(fake: FakeStation) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        fake.send_close()
+        await _until(lambda: not station.session.connected)
+        await station.session.async_connect()
+        assert not locking.done()
+        lock.send_status(fake, trigger=2)
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_is_ordered_against_pushes_and_dumps(fake: FakeStation) -> None:
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    lock.state_code = 4
+    try:
+        lock.send_status(fake)
+        await _until(lambda: _reading(station) == (LockState.LOCKED, LockStateSource.LOCK))
+        assert station.note_lock_push(_lock_push(258, -60, LOCK_1961)) is False
+        assert _reading(station) == (LockState.LOCKED, LockStateSource.LOCK)
+        assert station.note_lock_push(_lock_push(258, 1, LOCK_1961)) is True
+        assert _reading(station) == (LockState.UNLOCKED, LockStateSource.PUSH)
+        lock.send_status(fake)
+        await _until(lambda: _reading(station) == (LockState.LOCKED, LockStateSource.LOCK))
+        fake.params[1][1912] = "3"
+        fake.send_param_dump()
+        await _until(lambda: _reading(station) == (LockState.UNLOCKED, LockStateSource.P2P))
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_lock_of_another_form_takes_no_1955_status(
+    fake: FakeStation, lock_1940: FakeLock, caplog: pytest.LogCaptureFixture
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        lock_1940.send_status(fake, slState=4)
+        await _until(lambda: "names no lock that sends it" in caplog.text)
+        assert _reading(station, LOCK_1940) == (LockState.UNLOCKED, LockStateSource.P2P)
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_status_report_before_the_send_is_not_the_first_one_after_it(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command is built and waits to go out while the lock reports a turn by hand."""
+    lock = _status_lock(report=False)
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    send = station.session.async_send_command
+    waiting, go = asyncio.Event(), asyncio.Event()
+
+    async def held(*args: Any, **kw: Any) -> Any:
+        waiting.set()
+        await go.wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", held)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1961))
+        await waiting.wait()
+        lock.send_status(fake, trigger=0)
+        await _until(lambda: _reading(station) == (LockState.UNLOCKED, LockStateSource.LOCK))
+        go.set()
+        await _until(lambda: _reading(station) == (LockState.LOCKING, LockStateSource.COMMAND))
+        for trigger, done in ((0, False), (2, True)):
+            seen = station._locks.taken(LOCK_1961)
+            lock.send_status(fake, trigger=trigger)
+            await _until(lambda seen=seen: station._locks.taken(LOCK_1961) is not seen)  # type: ignore[misc]
+            await asyncio.sleep(0.05)
+            assert locking.done() is done
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_only_the_1955_notify_is_read_as_a_status_report(fake: FakeStation) -> None:
+    """Another command's notify with the same members says nothing about the lock."""
+    lock = _status_lock()
+    station = await _hub(fake, _lock(LOCK_1961), lock)
+    notified: list[object] = []
+    station.session.add_notify_listener(lambda obj, _cipher: notified.append(obj["cmd"]))
+    try:
+        locking = await _taken_command(station, lock)
+        body = {"cmd": 1972, "payload": {"slState": 4, "trigger": 2}}
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, body, device_channel=1)
+        await _until(lambda: 1972 in notified)
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        assert _reading(station) == (LockState.LOCKING, LockStateSource.COMMAND)
+        lock.send_status(fake, trigger=2)
+        assert await locking is LockState.LOCKED
     finally:
         await station.async_close()
