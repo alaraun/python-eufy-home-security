@@ -1469,6 +1469,33 @@ async def test_a_flag_write_does_not_take_the_clouds_mask_for_one_the_dump_has_c
         assert _detection_types_sent(fake) == []
 
 
+async def test_a_flag_write_on_a_paired_device_does_not_start_from_the_last_known_mask(
+    child: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.0)
+    camera: dict[str, Any] = {"device_sn": SYNTHETIC.camera_sn}
+    fake.params[1].pop(1298, None)
+    await child.async_update()
+    child.session.apply_local_params(1, {1298: "7"})
+    sent = len(fake.received)
+    with pytest.raises(CurrentValueUnknownError, match="blind"):
+        await child.async_set_flag("detection_type_set", "3", False, **camera)
+    assert all(r["cmd"] != 1298 for r in fake.received[sent:])
+
+
+async def test_a_shared_bit_write_on_a_hub_does_not_start_from_the_last_known_mask(
+    child: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.0)
+    fake.params[STATION_CHANNEL].pop(1283, None)
+    await child.async_update()
+    child.session.apply_local_params(STATION_CHANNEL, {1283: "208"})
+    sent = len(fake.received)
+    with pytest.raises(CurrentValueUnknownError, match="blind"):
+        await child.async_set_setting("notification_ignore_switch", True)
+    assert all(r["cmd"] != 1283 for r in fake.received[sent:])
+
+
 async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeStation) -> None:
     for target in ({}, {"channel": STATION_CHANNEL}, {"device_sn": SYNTHETIC.station_sn}):
         outcome = await child.async_set_setting("prompt_volume_value", 20, **target)

@@ -882,22 +882,24 @@ that sends no video), plain as every packet of the call, so there is no SRTCP in
   packets up. After a keyframe that does not open the app waits for its 200 ms timer. The
   packets of the forward error correction and the stream heartbeat are left out of the report
   (library choice). The full intra request (FIR), which the SDP names, is not sent by either.
-  The app's REMB is measured from the video's send and arrival times (300 kbit/s to 30 Mbit/s)
-  and normally first sent about 2 s after the video starts; the client's starts at a fixed value, falls only
-  with losses, rises again after 10 s without one and is sent from the connection on. The app's first report comes after 0.5 s.
+  The app's REMB is measured from the video's send and arrival times (300 kbit/s to 30 Mbit/s) and
+  normally first sent about 2 s after the video starts; the client's starts at a fixed value,
+  falls only with losses, rises again after 10 s without one and is sent from the connection on.
+  The app's first report comes after 0.5 s.
 
 - **The bitrate** is not measured (library choice): 20 Mbit/s, halved when packets were lost
   since the last report, at most every 0.5 s and down to 1.25 Mbit/s, and doubled again, up to
-  20 Mbit/s, after 10 s without a lost packet (library choice). The SDP names `goog-remb`, and the video packets carry `abs-send-time` (extension 2),
-  which a receiver-side estimate is made from. Reported by a user, not verified: without a REMB
-  an NVR S4 Max (T8N00) spreads a keyframe over 0.6 s or more, and one of more than about 200
-  packets (both lenses of a T8E00 stacked) does not come whole at the start of a view; with one
-  from the connection on, it comes whole in 0.1 to 0.2 s. On a path slowed to 5 or 2.5 Mbit/s the
-  halving kept the losses of the stacked view below those without a REMB, while a fixed
-  20 Mbit/s lost far more on a single lens ([hardware-verification.md § Reported by
+  20 Mbit/s, after 10 s without a lost packet (library choice). The SDP names `goog-remb`, and
+  the video packets carry `abs-send-time` (extension 2), which a receiver-side estimate is made
+  from. Reported by a user, not verified: without a REMB an NVR S4 Max (T8N00) spreads a
+  keyframe over 0.6 s or more, and one of more than about 200 packets (both lenses of a T8E00
+  stacked) does not come whole at the start of a view; with one from the connection on, it comes
+  whole in 0.1 to 0.2 s. On a path slowed to 5 or 2.5 Mbit/s the halving kept the losses of the
+  stacked view below those without a REMB, while a fixed 20 Mbit/s lost far more on a single
+  lens ([hardware-verification.md § Reported by
   users](../reference/hardware-verification.md#reported-by-users)). On a single lens the halving
-  still loses more than no REMB: 2 and 22 packets against 2 at 5 Mbit/s, 388 against 17 at
-  2.5 Mbit/s, most of them in the first 2 s. Those runs predate the doubling. No relay was tried.
+  still loses more than no REMB: 2 and 22 packets against 2 at 5 Mbit/s, 388 against 17 at 2.5
+  Mbit/s, most of them in the first 2 s. Those runs predate the doubling. No relay was tried.
 
 Which of the rest a station acts on is not known. The counts are
 `keyframes_requested`, `reports_sent` and `sender_reports` in
@@ -1613,9 +1615,10 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   needs sender reports with it;
 - rebuilding lost video packets from the forward error correction;
 - the feedback on a live call the eufy app sends and the client does not: NACK (a lost packet
-  asked for again), a measured bandwidth estimate (its REMB only falls with losses), transport-wide congestion
-  control, and receiver reports on the audio; which stations act on the feedback the client
-  sends ([Feedback](#feedback-app)) is not known, but a T8N00 does on the REMB (reported);
+  asked for again), a measured bandwidth estimate (its REMB is a fixed value, halved by losses
+  and doubled without them), transport-wide congestion control, and receiver reports on the
+  audio; which stations act on the feedback the client sends ([Feedback](#feedback-app)) is not
+  known, but a T8N00 does on the REMB (reported);
 - which form of the frame trailer (with a time, or the channel alone) a device sends; frames
   open with it taken off by the eufy app's rule (reported);
 - whether the kind-6 CALL carries a `boot_action`;

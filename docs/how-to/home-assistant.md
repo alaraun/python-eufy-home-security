@@ -5649,7 +5649,8 @@ a device on its own over WebRTC stay graded unknown and refused.
 
 `Station.async_open_live_grid(device_sns)` shows several of its cameras in one live view,
 which the station composes: `Station.live_grid_cameras` says how many (0: it has no such
-view). It is silent and counts as the station's one live view.
+view). It shows the fixed lens of each camera, is silent and counts as the station's one live
+view.
 
 Such a station carries one live call at a time. A live view asked while another is open there,
 and a live image or snapshot of another camera than the open view's, raise `LiveCallBusyError`
