@@ -1310,9 +1310,9 @@ push and across reconnects, so the integration never de-duplicates:
   `unique_id` of the recording's detection, or in the same second as a detection push,
   can arrive as an enrichment of that detection or not at all.
 - A standalone camera's or lock's cloud push that names no device (empty `device_sn`,
-  no inner `s`) arrives with that device's serial in `device_sn`, as the eufy app reads
-  a camera's pushes and as a lock push that names no device is about its station; any
-  other push without a device keeps `device_sn` None.
+  no inner `s`) arrives with that device's serial in `device_sn`. The eufy app does this
+  for a camera. Doing it for a lock is this library's own rule. Any other push without a
+  device keeps `device_sn` None.
 - Station pushes (arming, alarm) are never merged away; a stale guard-mode push is
   dropped (see live guard mode above).
 - **Which devices ring.** A doorbell press is `event.detection is
@@ -2594,8 +2594,12 @@ whole 30 s state wait, when its last report was that state, came in a push or ov
 connection that is up now, and that connection held; otherwise the call raises
 `DeviceTimeoutError`. So a state known only from the device list (`source` `cloud`, also
 the kept state after a restart), or from an earlier connection (a lock woken for each
-command), confirms nothing: on a lock that stays silent each such command ends in
-`DeviceTimeoutError`, repeated ones too, until the lock is heard again. A caller's
+command), confirms nothing during the wait. After that timeout on the station path, the
+client reads the device list once if the caller's `timeout` still has time. The asked
+state is returned when that copy is dated after the command began and shows it; otherwise
+the timeout stands. A failed read raises the timeout. On a lock that stays silent and
+whose cloud copy is still the old state, each such command ends in `DeviceTimeoutError`,
+repeated ones too, until the lock is heard again. A caller's
 `timeout` that leaves less than 30 s for the state wait turns the second case into the
 third, so give it at least 75 s (95 s with room for a connect). A T8510 behind a T8021 was
 reported to answer "already locked"; which of these another lock takes is not known.
@@ -2794,10 +2798,12 @@ sleeps, so run push for it. Lock and unlock on the `mqtt` path need no session. 
 does a settings write or a live view. A lock command is always sent, whatever the reading
 says. A lock that accepts it and reports nothing is confirmed after the 30 s only by a push
 or a report on the connection the command opened; with a reading from the cloud's copy or
-kept over a restart the call raises `DeviceTimeoutError`. When a push was lost, the reading
-is as old as the cloud's copy, which the lock uploaded last and the client fetches every
-`cloud_state_refresh` seconds. `await eufy.async_refresh_cloud_state()` fetches that copy
-now, and `station.async_update(wake=True)` reads the lock itself.
+kept over a restart the call raises `DeviceTimeoutError`, unless the one device-list read
+after that timeout finds a copy dated after the command began that shows the asked state.
+When a push was lost, the reading is as old as the cloud's copy, which the lock uploaded
+last and the client fetches every `cloud_state_refresh` seconds.
+`await eufy.async_refresh_cloud_state()` fetches that copy now, and
+`station.async_update(wake=True)` reads the lock itself.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`

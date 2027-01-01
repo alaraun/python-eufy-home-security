@@ -306,6 +306,14 @@ acknowledgement alone never counts. In order:
    and reports nothing is always a `DeviceTimeoutError`, whatever its reading. This rule is
    the library's.
 
+   After that `DeviceTimeoutError` on the station path, `EufySecurity.async_lock` and
+   `async_unlock` read the device list once, with no login and without waking the lock,
+   when the caller's `timeout` still has time, the client is open and a further fetch is
+   allowed. The asked state is returned when the lock's cloud copy is dated after the
+   command began and shows that state. Otherwise the timeout is raised. A read that fails
+   or runs out of the remaining time raises the timeout, not the read's error. The read
+   also takes a newer copy as the lock's reading when it does not confirm the command.
+
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost
 connection) or is cancelled leaves it so until the lock's next report taken, at most
