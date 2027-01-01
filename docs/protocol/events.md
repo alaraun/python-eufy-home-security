@@ -779,25 +779,39 @@ per lock, and the newest report wins, with the guard mode's bounds:
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
   than the lock's last status report or dated parameter report (its arrival over P2P or
-  MQTT, the cloud's upload time of its copy). A push of another state than that last
-  report, dated no later than it, is taken, but the two clocks leave their order unknown:
-  until a report that settles it (a later push, a push of the report's state, the lock's
-  own report, a parameter report taken), such a push neither ends a command's wait for its
-  state nor stands for a report the lock did not send. A push dated before a command was
-  sent does not end that command's wait either ([locks.md](locks.md#commands));
+  MQTT, the cloud's upload time of its copy). The order of that last report and a push of
+  another state dated no later than it is unknown, as they are dated by two clocks. Such a
+  push is taken, unless it says locked and the report an open state (any but locked,
+  locking and privacy mode): then the reading stays and nothing is emitted, so a lock push
+  dated before that report does not show an open door locked (one dated after it does,
+  also when only its clock runs ahead). Either way, until a report that settles it (a
+  later push, a push of the report's state, the lock's own report, a parameter report
+  taken), the push neither ends a command's wait for its state, nor does the reading stand
+  for a report the lock did not send. A push dated before a command was sent does not end
+  that command's wait either ([locks.md](locks.md#commands));
 - the lock's own status report (dated by its arrival) is always taken, and its code
   becomes the lock's last value;
 - a parameter report is taken when its value differs from the lock's last value and it
   arrived after the lock's last status report, and also when it repeats the value but dates
   from after the push or status report the state came from (a dump taken after a push
-  replaces it), or comes from the station while the state is the device list's copy. A
+  replaces it), or comes from the station while the state is the device list's copy or the
+  last value is a copy that was kept out (until the next push or report taken). A
   push-only state (`jammed`) therefore lasts until the next such report. A changed value
   from the device list's copy dated more than 30 s before the lock's reading is about an
-  earlier state and is dropped; a copy without an upload time never replaces a dated
-  reading (it is taken only while every reading the lock has is undated). While a lock
-  command is out, a copy undated or dated before its send, a dump or notify that came in
-  before the send, or a dump that repeats the value the station had reported on the current
-  connection by then, does not end its wait, nor the `locking` or `unlocking` it left.
+  earlier state and is dropped. One dated up to 30 s before it, or at the same time as a
+  push or the lock's own report, is of unknown order: it replaces a closed reading
+  (locked, locking, privacy mode) and never an open one (also not when it dates from after
+  the reading but before an open last report). A reading it leaves in place stays without
+  an event, and when the two name different states it does not stand for a report the lock
+  did not send until the next report taken. So when the lock really was locked again but
+  that push or copy is dated earlier (clocks that differ, or a dump that still held the
+  earlier value), it reads unlocked until its next push, report or dump, or a copy with a
+  later upload time; the same copy listed again changes nothing. A copy without an upload
+  time never replaces a dated reading (it is taken only while every reading the lock has
+  is undated). While a lock command is out, a copy undated or dated before its send, a
+  dump or notify that came in before the send, or a dump that repeats the value the
+  station had reported on the current connection by then, does not end its wait, nor the
+  `locking` or `unlocking` it left.
 
 ### Pushes that say a lock is online
 

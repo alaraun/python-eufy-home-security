@@ -325,7 +325,9 @@ acknowledgement alone never counts. In order:
    device list's copy (the cached list's after a restart too), or came over an earlier
    connection to the station or the broker; another state came during the wait, also from a
    device list's copy older than the command; the last report is a push of unknown order
-   (step 4), or dates from before a command for another state that ended unconfirmed or from
+   (step 4), or was kept over a lock push or device list's copy of unknown order
+   ([events.md](events.md#lock-pushes-declared-app)), or dates from before a command for
+   another state that ended unconfirmed or from
    before a 1961 lock said that it is moving or calibrating (state 2, 6 or 7); the
    call's `timeout` cut the 30 s; or the connection to the station or the broker was
    lost meanwhile, so a report could have been missed. A lock that never answers
@@ -336,11 +338,12 @@ acknowledgement alone never counts. In order:
    `async_unlock` read the device list once, with no login and without waking the lock,
    when the caller's `timeout` still has time, the client is open and a further fetch is
    allowed. The asked state is returned when the lock's cloud copy is dated after the
-   command began and shows that state. Otherwise the timeout is raised. A read that fails
-   or runs out of the remaining time raises the timeout, not the read's error. The read
-   also takes a newer copy as the lock's reading when it does not confirm the command.
-   A copy that only repeats the value the lock's reading already has from the device list is
-   no news, whatever its date, and confirms nothing.
+   command began and shows that state and, for a lock command, is not dated before an open
+   state the lock reported since. Otherwise the timeout is raised. A read that fails or
+   runs out of the remaining time raises the timeout, not the read's error. The read also
+   takes a newer copy as the lock's reading when it does not confirm the command. A copy
+   that only repeats the value the lock's reading already has from the device list is no
+   news, whatever its date, and confirms nothing.
 
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost

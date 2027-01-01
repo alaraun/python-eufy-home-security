@@ -21,10 +21,12 @@ from eufy_home_security import MqttConnectionChanged
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import (
+    CODE_STATES,
     LockBattery,
     LockReading,
     LockState,
     LockStateSource,
+    state_of_code,
 )
 from eufy_home_security.devices.online import OnlineReading, OnlineSource
 from eufy_home_security.devices.types import MODELS
@@ -1483,20 +1485,20 @@ def test_a_push_inside_the_slack_before_an_mqtt_report_is_taken_as_unsettled() -
 def test_a_second_push_of_the_same_state_before_an_mqtt_report_keeps_the_order_unknown(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Two lock pushes dated before an unlocked MQTT report (inside the slack) may both
+    """Two unlock pushes dated before a locked MQTT report (inside the slack) may both
     predate it: the second one does not settle the reading.
     The unknown order is logged once per lock (throttled)."""
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.station.locks")
     now = 1_700_000_000_000
     states = ListedLocks(EventBus(), lambda: [lock()], now_ms=lambda: now)
-    states.on_report(LOCK_SN, 3)
-    assert states.on_push(_push(262, now - 500)) is True
-    assert states.on_push(_push(262, now - 400)) is True
-    assert states.reading(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+    states.on_report(LOCK_SN, 4)
+    assert states.on_push(_push(258, now - 500)) is True
+    assert states.on_push(_push(258, now - 400)) is True
+    assert states.reading(LOCK_SN).state is LockState.UNLOCKED  # type: ignore[union-attr]
     assert states.unsettled(LOCK_SN)
     unknown = [r.getMessage() for r in caplog.records if "order unknown" in r.getMessage()]
     assert unknown == [
-        f"T85D0***4321: lock push (locked) dated {now - 500} ms, last report (lock: unlocked) "
+        f"T85D0***4321: lock push (unlocked) dated {now - 500} ms, last report (lock: locked) "
         f"dated {now} ms: order unknown"
     ]
 
@@ -1508,10 +1510,277 @@ async def test_each_lock_logs_its_own_unknown_order(caplog: pytest.LogCaptureFix
     devices = [lock(), lock(LOCK2_SN, "T85L0")]
     states = ListedLocks(EventBus(), lambda: devices, now_ms=lambda: now)
     for device in devices:
-        states.on_report(device.device_sn, 3)
-        assert states.on_push(_push(262, now - 500, device.device_sn)) is True
+        states.on_report(device.device_sn, 4)
+        assert states.on_push(_push(258, now - 500, device.device_sn)) is True
     unknown = [r.getMessage() for r in caplog.records if "order unknown" in r.getMessage()]
     assert [line.split(":")[0] for line in unknown] == ["T85D0***4321", "T85L0***4322"]
+
+
+# ── a report that may be older never locks an open reading ────────────────────
+
+_T0 = 1_700_000_000
+"""The time of the reading (epoch s)."""
+_SLACK = LOCK_REPORT_SLACK_SECONDS
+
+
+class _Listed:
+    """A :class:`ListedLocks` for one lock, its clock at ``_T0`` + 60 s, whose reports are
+    dated in seconds from ``_T0``."""
+
+    def __init__(self) -> None:
+        self.events: list[Event] = []
+        bus = EventBus()
+        bus.subscribe(self.events.append)
+        self._devices = [lock()]
+        self._now = float(_T0)
+        self.states = ListedLocks(bus, lambda: self._devices, now_ms=lambda: int(self._now * 1000))
+
+    def report(self, code: int, at: float = 0) -> None:
+        self._now = _T0 + at
+        self.states.on_report(LOCK_SN, code)
+        self._now = _T0 + 60
+
+    def push(self, event_type: int, at: float = 0) -> bool:
+        self._now = _T0 + 60
+        return self.states.on_push(_push(event_type, int((_T0 + at) * 1000)))
+
+    def copy(self, code: int, at: float | None) -> None:
+        self._now = _T0 + 60
+        copy = {"param_type": 6000, "param_value": str(code)}
+        copy |= {} if at is None else {"update_time": _T0 + at}
+        self._devices[:] = [dataclasses.replace(lock(), raw={**lock().raw, "params": [copy]})]
+        self.states.refresh()
+
+    @property
+    def read(self) -> tuple[LockState, LockStateSource]:
+        reading = self.states.reading(LOCK_SN)
+        assert reading is not None
+        return reading.state, reading.source
+
+
+@pytest.mark.parametrize("code", [4, 7, 9], ids=["locked", "locking", "privacy"])
+@pytest.mark.parametrize("age", [0, 1, _SLACK], ids=["same-time", "just-before", "slack"])
+@pytest.mark.parametrize("event_type", [258, 517, 516], ids=["unlocked", "jammed", "offline"])
+def test_an_older_list_copy_does_not_lock_an_open_reading(
+    event_type: int, age: int, code: int
+) -> None:
+    """The cloud still holds the state from before the unlock: the push's reading stays, in
+    doubt, without an event, also when the same copy is listed again; a copy uploaded later
+    is taken."""
+    listed = _Listed()
+    listed.copy(3, -600)
+    assert listed.push(event_type)
+    kept, events = listed.read, len(listed.events)
+    for _ in range(2):
+        listed.copy(code, -age)
+        assert listed.read == kept
+        assert kept[1] is LockStateSource.PUSH
+        assert listed.states.unsettled(LOCK_SN)
+    assert len(listed.events) == events
+    listed.copy(code, 1)
+    assert listed.read == (CODE_STATES[code], LockStateSource.CLOUD)
+    assert not listed.states.unsettled(LOCK_SN)
+
+
+@pytest.mark.parametrize("code", [0, 2, 3, 5, 6, 8, 99])
+def test_an_older_list_copy_locks_no_state_but_a_closed_one(code: int) -> None:
+    listed = _Listed()
+    listed.report(code)
+    listed.copy(4, -5)
+    assert listed.read == (state_of_code(code), LockStateSource.LOCK)
+    assert listed.states.unsettled(LOCK_SN)
+
+
+def test_an_older_list_copy_does_not_lock_an_unlocked_status_report(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.station.locks")
+    listed = _Listed()
+    listed.report(3)
+    listed.copy(4, -5)
+    listed.copy(4, -4)
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.LOCK)
+    assert not listed.states.stands(LOCK_SN, LockState.UNLOCKED)
+    at = _T0 * 1000
+    assert [r.getMessage() for r in caplog.records] == [
+        f"T85D0***4321: lock list copy (locked) dated {at - 5000} ms, last report "
+        f"(lock: unlocked) dated {at} ms: order unknown"
+    ]
+
+
+def test_a_list_copy_far_older_than_the_reading_leaves_no_doubt() -> None:
+    listed = _Listed()
+    assert listed.push(258)
+    listed.copy(4, -_SLACK - 1)
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+    assert listed.states.stands(LOCK_SN, LockState.UNLOCKED)
+
+
+def test_an_older_list_copy_of_the_same_state_leaves_the_reading_standing() -> None:
+    listed = _Listed()
+    assert listed.push(258)
+    listed.copy(3, -1)
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+    assert listed.states.stands(LOCK_SN, LockState.UNLOCKED)
+
+
+@pytest.mark.parametrize("held", [4, 7, 9], ids=["locked", "locking", "privacy"])
+@pytest.mark.parametrize(
+    "code", [3, 5, 6, 8, 99], ids=["unlocked", "bolt", "unlocking", "passage", "unknown"]
+)
+def test_an_older_list_copy_opens_a_closed_reading(held: int, code: int) -> None:
+    """On another clock the copy may be the newer one: an open door is not shown locked."""
+    listed = _Listed()
+    listed.report(held)
+    listed.copy(code, -_SLACK)
+    assert listed.read == (state_of_code(code), LockStateSource.CLOUD)
+
+
+@pytest.mark.parametrize("code", [3, 4], ids=["unlocked", "locked"])
+def test_a_list_copy_kept_out_is_the_value_the_next_one_is_compared_with(code: int) -> None:
+    """The reading is a copy (unlocked); an older list with another value is kept out. That
+    value is news once it is uploaded again, and so is the first one after a lock push."""
+    listed = _Listed()
+    listed.copy(3, 0)
+    for _ in range(2):
+        listed.copy(4, -5)
+        assert listed.read[0] is LockState.UNLOCKED
+    assert len(listed.events) == 1
+    if code == 3:
+        assert listed.push(262, 20)
+    listed.copy(code, 10)
+    assert listed.read == (CODE_STATES[code], LockStateSource.CLOUD)
+
+
+def test_an_older_list_copy_of_a_closed_state_replaces_a_closed_reading() -> None:
+    listed = _Listed()
+    assert listed.push(262)
+    listed.copy(7, -2)
+    assert listed.read == (LockState.LOCKING, LockStateSource.CLOUD)
+
+
+def test_a_list_copy_uploaded_again_with_the_same_state_is_no_news() -> None:
+    listed = _Listed()
+    listed.copy(4, 0)
+    listed.copy(4, 10)
+    assert len(listed.events) == 1
+
+
+def test_a_newer_list_copy_of_an_open_state_replaces_an_open_reading() -> None:
+    listed = _Listed()
+    assert listed.push(258)
+    listed.copy(8, 5)
+    assert listed.read == (LockState.PASSAGE_MODE, LockStateSource.CLOUD)
+
+
+def test_an_older_list_copy_of_an_open_state_does_not_let_the_next_one_lock() -> None:
+    """Two lists from before the unlock push: unlocking, then locked. The first one does
+    not date the reading back for the second."""
+    listed = _Listed()
+    assert listed.push(258)
+    listed.copy(6, -10)
+    listed.copy(4, -8)
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+
+
+@pytest.mark.parametrize("listed_first", [False, True], ids=["new-copy", "same-copy"])
+@pytest.mark.parametrize("event_type", [258, 517], ids=["unlocked", "jammed"])
+def test_a_push_about_a_reported_unlock_does_not_let_an_older_copy_lock(
+    event_type: int, *, listed_first: bool
+) -> None:
+    """The lock reported unlocked itself; the push taken after it is dated earlier, on
+    another clock. A copy dated between the two is still older than the report, whether it
+    was listed before the push or comes after it."""
+    listed = _Listed()
+    listed.report(3)
+    if listed_first:
+        listed.copy(4, -5)
+    assert listed.push(event_type, -10)
+    listed.copy(4, -5)
+    assert listed.read[1] is LockStateSource.PUSH
+    assert listed.states.unsettled(LOCK_SN)
+
+
+def test_a_list_copy_newer_than_an_unlock_push_locks_when_the_last_report_was_locked() -> None:
+    """Only an open report holds a copy back: here the lock's report and the copy both say
+    locked, and the unlock push dates from before both."""
+    listed = _Listed()
+    listed.report(4)
+    assert listed.push(258, -10)
+    listed.copy(3, -20)
+    listed.copy(4, -5)
+    assert listed.read == (LockState.LOCKED, LockStateSource.CLOUD)
+
+
+def test_a_later_list_with_the_same_upload_second_is_taken() -> None:
+    """Upload times are whole seconds: unlocked, then locked within one."""
+    listed = _Listed()
+    listed.copy(3, 0)
+    listed.copy(4, 0)
+    assert listed.read == (LockState.LOCKED, LockStateSource.CLOUD)
+
+
+def test_an_older_list_copy_kept_out_does_not_confirm_a_waiting_lock_command() -> None:
+    """Somebody unlocked the door after the lock command went out: the copy of the moment
+    before does not confirm the command."""
+    listed = _Listed()
+    seen: list[LockState] = []
+    listed.report(3, -20)
+    listed._now = _T0 - 10
+    listed.states.watch(LOCK_SN, lambda reading: seen.append(reading.state))
+    assert listed.push(258)
+    listed.copy(4, -5)
+    assert seen == [LockState.UNLOCKED]
+
+
+@pytest.mark.parametrize("source", ["report", "copy"])
+@pytest.mark.parametrize("age", [0, 1, _SLACK], ids=["same-time", "just-before", "slack"])
+def test_a_lock_push_that_may_be_older_does_not_lock_an_unlocked_report(
+    source: str, age: int
+) -> None:
+    """A lock push delivered late, after the lock reported unlocked: the report stays, in
+    doubt, without an event; a push dated after the report is taken."""
+    listed = _Listed()
+    if source == "report":
+        listed.report(3)
+    else:
+        listed.copy(3, 0)
+    kept, events = listed.read, len(listed.events)
+    assert listed.push(262, -age) is False
+    assert listed.read == kept
+    assert len(listed.events) == events
+    assert listed.states.unsettled(LOCK_SN)
+    assert listed.push(258, -age - 1) is False  # older than the lock push
+    assert listed.states.unsettled(LOCK_SN)
+    assert listed.push(262, 0.001) is True
+    assert listed.read == (LockState.LOCKED, LockStateSource.PUSH)
+    assert not listed.states.unsettled(LOCK_SN)
+
+
+def test_a_lock_push_after_an_unlock_push_locks_when_the_last_report_was_closing() -> None:
+    """Both pushes date from before the report (locking), on one clock: the later one wins."""
+    listed = _Listed()
+    listed.report(7)
+    assert listed.push(258, -10)
+    assert listed.push(262, -5)
+    assert listed.read == (LockState.LOCKED, LockStateSource.PUSH)
+    assert listed.states.unsettled(LOCK_SN)
+
+
+def test_a_jam_push_that_may_be_older_is_taken_over_an_unlocked_report() -> None:
+    listed = _Listed()
+    listed.report(3)
+    assert listed.push(517, -5)
+    assert listed.read == (LockState.JAMMED, LockStateSource.PUSH)
+
+
+def test_a_kept_push_does_not_date_the_report_it_lost_to() -> None:
+    """A station value or copy is ordered against the report that stayed, not the push."""
+    listed = _Listed()
+    listed.report(3)
+    assert listed.push(262, -5) is False
+    listed.copy(3, -2)  # the report's own value, from before it
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.LOCK)
 
 
 def test_of_two_reports_in_one_millisecond_the_later_taken_is_the_last() -> None:
@@ -1960,3 +2229,86 @@ async def test_an_mqtt_command_the_cloud_records_give_no_data_for_is_refused_uns
         )
     assert raised.value.device_sn == LOCK_SN
     assert LOCK_SN not in str(raised.value)
+
+
+def test_a_lock_push_far_older_than_an_unlocked_report_leaves_no_doubt() -> None:
+    listed = _Listed()
+    listed.report(3)
+    assert listed.push(262, -_SLACK - 1) is False
+    assert listed.states.stands(LOCK_SN, LockState.UNLOCKED)
+
+
+def test_an_older_list_copy_of_the_same_state_does_not_settle_the_reading() -> None:
+    """Two older lists: locked, then the reading's own state. The first one's doubt stays."""
+    listed = _Listed()
+    assert listed.push(258)
+    listed.copy(4, -5)
+    listed.copy(3, -2)
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+    assert listed.states.unsettled(LOCK_SN)
+
+
+def test_a_stations_report_of_a_value_kept_out_before_is_news(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock's clock runs ahead of this host's: its unlock push is dated after the notify
+    that says it was locked since. A copy of that value kept out before does not make the
+    notify a repeat."""
+    listed = _Listed()
+    listed.copy(3, -600)
+    assert listed.push(258, 20)
+    listed.copy(4, -5)
+    notify = ParamReport("4", ValueSource.NOTIFY, _T0 + 5)
+    monkeypatch.setattr(listed.states, "_report", lambda _device, _param: notify)
+    listed.states.refresh()
+    assert listed.read == (LockState.LOCKED, LockStateSource.NOTIFY)
+
+
+def test_a_value_taken_since_is_a_repeat_again_after_it_was_kept_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The station says locked, which is news. An unlock push follows, then the station repeats
+    that value with a date before the push: the open lock does not read locked from it."""
+    listed = _Listed()
+    listed.copy(3, -600)
+    assert listed.push(258, 20)
+    listed.copy(4, -5)
+    notify = ParamReport("4", ValueSource.NOTIFY, _T0 + 5)
+    monkeypatch.setattr(listed.states, "_report", lambda _device, _param: notify)
+    listed.states.refresh()
+    assert listed.read == (LockState.LOCKED, LockStateSource.NOTIFY)
+    assert listed.push(258, 25)
+    notify = ParamReport("4", ValueSource.NOTIFY, _T0 + 6)
+    listed.states.refresh()
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+
+
+def test_the_locks_own_report_ends_the_mark_of_a_value_kept_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = _Listed()
+    listed.copy(3, -600)
+    assert listed.push(258, -1)
+    listed.copy(4, -5)
+    listed.report(3)
+    assert listed.push(262, 20)
+    notify = ParamReport("3", ValueSource.NOTIFY, _T0 + 5)
+    monkeypatch.setattr(listed.states, "_report", lambda _device, _param: notify)
+    listed.states.refresh()
+    assert listed.read == (LockState.LOCKED, LockStateSource.PUSH)
+
+
+def test_a_push_taken_ends_the_mark_of_a_value_kept_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second unlock push follows the copy kept out, dated after the station's locked value:
+    that value is a repeat, and the open lock does not read locked from it."""
+    listed = _Listed()
+    listed.copy(3, -600)
+    assert listed.push(258)
+    listed.copy(4, -5)
+    assert listed.push(258, 20)
+    notify = ParamReport("4", ValueSource.NOTIFY, _T0 + 6)
+    monkeypatch.setattr(listed.states, "_report", lambda _device, _param: notify)
+    listed.states.refresh()
+    assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)

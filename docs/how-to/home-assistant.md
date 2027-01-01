@@ -2668,26 +2668,33 @@ status reports over its station or the MQTT broker alike, and the newest report 
 for the guard mode: a push is ignored when it is more than 300 s old, older than the last
 push taken, or more than 30 s older than the lock's last status report or parameter report
 (a push is dated by the lock's or the cloud's clock, a report by its arrival). A push of
-another state than the lock's last status or parameter report, dated no later than it, is
-shown, but the two may have come in either order: until the reading takes its next report
+another state than the lock's last status or parameter report, dated no later than it, may
+be older or newer than it. It is shown, unless it says locked while that report says
+otherwise (any state but locked, locking and privacy mode): then the lock keeps its state,
+with no event. Until the reading takes its next report
 (another push of the same kind leaves the order unknown too), such a push does not confirm
-a command waiting for its state, nor stand for a report the lock did not send. A push
-dated before a command was sent does not end that command's wait either. So on a lock
-whose clock runs behind and that sends no report of its own after a command, a push
-confirms the command only once the 30 s state wait is over, and not at all
+a command waiting for its state, nor does the shown state stand for a report the lock did
+not send. A push dated before a command was sent does not end that command's wait either.
+So on a lock whose clock runs behind and that sends no report of its own after a command, a
+push confirms the command only once the 30 s state wait is over, and not at all
 (`DeviceTimeoutError`, though the lock moved) when it is dated before the lock's last
 report. The lock's own status report is always taken (a T8520 of the 1961 form or a T8530
 sends one after a command and when it was turned by hand, as long as its station is
 connected; declared from the eufy app, not tested on hardware); a parameter value is taken when it
 differs from the lock's last value (the last status report's code included), and also when
 it repeats but dates from after the push the state came from, or comes from the station
-while the state is the device list's copy. So the next dump after a push replaces it, and
+while the state is the device list's copy or the last value is a copy that was kept out
+(until the next push or report taken). So the next dump after a push replaces it, and
 `jammed`, which only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
-device list's copy is taken unless the cloud dates it more than 30 s
-(`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
-replaces a dated reading, and one undated or dated before a lock command still out does not
-end that command. Keep `state` (and `raw`) as attributes when the entity maps
+device list's copy is not taken when the cloud dates it more than 30 s
+(`LOCK_REPORT_SLACK_SECONDS`) before the reading. One dated less than that before it
+replaces only a locked, locking or privacy mode reading: an older copy never shows an
+unlocked (or jammed, or unknown) lock as locked. The cost: a lock that was locked again
+reads unlocked when the only word of it is a push or copy dated before the unlocked
+reading, until its next report or a copy uploaded later. A copy without an upload time
+never replaces a dated reading, and one undated or dated before a lock command still out
+does not end that command. Keep `state` (and `raw`) as attributes when the entity maps
 passage and privacy mode to unlocked and locked. A lock that no station of this client
 serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_state`) from
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
