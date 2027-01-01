@@ -84,6 +84,7 @@ from eufy_home_security.p2p.did import Did, static_key
 from eufy_home_security.p2p.encoder import StreamEncoder
 from eufy_home_security.p2p.media import (
     VIDEO_CODEC_H264,
+    LiveAudio,
     MediaDecoder,
     MediaFrame,
     MediaKeyType,
@@ -180,9 +181,10 @@ async def station() -> AsyncIterator[FakeStation]:
 
 
 @pytest.fixture
-def short_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A parameter read's settle wait shortened (the fake sends every block at once)."""
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
+def short_result_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command without an answer goes out again after 0.1 s and is given up after 0.5 s."""
+    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.1)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.5)
 
 
 def make_session(station: FakeStation, provider: Provider, **kwargs: Any) -> StationSession:
@@ -315,9 +317,11 @@ async def test_connect_reads_params_and_guard_mode(
     )
 
 
+@pytest.mark.real_param_settle
 async def test_params_return_as_soon_as_every_expected_channel_reported(
     station: FakeStation,
 ) -> None:
+    assert session_module.PARAM_SETTLE == PARAM_SETTLE == 1.0
     session = StationSession(
         SYNTHETIC.station_sn,
         Provider(station),
@@ -417,6 +421,7 @@ async def test_a_report_under_schedule_moves_only_the_effective_mode(
     ]
 
 
+@pytest.mark.usefixtures("short_result_wait")
 async def test_an_unanswered_arm_to_the_current_mode_is_confirmed_by_read_back(
     station: FakeStation,
 ) -> None:
@@ -424,7 +429,7 @@ async def test_an_unanswered_arm_to_the_current_mode_is_confirmed_by_read_back(
     station.unanswered_commands = {1224}  # no result, no report
     session = make_session(station, Provider(station))
     try:
-        assert await session.async_set_guard_mode(GuardMode.AWAY, timeout=1.0) == GuardMode.AWAY
+        assert await session.async_set_guard_mode(GuardMode.AWAY, timeout=0.5) == GuardMode.AWAY
     finally:
         await session.async_close()
     assert station.received[-1]["cmd"] == 1224
@@ -491,6 +496,7 @@ async def test_a_receipt_then_a_rejecting_result_rejects_the_arm(station: FakeSt
     assert session.guard_mode != GuardMode.HOME
 
 
+@pytest.mark.usefixtures("short_result_wait")
 @pytest.mark.parametrize("ticks", [0, 1, 2, 3, 5])
 async def test_another_requests_receipt_is_not_the_arms_result(
     station: FakeStation, ticks: int
@@ -506,7 +512,7 @@ async def test_another_requests_receipt_is_not_the_arms_result(
         for _ in range(ticks):
             await asyncio.sleep(0)
         with pytest.raises(CommandNotAppliedError):
-            await session.async_set_guard_mode(GuardMode.HOME, timeout=1.0)
+            await session.async_set_guard_mode(GuardMode.HOME, timeout=0.5)
         await still
     finally:
         await session.async_close()
@@ -572,9 +578,7 @@ async def test_a_gcm_session_takes_state_under_the_static_key(
 
 
 @pytest.mark.parametrize("rsa", [False, True], ids=["gcm", "rsa"])
-async def test_alarm_frames_become_param_and_alarm_changes(
-    station: FakeStation, rsa: bool, short_settle: None
-) -> None:
+async def test_alarm_frames_become_param_and_alarm_changes(station: FakeStation, rsa: bool) -> None:
     """Alarm frames under the session's cipher (GCM, or an RSA session's key) count; one
     that does not decrypt is dropped."""
     session = make_rsa_session(station) if rsa else make_session(station, Provider(station))
@@ -636,9 +640,7 @@ async def test_alarm_frames_become_param_and_alarm_changes(
     assert session.stats().dropped_undecodable == 1
 
 
-async def test_an_alarm_delay_frame_announces_the_delay(
-    station: FakeStation, short_settle: None
-) -> None:
+async def test_an_alarm_delay_frame_announces_the_delay(station: FakeStation) -> None:
     """``0x048C`` starts the delay on the frame's channel (255: station-wide, as a
     HomeBase 3 sends it; the alarm's tone then comes on the sensor's channel); the end
     comes once, after a start; the alarm type is filed as param 1164 of that channel."""
@@ -679,7 +681,7 @@ _DOOR_OPEN_NOTIFIES = {
 @pytest.mark.parametrize("rsa", [False, True], ids=["gcm", "rsa"])
 @pytest.mark.parametrize("form", sorted(_DOOR_OPEN_NOTIFIES))
 async def test_a_parameter_notify_updates_the_held_parameter(
-    station: FakeStation, form: str, rsa: bool, short_settle: None
+    station: FakeStation, form: str, rsa: bool
 ) -> None:
     """Each notify form files its value on the frame's channel, marked as a notify's,
     emits ``ParamChanged`` with source ``NOTIFY`` and signals the dump listeners."""
@@ -713,9 +715,7 @@ async def test_a_parameter_notify_updates_the_held_parameter(
     assert sum(stats.state_frames_by_encryption.values()) > len(station.params)
 
 
-async def test_a_later_dump_replaces_a_notified_value(
-    station: FakeStation, short_settle: None
-) -> None:
+async def test_a_later_dump_replaces_a_notified_value(station: FakeStation) -> None:
     """The station's next dump is its newer state: it wins over an earlier notify."""
     station.params[16] = {1550: "0"}
     session = make_session(station, Provider(station))
@@ -757,9 +757,7 @@ async def test_a_notified_value_is_not_replaced_by_an_older_cloud_value(
     assert session.param_origins[(0, 1550)] is ParamOrigin.CLOUD
 
 
-async def test_a_session_knows_which_parameters_a_dump_has_carried(
-    station: FakeStation, short_settle: None
-) -> None:
+async def test_a_session_knows_which_parameters_a_dump_has_carried(station: FakeStation) -> None:
     """A later notify, write or cloud value does not change it; only a dump's own values
     count, until a full read shows the device gone."""
     station.params[16] = {1550: "0"}
@@ -836,11 +834,12 @@ async def test_an_ecb_mode_report_is_an_arms_result(station: FakeStation) -> Non
     assert session.stats().state_frames_by_encryption.get("ecb") == 1
 
 
-@pytest.mark.parametrize("late", [0.3, 1.3])  # inside the settle, and just after the read
+@pytest.mark.parametrize("late", [0.1, 0.4])  # inside the settle, and just after the read
 async def test_late_sub_device_blocks_do_not_cue_a_reprobe(
     station: FakeStation, late: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_module, "UNSOLICITED_REPROBE_DELAY", 0.5)
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.3)
+    monkeypatch.setattr(session_module, "UNSOLICITED_REPROBE_DELAY", 0.1)
     station.sub_blocks_after = late
     session = make_session(station, Provider(station))
     try:
@@ -851,6 +850,22 @@ async def test_late_sub_device_blocks_do_not_cue_a_reprobe(
     finally:
         await session.async_close()
     assert station.param_queries == 1
+
+
+async def test_a_block_later_than_the_settle_after_a_read_cues_a_reprobe(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No late part of the read any more: something changed, so everything is read again."""
+    monkeypatch.setattr(session_module, "UNSOLICITED_REPROBE_DELAY", 0.1)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_start(probe_every=600.0)
+        await wait_until(lambda: station.param_queries == 1 and (0, 1101) in session.params)
+        await asyncio.sleep(4 * session_module.PARAM_SETTLE)
+        station.send_param_dump()
+        await wait_until(lambda: station.param_queries == 2, timeout=3.0)
+    finally:
+        await session.async_close()
 
 
 async def test_only_a_full_read_drops_vanished_blocks(
@@ -914,6 +929,7 @@ async def test_send_takes_only_its_own_zero_code_reply_as_applied(station: FakeS
     assert applied is CommandOutcome.APPLIED
 
 
+@pytest.mark.real_param_settle
 async def test_session_loss_mid_request_raises_instead_of_a_partial_result(
     station: FakeStation, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1173,7 +1189,7 @@ async def test_a_string_command_carries_its_number_and_logs_no_coordinates(
 
 @pytest.mark.parametrize("rsa", [False, True], ids=["gcm", "session-ecb"])
 async def test_a_string_body_is_hexdumped_masked_in_the_wire_log(
-    station: FakeStation, caplog: pytest.LogCaptureFixture, rsa: bool, short_settle: None
+    station: FakeStation, caplog: pytest.LogCaptureFixture, rsa: bool
 ) -> None:
     """The frame line of a string + int body (not JSON) masks the coordinates and the
     owner account id it carries, in text and in hex, under either session cipher."""
@@ -1271,6 +1287,7 @@ async def test_a_command_names_its_device_channel_in_the_subheader(
     assert [o["mChannel"] for o in station.received] == [channel]
 
 
+@pytest.mark.usefixtures("short_result_wait")
 @pytest.mark.parametrize(
     ("channel", "command_channel", "header"),
     [(1, STATION_CHANNEL, 1), (STATION_CHANNEL, STATION_CHANNEL, 0xFF), (STATION_CHANNEL, 0, 0)],
@@ -1283,7 +1300,6 @@ async def test_a_resent_command_names_the_same_subheader_channel(
     header: int,
 ) -> None:
     """A command sent again for want of a receipt or ACK keeps its subheader channel."""
-    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.05)
     station.unanswered_commands = {1277}
     session = make_session(station, Provider(station), command_channel=command_channel)
     try:
@@ -1331,7 +1347,7 @@ _STATION_REQUESTS: dict[str, tuple[Callable[[StationSession], Any], int]] = {
 
 @pytest.mark.parametrize("request_name", list(_STATION_REQUESTS))
 async def test_a_station_level_request_names_the_station_header_channel(
-    station: FakeStation, short_settle: None, request_name: str
+    station: FakeStation, request_name: str
 ) -> None:
     """Every frame of a request to the station itself carries 255 in subheader byte 2."""
     call, frame_type = _STATION_REQUESTS[request_name]
@@ -1355,7 +1371,7 @@ async def test_a_station_level_request_names_the_station_header_channel(
     [n for n, (_, ftype) in _STATION_REQUESTS.items() if ftype == FrameType.CMD_TRANSFER],
 )
 async def test_a_station_level_command_names_the_station_in_its_body(
-    station: FakeStation, short_settle: None, request_name: str
+    station: FakeStation, request_name: str
 ) -> None:
     """A 1350 command to the station itself names the subheader's 255 in ``mChannel`` too."""
     call, _ = _STATION_REQUESTS[request_name]
@@ -1386,7 +1402,7 @@ async def _send_station_command(session: StationSession) -> object:
 @pytest.mark.parametrize(("command_channel", "header"), [(0, 0), (3, 3), (-1, 0xFF)])
 @pytest.mark.parametrize("request_name", [*_STATION_COMMANDS, "command"])
 async def test_a_standalone_session_names_its_own_channel_in_station_commands(
-    station: FakeStation, short_settle: None, request_name: str, command_channel: int, header: int
+    station: FakeStation, request_name: str, command_channel: int, header: int
 ) -> None:
     """A 1350 command to a standalone device itself names the device's channel in byte 2
     and ``mChannel``; a device without a channel (-1) has 255 in byte 2 and -1 in the body."""
@@ -1409,7 +1425,7 @@ async def test_a_standalone_session_names_its_own_channel_in_station_commands(
 
 
 async def test_a_standalone_session_still_names_255_where_the_app_always_does(
-    station: FakeStation, short_settle: None
+    station: FakeStation,
 ) -> None:
     """The parameter query, an empty-body query, a string command and a JSON-text frame
     carry 255 in byte 2 on a standalone session too."""
@@ -2452,7 +2468,7 @@ async def test_a_loop_held_twice_past_the_deadline_still_takes_the_reply(
 
 
 async def test_a_loop_held_before_a_resend_still_takes_the_parameter_dump(
-    station: FakeStation, monkeypatch: pytest.MonkeyPatch, short_settle: None
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The held-loop credit covers a request's resend phase too: a dump queued while the
     loop was held there past the whole timeout is still taken, and not asked for twice."""
@@ -2850,11 +2866,11 @@ async def test_probe_schedule_ignores_media_traffic(station: FakeStation) -> Non
         async with await session.async_open_live(0) as stream:
             assert (await anext(stream)).is_keyframe
             before = station.param_queries
-            await asyncio.sleep(3.5)
-            during = station.param_queries - before
+            async with asyncio.timeout(5):  # the frames keep coming
+                while station.param_queries < before + 2:
+                    await anext(stream)
     finally:
         await session.async_close()
-    assert during >= 2
 
 
 async def test_unanswered_probes_back_off_without_flapping(
@@ -3361,6 +3377,7 @@ async def test_one_media_stream_per_session(station: FakeStation) -> None:
         await session.async_close()
 
 
+@pytest.mark.real_param_settle
 async def test_waiting_open_takes_the_slot_without_blocking_commands(
     station: FakeStation,
 ) -> None:
@@ -3655,6 +3672,98 @@ async def test_a_consumer_close_after_the_end_discards_what_is_left(
     assert "0 frame(s) dropped for a slow reader, 0 skipped" in summaries[0].getMessage()
 
 
+_PLAIN_AUDIO = bytes([2, 0, 0, 0, 10, 0])
+"""The subheader of clear audio whose header names its stream type."""
+_SILENT = "not delivered, the view stays silent while the camera sends it"
+
+
+def _audio_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The stream's lines about its audio, a closing line from its audio part on."""
+    return [m[m.index("audio") :] for m in caplog.messages if "audio" in m]
+
+
+def _start_live(stream: MediaStream, rsa_key: Any) -> None:
+    body = media_keyframe(rsa_key.public_key(), bytes(range(16)))
+    stream._feed(FrameType.VIDEO_FRAME, video_record(body, keyframe=True))
+
+
+async def test_a_live_view_logs_its_audio_kind_once_and_at_a_change(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, stream, rsa_key = _rsa_stream(station)
+    _start_live(stream, rsa_key)
+    floodlight = bytes([1, 0, 0, 0, 10, 3])
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        for subheader, stream_type, body in (
+            (_PLAIN_AUDIO, 0, MEDIA_AUDIO),
+            (_PLAIN_AUDIO, 7, b"\x8c\x01"),
+            (floodlight, 0, b"\xd5\xd5"),
+            (_PLAIN_AUDIO, 0, b"\x12\x34"),
+        ):
+            for _ in range(3):
+                record = audio_record(body, stream_type=stream_type)
+                stream._feed(FrameType.AUDIO_FRAME, record, 0, subheader)
+        await stream.aclose()
+    assert _audio_lines(caplog) == [
+        "audio is AAC-LC: delivered",
+        f"audio is AAC-ELD: {_SILENT}",
+        f"audio is other (g711, stream type 0): {_SILENT}",
+        "audio is other (aac, stream type 0): delivered as it came, a player may not play it",
+        "audio: 3 AAC-LC, 3 AAC-ELD (not delivered), 3 other (not delivered), 3 other",
+    ]
+    assert caplog.messages[0].startswith(f"{session._log_name}: media (cmd 1003 ch0) audio is ")
+    assert station.serial not in caplog.text
+
+
+async def test_the_closing_line_counts_the_audio_of_a_live_view(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """None, records dropped before the first picture, a view the client closes, and one that
+    fails; another camera's audio is not the view's."""
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        _, silent, rsa_key = _rsa_stream(station)
+        _start_live(silent, rsa_key)
+        silent._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 1, _PLAIN_AUDIO)
+        assert silent.other_camera_frames == 1
+        await silent.aclose()
+        _, early, rsa_key = _rsa_stream(station)
+        early._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        _start_live(early, rsa_key)
+        early._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        early._end()
+        _, failed, _ = _rsa_stream(station)
+        failed._fail(ProtocolError("lost"))
+    assert _audio_lines(caplog) == [
+        "audio: none",
+        "audio is AAC-LC: delivered",
+        "audio: 1 AAC-LC, 1 dropped",
+        "audio: none",
+    ]
+    assert caplog.messages[-1] == "media (cmd 1003 ch0) failed: lost; audio: none"
+
+
+async def test_a_recording_logs_nothing_about_its_audio(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, rsa_key = generate_media_rsa_key()
+    stream = MediaStream(
+        make_session(station, Provider(station)),
+        command=1025,
+        channel=0,
+        decoder=MediaDecoder(rsa_key),
+        stop_body=None,
+        first_frame_timeout=1.0,
+        idle_timeout=1.0,
+    )
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        _start_live(stream, rsa_key)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        await stream.aclose()
+    assert stream.live_audio is LiveAudio.AAC_LC
+    assert _audio_lines(caplog) == []
+    assert caplog.messages[-1].endswith("0 quiet gap(s)")
+
+
 async def test_a_failed_or_closed_stream_has_not_ended(station: FakeStation) -> None:
     """``ended`` names only an end the stream reached by itself."""
     _, failed, _ = _rsa_stream(station)
@@ -3919,6 +4028,91 @@ async def test_a_part_with_no_frame_to_join_is_dropped_and_video_waits_for_a_key
         "waiting_keyframe",
         "keyframe",
     ]
+
+
+def _clear_part(size: int) -> bytes:
+    """A record without a start code."""
+    return video_record(b"\x55" * size, keyframe=False)
+
+
+@pytest.mark.parametrize("held", ["keyframe", "pframe"])
+async def test_a_picture_whose_parts_pass_the_bound_is_dropped_and_video_waits_for_a_keyframe(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", 4000)
+    session, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    pframe = video_record(MEDIA_PFRAME, keyframe=False)
+    begun = MEDIA_KEYFRAME if held == "keyframe" else MEDIA_PFRAME
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    if held == "pframe":
+        stream._feed(FrameType.VIDEO_FRAME, pframe)
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part((4000 - len(begun)) // 2))
+    stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO))
+    assert stream._held is not None
+    stream._feed(FrameType.VIDEO_FRAME, _clear_part(2))  # one byte or two too many
+    assert not stream._held_parts
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part(3000))
+    stream._feed(FrameType.VIDEO_FRAME, pframe)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    stream._end()
+    early = [] if held == "keyframe" else [MEDIA_KEYFRAME]
+    assert [f.data async for f in stream] == [*early, MEDIA_AUDIO, MEDIA_KEYFRAME]
+    assert (stream.dropped, stream.skipped) == (0, 4)  # the picture, two parts, the P-frame
+    outcomes = [s.outcome for s in session.stats().media_first_records]
+    assert outcomes[-5:] == ["part_dropped", *["waiting_keyframe"] * 3, "keyframe"]
+
+
+async def test_pictures_too_large_are_logged_once(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", 4000)
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    for _ in range(2):
+        stream._feed(FrameType.VIDEO_FRAME, key)
+        stream._feed(FrameType.VIDEO_FRAME, _clear_part(4000))
+        assert stream._held is None
+    assert sum("a picture of more than 4000 bytes" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    ("bound", "size", "parts"),
+    [
+        (4000, 4000, 3),  # just the bound
+        (None, 600_000, 40),  # larger than any keyframe measured, at the real bound
+    ],
+)
+async def test_a_picture_in_parts_within_the_bound_is_delivered_whole(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, bound: int | None, size: int, parts: int
+) -> None:
+    if bound is not None:
+        monkeypatch.setattr(media_stream_module, "MEDIA_PICTURE_BYTES", bound)
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    rest = b"\x55" * (size - len(MEDIA_KEYFRAME))
+    step = -(-len(rest) // parts)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    for at in range(0, len(rest), step):
+        record = video_record(rest[at : at + step], keyframe=False)
+        stream._feed(FrameType.VIDEO_FRAME, record)
+    stream._end()
+    (frame,) = [f async for f in stream]
+    assert type(frame.data) is bytes
+    assert frame.data == MEDIA_KEYFRAME + rest
+    assert stream.skipped == 0
+
+
+async def test_closing_a_stream_lets_go_of_the_held_parts(station: FakeStation) -> None:
+    _, stream, rsa_key = _rsa_stream(station)
+    key = video_record(media_keyframe(rsa_key.public_key(), bytes(range(16))), keyframe=True)
+    stream._feed(FrameType.VIDEO_FRAME, key)
+    stream._feed(FrameType.VIDEO_FRAME, _clear_part(100))
+    assert stream._held_parts
+    await stream.aclose()
+    assert stream._held_parts == []
 
 
 async def test_a_part_after_lost_video_is_not_joined(station: FakeStation) -> None:
@@ -4196,6 +4390,7 @@ async def test_empty_nal_units_never_reach_the_reader(station: FakeStation) -> N
     ]
 
 
+@pytest.mark.real_param_settle
 async def test_trigger_frame_plays_on_a_short_lived_session_and_closes_it(
     station: FakeStation,
 ) -> None:
@@ -4308,15 +4503,14 @@ async def test_trigger_frames_take_one_short_lived_session_at_a_time_and_always_
 async def test_fetch_still_out_of_lock_allows_concurrent_arm(station: FakeStation) -> None:
     station.reply_to_settings = True
     station.images["/zx/delayed.jpg"] = b"bytes"
-    station.image_reply_delay["/zx/delayed.jpg"] = 3.0
+    station.image_reply_delay["/zx/delayed.jpg"] = 1.5
     session = make_session(station, Provider(station))
     try:
         await session.async_get_params()
         fetch = asyncio.create_task(session.async_fetch_still("/zx/delayed.jpg", timeout=5.0))
         await asyncio.sleep(0.1)
-        started = time.monotonic()
         await session.async_set_guard_mode(GuardMode.HOME)
-        assert time.monotonic() - started < 1.5
+        assert not fetch.done()
         assert (await fetch).data == b"bytes"
     finally:
         await session.async_close()
@@ -4335,11 +4529,10 @@ async def test_history_query_out_of_lock_allows_concurrent_arm(
     monkeypatch.setattr(session, "_send_secure", drop_history)
     try:
         await session.async_get_params()
-        query = asyncio.create_task(session.async_history_record(2026091600042, timeout=3.0))
+        query = asyncio.create_task(session.async_history_record(2026091600042, timeout=1.5))
         await asyncio.sleep(0.1)
-        started = time.monotonic()
         await session.async_set_guard_mode(GuardMode.HOME)
-        assert time.monotonic() - started < 1.5
+        assert not query.done()
         with pytest.raises(DeviceTimeoutError):
             await query
     finally:
@@ -4674,6 +4867,7 @@ async def test_a_cloud_error_for_the_named_cipher_ends_the_attempt() -> None:
         station.stop()
 
 
+@pytest.mark.real_param_settle
 async def test_a_standalone_block_is_filed_under_the_station_and_its_channel(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -4741,6 +4935,196 @@ async def test_a_standalone_block_under_an_unknown_label_is_the_devices_own() ->
     finally:
         await session.async_close()
         station.stop()
+
+
+@contextlib.asynccontextmanager
+async def _own_station(
+    station: FakeStation, **options: Any
+) -> AsyncIterator[tuple[StationSession, list[ParamChanged]]]:
+    """A session with a device that is its own station (cloud type 46, channel 0)."""
+    await station.start()
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        Provider(station),
+        host="127.0.0.1",
+        port=station.discovery_port,
+        **{"block_aliases": {46: (255, 0)}, "expect_channels": {0}, **options},
+    )
+    events: list[ParamChanged] = []
+    session.subscribe(lambda ev: events.append(ev) if isinstance(ev, ParamChanged) else None)
+    try:
+        yield session, events
+    finally:
+        await session.async_close()
+        station.stop()
+
+
+@pytest.mark.real_param_settle
+@pytest.mark.parametrize("labels", [(0, 1000), (1000, 0)])
+async def test_an_own_stations_blocks_in_one_object_without_255_complete_a_read(
+    labels: tuple[int, int],
+) -> None:
+    """A T8360 answers with one object labelled 0 and 1000: both are its own, the last
+    entry of an id wins, and a repeated dump changes nothing."""
+    first, last = labels
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={first: {1101: "64", 1142: "-50"}, last: {1101: "65", 1013: "1"}},
+        own_labels=labels,
+    )
+    async with _own_station(station) as (session, events):
+        started = time.monotonic()
+        dump = await session.async_get_params(timeout=2.0)
+        assert time.monotonic() - started < 1.0  # no settle
+        values = {1101: "65", 1142: "-50", 1013: "1"}
+        assert dump.devices == {255: values, 0: values}
+        await session.async_get_params(timeout=2.0)
+        assert events == []
+        assert {dev for dev, _ in session.params} == {255, 0}
+
+
+async def test_values_after_an_own_stations_read_land_where_the_read_put_them() -> None:
+    """A notify on either label, a write's value and the next dump keep one value."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64"}, 1000: {1013: "1"}},
+        own_labels=(0, 1000),
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        for channel, pid, value in ((0, 1101, "63"), (232, 1013, "0")):  # 1000 & 0xFF
+            station.send_json(
+                FrameType.NOTIFY_PAYLOAD,
+                {"cmd": pid, "payload": {"type": "updateCameraInfo", "value": value}},
+                device_channel=channel,
+            )
+            await wait_until(lambda pid=pid, value=value: session.params.get((0, pid)) == value)
+            assert session.params[(255, pid)] == value
+        session.apply_local_params(0, {1013: "1"})
+        assert session.params[(255, 1013)] == session.params[(0, 1013)] == "1"
+        station.params[1000][1013] = "2"
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[255] == dump.devices[0] == {1101: "64", 1013: "2"}
+        assert {dev for dev, _ in session.params} == {255, 0}
+
+
+async def test_an_own_stations_255_block_in_a_frame_of_its_own_wins_every_time() -> None:
+    """Blocks 0 and 255 with different values, one frame each: 255 keeps the station's
+    value and 0 the device's, over repeated reads without a change."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64", 1142: "-50"}, 255: {1101: "9", 1224: "1"}},
+        sub_blocks_after=0.01,  # the 255 frame first
+    )
+    async with _own_station(station) as (session, events):
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[255] == {1101: "9", 1224: "1", 1142: "-50"}
+        assert dump.devices[0] == {1101: "64", 1224: "1", 1142: "-50"}
+        events.clear()
+        station.sub_blocks_after = None  # the 0 frame first
+        await session.async_get_params(timeout=2.0)
+        await asyncio.sleep(0.05)
+        assert events == []
+        assert (session.params[(255, 1101)], session.params[(0, 1101)]) == ("9", "64")
+        completed: list[float] = []
+        session.add_dump_listener(lambda: completed.append(time.monotonic()))
+        station.sub_blocks_after = 0.02
+        station.send_param_dump()  # pushed: complete with the device's own block, once
+        await wait_until(lambda: completed)
+        await asyncio.sleep(0.1)
+        assert len(completed) == 1
+
+
+async def test_a_new_link_forgets_an_own_stations_255_block() -> None:
+    """A device that stops labelling 255 (another firmware) is followed after a reconnect."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={255: {1101: "9"}}, own_labels=(255,)
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        session._teardown("reconnect")
+        station.params, station.own_labels = {0: {1101: "8"}}, (0,)
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices == {255: {1101: "8"}, 0: {1101: "8"}}
+
+
+@pytest.mark.parametrize("own_label", [6, 255])
+async def test_a_paired_device_on_an_own_stations_channel_keeps_its_block(own_label: int) -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64"}, own_label: {1224: "1"}},
+        own_labels=(0, own_label),
+    )
+    async with _own_station(station, paired_channels={0, 255}) as (session, _):
+        assert session.paired_channels == {0}  # 255 is the station's, whatever the list says
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices == {0: {1101: "64"}, 255: {1224: "1"}}
+        session.paired_channels = ()  # unpaired: the channel is the station's own again
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[0] == {1101: "64", 1224: "1"}
+
+
+async def test_a_paired_devices_lone_frame_is_not_an_own_stations() -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={3: {1101: "64"}, 255: {1224: "1"}}
+    )
+    async with _own_station(station, expect_channels={0}) as (session, _):
+        assert session.paired_channels == frozenset()
+        session.expect_channels = {0, 3}
+        assert session.paired_channels == {3}
+        await session.async_get_params(timeout=2.0)
+        assert session.params == {
+            (3, 1101): "64",
+            (255, 1224): "1",
+            (0, 1224): "1",
+        }
+
+
+async def test_a_hub_never_takes_an_unlisted_channels_frame_for_its_own() -> None:
+    station = FakeStation(params={255: {1101: "9"}, 5: {1101: "64"}})
+    async with _own_station(station, block_aliases=None) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        await wait_until(lambda: (5, 1101) in session.params)
+        assert session.params == {(255, 1101): "9", (5, 1101): "64"}
+
+
+async def test_a_changed_list_of_paired_devices_forgets_the_labels_of_the_ids() -> None:
+    """An id a frame of a not yet listed device brought follows the 255 value once the list
+    names that device; the same list again changes nothing."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={255: {1101: "9"}, 5: {1101: "64"}}
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        assert session.params[(0, 1101)] == "64"
+        session.expect_channels = {0, 5}
+        session.paired_channels = {5}
+        await session.async_get_params(timeout=2.0)
+        assert (session.params[(5, 1101)], session.params[(0, 1101)]) == ("64", "9")
+
+
+async def test_the_same_list_keeps_the_labels_of_the_ids() -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={255: {1101: "9"}, 0: {1101: "64"}},
+        own_labels=(255, 0),
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        session.paired_channels = ()
+        station.own_labels = ()
+        station.params = {0: {1101: "65"}}
+        station.send_param_dump()
+        await wait_until(lambda: session.params[(0, 1101)] == "65")
+        assert session.params[(255, 1101)] == "9"
+
+
+async def test_the_cloud_type_label_is_no_unknown_label(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    station = FakeStation(receipt_len=STANDALONE_RECEIPT_LEN, params={46: {1101: "64"}})
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+    assert "filed as the device's own" not in caplog.text
 
 
 async def test_on_demand_session_closes_idle_and_reconnects(
@@ -4910,7 +5294,7 @@ def _status_list(dev_type: int, door: str) -> dict[str, Any]:
 
 
 async def test_a_status_item_naming_another_device_is_logged_once(
-    station: FakeStation, caplog: pytest.LogCaptureFixture, short_settle: None
+    station: FakeStation, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A status list is filed on the subheader's channel; items whose ``dev_type``
     differs from it are logged once per notify kind."""
@@ -6297,7 +6681,7 @@ async def test_a_short_sd_info_frame_is_not_an_answer(station: FakeStation) -> N
 
 
 async def test_a_session_key_that_is_not_printable_runs_the_gcm_session(
-    station: FakeStation, short_settle: None
+    station: FakeStation,
 ) -> None:
     """Version 8 with 32 session-key bytes outside printable ASCII: the handshake takes
     them as the GCM key, and commands and the parameter dump run under it."""
@@ -6382,7 +6766,7 @@ def make_rsa_session(
 
 @pytest.mark.parametrize("encryption", [0, 1])
 async def test_an_rsa_conn_init_runs_the_session_under_its_aes_key(
-    station: FakeStation, encryption: int, short_settle: None
+    station: FakeStation, encryption: int
 ) -> None:
     """Version 1: the RSA-wrapped 16-character key, then every frame AES-128-ECB under it.
 
@@ -6457,7 +6841,7 @@ async def test_a_receipt_result_to_the_station_takes_the_receipt_naming_its_head
 
 @pytest.mark.parametrize("tag", [FrameCipher.ECB, FrameCipher.GCM, 0x05])
 async def test_an_rsa_session_takes_clear_state_but_authenticates_no_clear_push(
-    station: FakeStation, tag: int, short_settle: None
+    station: FakeStation, tag: int
 ) -> None:
     """On an RSA session a clear parameter dump under the ECB tag is taken; under another
     tag it names no key and is not decoded. A clear push is never authenticated."""
@@ -6532,7 +6916,6 @@ async def test_an_rsa_session_takes_state_under_any_encryption(
     station: FakeStation,
     encryption: str,
     logged_as: str | None,
-    short_settle: None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A parameter dump, a guard-mode report and an alarm frame are taken in clear and
@@ -6609,7 +6992,6 @@ async def test_unauthenticated_state_confirms_an_arm_and_a_disarm(
     station: FakeStation,
     encryption: str,
     current: bool,
-    short_settle: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A mode report, or a read-back, in clear or under the fixed key confirms an arm
@@ -6859,7 +7241,6 @@ async def test_an_rsa_session_takes_command_results_in_clear(
     station: FakeStation,
     encryption: int,
     tail: bytes | None,
-    short_settle: None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Results with the code in clear confirm, refuse and count whatever the encryption
@@ -6919,11 +7300,10 @@ def _standalone_gcm_session(station: FakeStation, *, length: int, noise: bool) -
 
 @pytest.mark.parametrize("length", [STANDALONE_RECEIPT_LEN, RECEIPT_LEN])
 @pytest.mark.parametrize("noise", [False, True], ids=["zero-area", "noise"])
-async def test_a_gcm_session_takes_receipts_whatever_their_data_area(  # noqa: PLR0917
+async def test_a_gcm_session_takes_receipts_whatever_their_data_area(
     station: FakeStation,
     length: int,
     noise: bool,
-    short_settle: None,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -7435,7 +7815,7 @@ async def test_a_refused_recipe_raises_the_result_code(
 
 @pytest.mark.parametrize("current", [False, True], ids=["change", "already-in-mode"])
 async def test_a_result_and_report_confirm_an_arm(
-    station: FakeStation, current: bool, short_settle: None, monkeypatch: pytest.MonkeyPatch
+    station: FakeStation, current: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A zero result (code in clear, a noise tail) answers the arm, whether the station
     changes its mode or is in it already: never resent, nothing read back."""
@@ -7469,7 +7849,7 @@ def standalone_camera(station: FakeStation) -> FakeStation:
 
 
 async def test_a_zero_result_applies_an_arm_without_a_mode_report(
-    station: FakeStation, short_settle: None, monkeypatch: pytest.MonkeyPatch
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The arm's own result code 0 is final: the mode is filed as this library's write
     and returned at once, with no resend, no read-back and no report to wait for."""
@@ -7516,9 +7896,7 @@ async def test_a_schedule_arm_waits_past_the_slots_report_for_its_result(
     assert station.param_queries == queries
 
 
-async def test_a_zero_result_to_schedule_keeps_the_mode_in_force(
-    station: FakeStation, short_settle: None
-) -> None:
+async def test_a_zero_result_to_schedule_keeps_the_mode_in_force(station: FakeStation) -> None:
     standalone_camera(station)
     session = make_rsa_session(station)
     try:
@@ -7533,7 +7911,7 @@ async def test_a_zero_result_to_schedule_keeps_the_mode_in_force(
 
 
 async def test_a_mode_report_after_an_applied_arm_still_moves_the_mode(
-    station: FakeStation, short_settle: None
+    station: FakeStation,
 ) -> None:
     """A report that follows (a change made elsewhere) wins over the filed arm, also in
     the parameters a station whose dump lacks the mode reads."""
@@ -7551,9 +7929,7 @@ async def test_a_mode_report_after_an_applied_arm_still_moves_the_mode(
     assert session.params[(STATION_CHANNEL, 1151)] == "0"
 
 
-async def test_a_mode_report_files_no_parameter_a_dump_carries(
-    station: FakeStation, short_settle: None
-) -> None:
+async def test_a_mode_report_files_no_parameter_a_dump_carries(station: FakeStation) -> None:
     """A station whose dump carries the mode keeps the dump's values until the next dump."""
     station.params[255] |= {1224: "1", 1151: "1"}
     session = make_session(station, Provider(station))
@@ -7568,9 +7944,7 @@ async def test_a_mode_report_files_no_parameter_a_dump_carries(
 
 
 @pytest.mark.parametrize("rsa", [False, True], ids=["gcm", "rsa"])
-async def test_an_arm_as_the_station_scalar(
-    station: FakeStation, rsa: bool, short_settle: None
-) -> None:
+async def test_an_arm_as_the_station_scalar(station: FakeStation, rsa: bool) -> None:
     """The scalar form: frame type 1224, ``[u32 mode][char[128] account]`` on channel 255,
     no payload object; the camera refuses the payload form with -103."""
     station.refused_commands = {1224: -103}
@@ -7708,7 +8082,7 @@ async def test_an_alarm_typed_frame_on_the_request_channel_is_not_state(
 
 
 async def test_a_1224_frame_on_the_notify_channel_does_not_settle_a_scalar_arm(
-    station: FakeStation, short_settle: None
+    station: FakeStation,
 ) -> None:
     """A frame of type 1224 on DRW channel 2 ahead of the arm's channel-0 result is not the
     arm's result, even when it reads as a refusal."""
@@ -7761,7 +8135,7 @@ async def test_a_result_refusing_an_arm_raises_its_code(
 
 
 async def test_an_rsa_arm_takes_only_the_result_after_those_owed_before_it(
-    station: FakeStation, short_settle: None
+    station: FakeStation,
 ) -> None:
     """A result owed to an earlier send, arriving after the arm's, is that send's: the
     arm takes the next one."""
@@ -7807,7 +8181,6 @@ DOORBELL_SN = "T8200P2000054321"
 async def test_a_static_key_rsa_session_takes_the_station_state_unauthenticated(
     station: FakeStation,
     case: tuple[str, int, str, int | None, int],
-    short_settle: None,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -8835,3 +9208,21 @@ async def test_ecb_scalar_before_send_hook_runs_once_on_retry(
         ]
     finally:
         await session.async_close()
+
+
+async def test_audio_a_live_view_drops_is_counted_apart(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Audio the app plays nothing of, a record cut short, and one behind a full queue."""
+    _, stream, rsa_key = _rsa_stream(station)
+    _start_live(stream, rsa_key)
+    ignored = bytes([0, 0, 0, 0, 10, 0])
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, ignored)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO)[:-1], 0, _PLAIN_AUDIO)
+        stream._release_held()
+        stream._frames.extend([stream._frames[0]] * media_stream_module.MEDIA_QUEUE_FRAMES)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        await stream.aclose()
+    assert caplog.messages[-1].endswith("; audio: 3 dropped")
+    assert not [m for m in caplog.messages if " audio is " in m]

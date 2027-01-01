@@ -16,8 +16,9 @@ The answer comes back as 1940 through-data ``{"dev_sn", "lock_payload", "time"}`
 own time value names the key, and for a time-key request a positive time other than the
 request's marks an answer to another request, encrypted or not. The lock's status report
 (command 0x4A, :func:`parse_status_report`) comes the same way, unasked and after a lock or
-unlock. Builders raise :class:`ValueError` on an argument outside its domain; the readers
-raise :class:`~eufy_home_security.exceptions.ProtocolError` (or its subclass
+unlock. Builders raise :class:`~.actions.LockDataError` for a missing or malformed value of
+the cloud records or the host clock, :class:`ValueError` for another argument outside its
+domain; the readers raise :class:`~eufy_home_security.exceptions.ProtocolError` (or its subclass
 :class:`~eufy_home_security.exceptions.LockReplyMismatchError`) and nothing else.
 """
 
@@ -26,7 +27,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from cryptography.hazmat.primitives import hashes
@@ -37,12 +38,15 @@ from . import frames
 from .actions import (
     API_ON_OFF,
     LockAction,
+    LockDataError,
     LockReply,
     LockResult,
     cbc_decrypt,
     cbc_encrypt,
     hex_bytes,
     serial_iv,
+    utf8,
+    utf8_entry,
 )
 
 P2P_COMMAND: Final = 1940
@@ -55,7 +59,7 @@ HKDF_VERSION: Final = "1"
 """``version`` of a payload keyed by HKDF."""
 
 _KEY_USER_CHARS: Final = 12
-_TIME_HEX_DIGITS: Final = 8
+_TIME_TEXT: Final = re.compile(r"[0-9a-fA-F]{8}")
 _HKDF_INFO: Final = bytes(range(0xF0, 0xFA))
 _HKDF_KEY_LEN: Final = 16
 # The fixed key and IV that seal the HKDF form's time field.
@@ -81,7 +85,7 @@ class Cm2User:
     (:meth:`~..cloud.models.CloudDevice.station_user_id`), the account's nickname and the
     member's ``short_user_id`` (hex text; absent or empty sends an empty entry)."""
 
-    user_id: str
+    user_id: str = field(repr=False)
     user_name: str
     short_user_id: str | None = None
 
@@ -92,9 +96,9 @@ def on_off_body(action: LockAction, user: Cm2User, *, timestamp: int) -> bytes:
     return frames.tlv(
         [
             (timestamp & 0xFFFF_FFFF).to_bytes(4, "little"),
-            user.user_id.encode(),
+            utf8_entry(user.user_id, "owner's user id"),
             bytes([operation]),
-            user.user_name.encode(),
+            utf8_entry(user.user_name, "account's name"),
             hex_bytes(user.short_user_id or "", "short user id"),
         ]
     )
@@ -110,12 +114,16 @@ def lock_time(now: float, noise: int) -> int:
 def time_key(user_id: str, time_value: int) -> bytes:
     """The 1940 AES key: the user id's last 12 characters and the time value's 4 bytes."""
     if len(user_id) < _KEY_USER_CHARS:
-        raise ValueError("a 1940 key needs a user id of 12 or more characters")
+        raise LockDataError("a 1940 key needs an owner's user id of 12 or more characters")
     if not 0x1000_0000 <= time_value <= 0xFFFF_FFFF:
-        raise ValueError(f"a 1940 time value must be 8 hex digits, got {time_value:#x}")
-    key = user_id[-_KEY_USER_CHARS:].encode() + time_value.to_bytes(4, "big")
+        raise LockDataError("a 1940 time value must be 8 hex digits: the host clock is wrong")
+    return _time_key(user_id, time_value.to_bytes(4, "big"))
+
+
+def _time_key(user_id: str, time_bytes: bytes) -> bytes:
+    key = utf8(user_id[-_KEY_USER_CHARS:], "owner's user id") + time_bytes
     if len(key) != 16:
-        raise ValueError(f"a 1940 key must be 16 bytes, the user id gives {len(key)}")
+        raise LockDataError(f"a 1940 key is 16 bytes, the owner's user id gives {len(key)}")
     return key
 
 
@@ -126,12 +134,13 @@ def _salt(value: int) -> bytes:
 def hkdf_key(user_id: str, salt: int) -> bytes:
     """The HKDF variant's key: HKDF-SHA256(user id, 4-byte salt, info F0..F9), 16 bytes."""
     kdf = HKDF(algorithm=hashes.SHA256(), length=_HKDF_KEY_LEN, salt=_salt(salt), info=_HKDF_INFO)
-    return kdf.derive(user_id.encode())
+    return kdf.derive(utf8(user_id, "owner's user id"))
 
 
 def hkdf_time_field(user_id: str, salt: int) -> str:
     """The HKDF variant's ``time``: the user id and salt sealed under a fixed key, as hex."""
-    return cbc_encrypt(user_id.encode() + _salt(salt), _TIME_FIELD_KEY, _TIME_FIELD_IV).hex()
+    user = utf8(user_id, "owner's user id")
+    return cbc_encrypt(user + _salt(salt), _TIME_FIELD_KEY, _TIME_FIELD_IV).hex()
 
 
 def open_hkdf_time_field(text: str) -> tuple[str, int]:
@@ -158,13 +167,13 @@ class Cm2Request:
     """A built 1940 request: the payload to send and what its answer is read with."""
 
     serial: str
-    payload: dict[str, object]
-    """The P2P 1940 payload object."""
-    key: bytes
+    payload: dict[str, object] = field(repr=False)
+    """The P2P 1940 payload object; its ``time`` gives an HKDF request's key away."""
+    key: bytes = field(repr=False)
     """The AES key of the request."""
     time_value: int
     hkdf: bool
-    user_id: str
+    user_id: str = field(repr=False)
     command: int = P2P_COMMAND
 
 
@@ -236,13 +245,9 @@ def _answer_key(time_text: str, *, user_id: str, hkdf: bool) -> bytes:
     if hkdf:
         user, salt = open_hkdf_time_field(time_text)
         return hkdf_key(user, salt)
-    try:
-        time_bytes = bytes.fromhex(time_text)
-    except ValueError as exc:
-        raise ProtocolError(f"lock answer time {time_text!r} is not hex") from exc
-    if len(time_text) != _TIME_HEX_DIGITS:
-        raise ProtocolError(f"lock answer time {time_text!r} is not 8 hex digits")
-    return user_id[-_KEY_USER_CHARS:].encode() + time_bytes
+    if not _TIME_TEXT.fullmatch(time_text):
+        raise ProtocolError("lock answer time is not 8 hex digits")
+    return _time_key(user_id, bytes.fromhex(time_text))
 
 
 def _frame(answer: Mapping[str, object]) -> frames.Cm2Frame:
@@ -265,8 +270,12 @@ def _open_body(
     frame is encrypted; ProtocolError when it is empty or does not open."""
     body = frame.body
     if frame.encrypted:
-        key = _answer_key(_text(answer, "time"), user_id=user_id, hkdf=hkdf)
-        body = cbc_decrypt(body, key, serial_iv(serial))
+        time_text = _text(answer, "time")
+        try:
+            key, iv = _answer_key(time_text, user_id=user_id, hkdf=hkdf), serial_iv(serial)
+        except LockDataError as exc:
+            raise ProtocolError(f"lock answer has no key: {exc}") from exc
+        body = cbc_decrypt(body, key, iv)
     if not body:
         raise ProtocolError("lock answer body is empty")
     return body

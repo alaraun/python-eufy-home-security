@@ -76,7 +76,9 @@ async def test_the_device_takes_both_commands_on_the_call_the_app_picks(
 
 async def test_the_fake_device_opens_its_speaker_only_for_an_answered_start(
     make: Make,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(talkback_mod, "REPLY_TIMEOUT", 0.5)
     it = await make("T8215P2000012345", "1.0.0.0")
     it.station._login_country = lambda: "DE"
     talk = it.station.talkback(it.serial)
@@ -97,6 +99,7 @@ async def test_the_fake_device_opens_its_speaker_only_for_an_answered_start(
         await asyncio.wait({pressed})
 
 
+@pytest.mark.usefixtures("quick_stop")
 @pytest.mark.parametrize(
     ("serial", "firmware", "sealed", "solo", "route"),
     [
@@ -157,6 +160,7 @@ async def test_a_talk_left_open_over_a_lost_live_call_leaves_the_next_one_alone(
     assert commands() == [*before, 1001, 1002]
 
 
+@pytest.mark.usefixtures("quick_stop")
 @pytest.mark.parametrize("ending", ["lost", "closed"])
 async def test_a_view_that_ends_ends_the_press_waiting_for_the_data_link(
     make: Make,  # noqa: F811
@@ -218,6 +222,8 @@ async def lost_view(
     monkeypatch.setattr(talkback_mod, "REPLY_TIMEOUT", 0.6)
     on_live = firmware != "3.3.7.5"
     it = await make("T8223P2000012345", firmware, sealed=on_live, solo=on_live)
+    # an idle close of the login between the two views would end the talk
+    monkeypatch.setattr(it.station.session, "_idle_close", 60.0)
     it.station._login_country = lambda: "DE"
     talk = it.station.talkback(it.serial)
     assert talk is not None
@@ -322,6 +328,7 @@ async def test_a_live_image_after_a_lost_view_waits_for_the_stop(
         assert image.data
 
 
+@pytest.mark.usefixtures("quick_stop")
 @pytest.mark.parametrize(("firmware", "talked"), [("3.3.7.6", True), ("3.3.7.5", False)])
 async def test_an_open_waits_for_no_stop_on_another_call_and_without_a_talk(
     make: Make,  # noqa: F811

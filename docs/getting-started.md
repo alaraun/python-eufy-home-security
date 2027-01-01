@@ -90,9 +90,12 @@ with `await eufy.async_discover(refresh=True)`. Keep the file private: after a
 successful login it also holds the account password, so later runs may pass `None`
 and still log in again by themselves when the session expires. `password` may also
 be an async callable: it is awaited only when a login really happens and no password
-is cached, so an interactive program can prompt just in time. A damaged cache file is
-moved aside to `<name>.corrupt` and the cache starts empty; one that cannot be read,
-moved aside or written (its permissions, a read-only or full disk) raises `StorageError`.
+is cached, so an interactive program can prompt just in time. A password eufy refused is
+not sent again by itself for the same login countries, also not by the next run:
+`AuthenticationError` says so. `async_login(force=True)` sends it once more,
+`async_reauthenticate(password)` another one. A damaged cache file is moved aside to
+`<name>.corrupt` and the cache starts empty; one that cannot be read, moved aside or
+written (its permissions, a read-only or full disk) raises `StorageError`.
 
 ## Arm, change a setting
 
@@ -110,6 +113,7 @@ datagram; the next parameter dump shows the value. Otherwise it raises:
 | Exception | Meaning |
 |---|---|
 | `CommandNotAppliedError` | The station received it and did nothing — usually not the owner's account id |
+| `CurrentValueUnknownError` | A `CommandNotAppliedError`: nothing was sent, because the write keeps part of the current value and the device did not report it. Try again later |
 | `CommandRejectedError` | The station answered with an error code (`.code`) |
 | `AccountRejectedError` | A `CommandRejectedError` with code −104. The station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again |
 | `DeviceTimeoutError` | No answer at all |
@@ -151,9 +155,13 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
 
 - Pass HA's shared session (`async_get_clientsession(hass)`) and a
   `homeassistant.helpers.storage.Store` — it already has the `async_load` /
-  `async_save` shape the library expects.
+  `async_save` shape the library expects. Create it with `private=True`, as it holds the
+  account password, tokens and station keys: HA's default file is readable by every user
+  of the host.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
-- Map `AuthenticationError` → reauth, `CommunicationError` → retry/unavailable,
+- Map `AuthenticationError` → reauth (but `SessionRejectedError` itself → retry: the login
+  passed and its session is kept; with `next_login_in` None offer a new sign-in to its
+  `scope`), `CommunicationError` → retry/unavailable,
   `LoginChallengeError` → a config-flow step asking for the e-mailed code (`kind`
   `verify_code`) or for the characters of a captcha picture (`kind` `captcha`: show
   `captcha_image`, answer with `captcha_id` and `captcha_answer`;

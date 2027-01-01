@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -21,6 +22,7 @@ from eufy_home_security.exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     DeviceTimeoutError,
+    EufySecurityError,
     StationUnreachableError,
     UnsupportedError,
 )
@@ -48,12 +50,6 @@ CAM_TYPE = 30
 MODES = {1224: "1", 1225: "5", 1239: "9", 1148: "1"}
 
 type Build = Callable[..., Awaitable[tuple[Station, FakeStation]]]
-
-
-@pytest.fixture(autouse=True)
-def _short_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A read that lacks a mode's delays or siren trigger waits this long for them."""
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
 
 
 @pytest.fixture
@@ -396,10 +392,84 @@ async def test_an_empty_edit_reads_the_table(build: Build) -> None:
 
 
 async def test_a_paired_devices_lone_block_is_not_taken_for_the_cameras(build: Build) -> None:
+    """The paired device's block, in a frame of its own ahead of the camera's, stays its
+    own: the table carries the camera's edited mask and the paired device's as read."""
     station, fake = await build(subs=(PAIRED,), blocks={3: {1225: "7"}})
-    with pytest.raises(CommandNotAppliedError, match="missing from the parameter dump"):
+    table = await station.async_set_mode_actions("home", {CAM_SN: {"notification": True}})
+    assert table.actions == {0: 13, 3: 7}
+    (sent,) = fake.mode_tables_received
+    assert {d["device_channel"]: d["action"] for d in sent["devices"]} == {0: 13, 3: 7}
+    assert station.session.params[(255, 1225)] == "13"
+
+
+async def _sent_or_refused(station: Station, fake: FakeStation) -> list[int]:
+    """The camera's masks a notification switch sent; none when it was refused."""
+    with contextlib.suppress(EufySecurityError):
         await station.async_set_mode_actions("home", {CAM_SN: {"notification": True}})
-    assert fake.mode_tables_received == []
+    return [
+        entry["action"]
+        for table in fake.mode_tables_received
+        for entry in table["devices"]
+        if entry["device_channel"] == 0
+    ]
+
+
+@pytest.mark.usefixtures("_short_waits")
+@pytest.mark.parametrize("labels", [(CAM_TYPE, 3), (3, CAM_TYPE), (1000, 3)])
+async def test_an_unlisted_devices_mask_is_never_written_as_the_cameras(
+    build: Build, labels: tuple[int, int]
+) -> None:
+    """A device paired since the last cloud list, in one object with the camera's block."""
+    station, fake = await build(
+        params=MODES if CAM_TYPE in labels else {},
+        blocks={1000: MODES, 3: {1225: "7", 1101: "12"}}
+        if 1000 in labels
+        else {3: {1225: "7", 1101: "12"}},
+        own_labels=labels,
+    )
+    await station.async_update()
+    params = station.session.params
+    assert (params[(255, 1225)], params[(0, 1225)], params[(3, 1225)]) == ("5", "5", "7")
+    assert await _sent_or_refused(station, fake) == []
+
+
+@pytest.mark.usefixtures("_short_waits")
+async def test_a_mask_only_an_unlisted_device_reports_is_not_the_cameras(build: Build) -> None:
+    station, fake = await build(
+        params={k: v for k, v in MODES.items() if k != 1225},
+        blocks={3: {1225: "7"}},
+        own_labels=(CAM_TYPE, 3),
+    )
+    assert await _sent_or_refused(station, fake) == []
+
+
+@pytest.mark.parametrize("name", [CAM_TYPE, 255])
+async def test_a_label_no_channel_can_have_leaves_the_mode_table_writable(
+    build: Build, name: int
+) -> None:
+    """1000 beside the camera's name, both with the mask: one camera, one entry."""
+    station, _ = await build(
+        params=MODES if name == CAM_TYPE else {},
+        blocks={1000: {1225: "5"}, **({255: MODES} if name == 255 else {})},
+        own_labels=(name, 1000),
+    )
+    await station.async_update()
+    config = station.config
+    assert config is not None
+    home = config.mode_tables[GuardMode.HOME]
+    assert home is not None
+    assert [(entry.channel, entry.action) for entry in home.devices] == [(0, 5)]
+
+
+async def test_a_changed_list_keeps_the_own_channel_the_cameras(build: Build) -> None:
+    """The list names a new paired device: the camera's channel stays its own."""
+    station, fake = await build(blocks={3: {1225: "7"}})
+    assert station.update_sub_devices((PAIRED,)) is not None
+    assert station.session.paired_channels == {3}
+    await station.async_update()
+    params = station.session.params
+    assert (params[(0, 1225)], params[(255, 1225)], params[(3, 1225)]) == ("5", "5", "7")
+    assert fake.param_queries == 1
 
 
 async def test_a_paired_devices_entry_is_written_back_as_read(build: Build) -> None:

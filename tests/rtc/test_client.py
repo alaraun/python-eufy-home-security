@@ -1392,12 +1392,23 @@ async def test_the_candidate_exchange_of_a_data_call_ends_with_its_local_end() -
 
 
 async def test_the_second_answer_to_an_info_follows_after_the_pause(
-    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert client_mod.INFO_REPEAT == 0.015
     client = await logged_in(make_client)
     call = await client.call(CallKind.PRIV1, sdp_info=INFO)
     await call.wait_answer(3)
+    send = client._send
+    sent: dict[int, list[float]] = {}
+
+    def timed_send(header: Any, *args: Any, **kwargs: Any) -> None:
+        send(header, *args, **kwargs)
+        if header.message_type == MessageType.INFO and header.is_response:
+            sent.setdefault(header.request_id, []).append(time.monotonic())
+
+    monkeypatch.setattr(client, "_send", timed_send)
     fake.send_info({"file_candidate": "a=candidate:1", "file_candidate_num": 7})
 
     def answers() -> list[Any]:
@@ -1408,8 +1419,9 @@ async def test_the_second_answer_to_an_info_follows_after_the_pause(
         ]
 
     await until(lambda: len(answers()) == 2)
-    first, second = answers()
-    assert second.at - first.at >= client_mod.INFO_REPEAT - 0.002
+    # Timed when they left: a busy loop can shorten the gap between the arrivals.
+    first, second = sent[answers()[0].header.request_id]
+    assert second - first >= client_mod.INFO_REPEAT - 0.001
     assert not client._repeats
 
 

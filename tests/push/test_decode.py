@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security.devices.locks import PUSH_METHODS, PUSH_STATES, PUSH_USER_EVENTS
 from eufy_home_security.events import (
     AlarmPhase,
     ArmingSource,
@@ -353,9 +354,129 @@ def test_event_time_parsing(event_time: object, expected: int | None) -> None:
 
 
 def test_name_fallbacks() -> None:
-    event = decode_push(_message({"device_name": "Garage", "nick_name": "Bob"}))
+    event = decode_push(_message({"device_name": "Garage", "event_type": 3111, "nick_name": "Bob"}))
     assert event.device_name == "Garage"
     assert event.person_name == "Bob"
+
+
+@pytest.mark.parametrize("form", ["a", "msg_type"])
+@pytest.mark.parametrize(
+    ("event_type", "detection"),
+    [
+        (3101, DetectionType.MOTION),
+        (3102, DetectionType.PERSON),
+        (3112, DetectionType.STRANGER_PERSON),
+        (3103, DetectionType.DOORBELL_PRESS),
+        (3111, DetectionType.IDENTITY_PERSON),
+    ],
+)
+def test_a_nick_name_does_not_decide_the_kind(
+    form: str, event_type: int, detection: DetectionType
+) -> None:
+    """``nick_name`` is the recognised person only on event 3111; some lock pushes name their user in it."""
+    event = decode_push(_message({form: 1, "event_type": event_type, "nick_name": "Bob"}))
+    assert event.detection is detection
+    assert event.person_name == ("Bob" if event_type == 3111 else None)
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"i": "1a2b3c"}, {"i": "3107"}, {"f": "Alice"}, {"nick_name": "Bob"}]
+)
+@pytest.mark.parametrize("event_type", sorted(PUSH_STATES))
+def test_a_push_that_sets_a_locks_state_is_no_detection(
+    event_type: int, extra: dict[str, str]
+) -> None:
+    event = decode_push(_message({"a": 1, "event_type": event_type, **extra}))
+    assert event.detection is None
+    assert event.lock_method is PUSH_METHODS.get(event_type)
+
+
+def test_a_push_that_is_no_lock_state_names_no_lock_method() -> None:
+    for inner in ({"a": 1, "event_type": 3103}, {"a": 1}):
+        assert decode_push(_message(inner)).lock_method is None
+
+
+def test_a_short_form_unlock_and_lock_of_one_session_are_two_events() -> None:
+    dedupe = EventDeduplicator()
+    for event_type in (260, 262):
+        event = decode_push(
+            _message(
+                {"a": 1, "event_type": event_type, "s": SYNTHETIC.camera_sn, "session_id": "s1"}
+            )
+        )
+        assert dedupe.admit(event) is event
+
+
+def test_a_doorbell_bodys_text_event_type_names_the_person() -> None:
+    body = {"msg_type": "18", "event_type": "3111", "nick_name": "Bob"}
+    event = decode_push({"doorbell": json.dumps(body)})
+    assert event.detection is DetectionType.IDENTITY_PERSON
+    assert event.person_name == "Bob"
+
+
+def test_a_blank_person_name_leaves_the_nick_name() -> None:
+    inner = {"msg_type": 18, "event_type": 3111, "person_name": " ", "nick_name": "Bob"}
+    assert decode_push(_message(inner)).person_name == "Bob"
+
+
+@pytest.mark.parametrize("event_type", [3113, 3305, 3307])
+def test_a_nick_name_on_an_unnamed_event_is_not_lifted(event_type: int) -> None:
+    inner = {"msg_type": 18, "event_type": event_type, "nick_name": "Bob"}
+    assert decode_push(_message(inner)).person_name is None
+
+
+@pytest.mark.parametrize("form", ["a", "msg_type"])
+@pytest.mark.parametrize("event_type", sorted(PUSH_STATES))
+def test_a_lock_operation_with_a_user_name_is_no_recognised_person(
+    form: str, event_type: int
+) -> None:
+    event = decode_push(_message({form: 1, "event_type": event_type, "nick_name": "Bob"}))
+    assert event.detection is None
+    assert event.person_name == ("Bob" if event_type in PUSH_USER_EVENTS else None)
+
+
+@pytest.mark.parametrize("event_type", sorted(PUSH_USER_EVENTS))
+def test_a_named_lock_push_lifts_the_user_from_nick_name(event_type: int) -> None:
+    event = decode_push(_message({"msg_type": 1, "event_type": event_type, "nick_name": "Bob"}))
+    assert event.detection is None
+    assert event.person_name == "Bob"
+
+
+@pytest.mark.parametrize("event_type", [257, 258, 262, 265, 516, 517, 519])
+def test_an_unnamed_lock_push_does_not_lift_nick_name(event_type: int) -> None:
+    event = decode_push(_message({"msg_type": 1, "event_type": event_type, "nick_name": "Bob"}))
+    assert event.detection is None
+    assert event.person_name is None
+
+
+@pytest.mark.parametrize("event_type", [260, 262])
+def test_the_person_name_field_wins_over_a_locks_nick_name(event_type: int) -> None:
+    event = decode_push(
+        _message(
+            {
+                "msg_type": 1,
+                "event_type": event_type,
+                "person_name": "Alice",
+                "nick_name": "Bob",
+            }
+        )
+    )
+    assert event.detection is None
+    assert event.person_name == "Alice"
+
+
+def test_a_blank_nick_name_on_a_lock_push_names_no_user() -> None:
+    event = decode_push(_message({"msg_type": 1, "event_type": 260, "nick_name": " "}))
+    assert event.person_name is None
+
+
+@pytest.mark.parametrize("event_type", [3101, 3111])
+def test_the_person_name_field_wins_over_nick_name(event_type: int) -> None:
+    event = decode_push(
+        _message({"a": 1, "event_type": event_type, "f": "Alice", "nick_name": "Bob"})
+    )
+    assert event.detection is DetectionType.IDENTITY_PERSON
+    assert event.person_name == "Alice"
 
 
 NOW_MS = 1_789_223_130_000
@@ -447,6 +568,7 @@ _SHARED_FIELDS = (
         {"msg_type": 16, "alarm_delay": 30},
         {"msg_type": 9, "arming": 1, "mode": 1, "user": 5, "user_name": "someone"},
         {"msg_type": 18, "event_type": 3111, "nick_name": "Alice", "push_count": 2},
+        {"msg_type": 1, "event_type": 260, "nick_name": "Alice"},
         {"msg_type": 18, "event_type": 3102, "file_path": "/etc/passwd.zxvideo"},
         {"msg_type": 18, "event_type": 3102, "unique_id": "ab" * 16, "record_id": 7},
         {"msg_type": 18, "event_type": 3102, "unique_id": "a b", "record_id": -1},

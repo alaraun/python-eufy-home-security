@@ -479,7 +479,7 @@ async def test_a_station_links_first_command_follows_the_newest_listed_firmware(
     fake: FakeRtcStation, client: Callable[..., EufySecurity]
 ) -> None:
     """A station on old firmware is asked in the clear, with no push of its own first; when
-    a later device list names a firmware that seals, its next connection seals."""
+    a later device list names a firmware that seals, its next command is sealed."""
     cloud = _cloud()
     cloud.devices[0]["main_sw_version"] = "4.0.9.9"
     fake.sealed = False

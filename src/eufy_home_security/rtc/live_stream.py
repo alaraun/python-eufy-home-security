@@ -17,8 +17,8 @@ connection is lost (after the frames already queued), or the error handed to
 the next keyframe (:attr:`dropped`) and audio (:attr:`audio_dropped`).
 :meth:`~RtcLiveStream.keyframes` taps the video keyframes beside the reader (a live image of
 an open view). Closing the stream logs the call's receive counts at INFO
-(:meth:`~.live_media.ReceiverStats.summary`). Declared (eufy app); users report a picture
-behind a HomeBase 3 (``docs/reference/hardware-verification.md``).
+(:meth:`~.live_media.ReceiverStats.summary`) and which audio came. Declared (eufy app); users
+report a picture behind a HomeBase 3 (``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations
@@ -163,6 +163,7 @@ class RtcLiveStream:
         self._call_name = (
             "RTC live call" if channel is None else f"RTC live call on channel {channel}"
         )
+        receiver.audio_log.view = f"{log_name}: {self._call_name}"
         self._skipping = False
         self._error: EufySecurityError | None = None
         self._closed = False
@@ -408,9 +409,10 @@ class RtcLiveStream:
                 await cancel_and_wait(self._pump)
             finally:
                 _LOGGER.info(
-                    "%s: %s ended: %s",
+                    "%s: %s ended: %s; %s",
                     self._log_name,
                     self._call_name,
                     self._receiver.stats.summary(),
+                    self._receiver.audio_log.summary(),
                 )
                 await self._ice.close()

@@ -648,8 +648,20 @@ def changed_fields(old: StationConfig | None, new: StationConfig) -> frozenset[s
     return frozenset(f for f in _CONTENT_FIELDS if getattr(old, f) != getattr(new, f))
 
 
-def check_revision(config: StationConfig, expect_revision: int | None) -> None:
+def check_revision(
+    config: StationConfig, expect_revision: int | None, *, held: StationConfig | None = None
+) -> None:
     """Raise :class:`~.exceptions.ConfigChangedError` (carrying ``config``) when
-    ``expect_revision`` is given and is not ``config``'s revision."""
-    if expect_revision is not None and expect_revision != config.revision:
-        raise ConfigChangedError(config, expect_revision)
+    ``expect_revision`` is given and is not ``config``'s revision.
+
+    ``held`` is the configuration before the read that gave ``config``: its revision
+    counts too where that read changed nothing but :attr:`StationConfig.sources`."""
+    if expect_revision is None or expect_revision == config.revision:
+        return
+    if (
+        held is not None
+        and expect_revision == held.revision
+        and changed_fields(held, config) == {"sources"}
+    ):
+        return
+    raise ConfigChangedError(config, expect_revision)

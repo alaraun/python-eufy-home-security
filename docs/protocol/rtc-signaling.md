@@ -104,6 +104,13 @@ the modulus a 256-character hex string the 401 blob opens to. A private call's c
 key (16 of `[0-9A-Za-z]`) and IV (12), and its ICE username (5 ice-chars) and password
 (23), are random strings. The LOGIN key exchange is **[verified]**; the rest is **[app]**.
 
+This protects little against someone who can record the packets. The packet id is in the
+header, which is not encrypted, and overwrites the last 10 of the 16 characters, so 6
+characters of the session key are all that is secret, the same 6 for every packet of a
+login: few enough to try them all. Who finds them reads what the login sealed, the
+station identity and the keys of its calls included. The protocol sets the key this way;
+a client cannot send anything stronger.
+
 ## Sequence
 
 What the client sends is built in `rtc/signaling.py`; `rtc/client.py` runs the
@@ -840,10 +847,12 @@ applies names the layer that fails:
 call, which it decides from the station's model, not from the packets.
 
 Each drop reason is logged once per call with the packet's payload type and size (a
-parameter set with its NAL type and size); closing the live view logs the counts on one
-INFO line naming the station and the camera's channel, and `Station.stats().rtc_live_call`
-holds the newest call's counts with its camera's channel, one whose live open failed after
-its connection came up included (library rules).
+parameter set with its NAL type and size), the kind of the audio when it is first known and at
+a change ([debug-logging.md](../how-to/debug-logging.md#sound-of-a-live-view)); closing the
+live view logs the counts and the audio that came on one INFO line naming the station and the
+camera's channel, and `Station.stats().rtc_live_call` holds the newest call's counts with its
+camera's channel, one whose live open failed after its connection came up included (library
+rules).
 
 ### Feedback **[app]**
 
@@ -935,7 +944,14 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
 
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
   client per station shared by its live calls (signed in as in [Session](#session) step 1),
-  closed with the last stream. The live CALL takes the [server failover](#server-failover)
+  closed with the last stream. An open waits at most 60 s for that client, its own sign-in
+  or re-login and those of the opens ahead together, else `DeviceTimeoutError` (the
+  library's own bound; a session's sign-in has none beyond its LOGIN retries). Not counted
+  is the time the streams take to end that its own re-login hangs up first: up to 64 s when
+  their TURN server does not answer. An open behind that one counts it, and so does an open
+  that starts again on a new login (below). The CALL, which wakes a battery camera, comes
+  after the sign-in.
+  The live CALL takes the [server failover](#server-failover)
   over the servers the station's live calls learnt, and one the station leaves unanswered
   for 10 s is [placed anew](#unanswered-call). When another open replaces the signaling
   client under an open that still waits for the station (a lost socket, the reset after a
@@ -1102,13 +1118,13 @@ asked while an image's own call runs opens after that call ends (waited for at m
 keyframe, closed or hung up, leaves the image to the next choice (another open view, else
 its own call). The library bounds the image (`DeviceTimeoutError` past each bound): its
 own call gets `RTC_IMAGE_CALL_TIMEOUT` (290 s) from its start to its keyframe, above the
-sum of its steps' bounds (a slow but working sign-in of 60 s or the re-login after a 480
+sum of its steps' bounds (the sign-in of at most 60 s or the re-login after a 480
 of at most 18 s, the station's data call and the live call at 60 s answer, 5 s candidate
 gather and 20 s ICE each, the data call's 8 s for its first message, the 20 s open, the
 20 s first frame and the fresh-keyframe window), and cuts what has no short bound of its
-own (the owner id's cloud read, the LOGIN retries, another open's sign-in or data call,
-a second data call the open places when the first one ended before it); its live stop
-follows (5 s at most). The whole image gets
+own (the owner id's cloud read, the end of the live views a re-login hangs up, another
+open's data call, a second data call the open places when the first one ended before it);
+its live stop follows (5 s at most). The whole image gets
 `RTC_LIVE_IMAGE_TIMEOUT` (580 s): one wait for a view still opening, one keyframe tap on
 an open view and the own call with its stop, each at its own bound, so views that keep
 ending before their keyframe end it too. The hang-up after a bound is local, except that
@@ -1462,13 +1478,13 @@ supervisor) is the same as over P2P; only the link differs:
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
   [Command encryption](#command-encryption) says; a command without a body goes clear.
-  Until the station's first NOTIFY frame its firmware decides whether a command is sealed
-  (`commands_encrypted`, [Inputs](#inputs), read from the newest device list) **[app]**, so
+  The station's firmware decides whether a command is sealed (`commands_encrypted`,
+  [Inputs](#inputs), read from the newest device list) **[app]**, so
   a station on old firmware is asked in the clear. A firmware the device list does not name
   readably counts as 0 **[app]**: a station with a firmware bound is then asked in the clear
-  too. From the first NOTIFY frame on, commands go as that frame was (a clear frame: clear commands), a
-  library rule. Once a frame has authenticated under the media key, sealing stays on for the
-  link, across reconnects. A string command (1132, 1215-1217, 1414) carries a 128-byte
+  too. A clear NOTIFY frame changes nothing about it. Once a frame has authenticated under the
+  media key, commands are sealed whatever the firmware says, for the link and across
+  reconnects, a library rule. A string command (1132, 1215-1217, 1414) carries a 128-byte
   public-key field after its P2P body, zero-filled; a recording's playback (1025) raises
   `UnsupportedError`. The other route, commands carried in RTCP APP packets on the media
   call ([Command channel](#command-channel)), raises `UnsupportedError` on this link: only a
@@ -1528,11 +1544,12 @@ supervisor) is the same as over P2P; only the link differs:
   A sealed frame is authenticated (`SecurityEvent.authenticated`), a clear one is not,
   and a clear one on a link that has seen an authenticated frame is dropped. Only the
   request channel carries receipts. Before the link's first authenticated frame nothing
-  tells a forged clear NOTIFY from a station that sends clear: one that arrives first
-  turns the connection's commands clear and is taken unauthenticated, until a sealed
-  frame authenticates (the eufy app goes by the firmware alone). A frame that does not
+  tells a forged clear NOTIFY from a station that sends clear: it is taken unauthenticated,
+  and commands go on as the firmware says. A frame that does not
   decode or open, bytes that start no frame (once per message) and a frame given up
-  unfinished are counted (`SessionStats.dropped_undecodable`) and dropped; any other
+  unfinished are counted (`SessionStats.dropped_undecodable`) and dropped, as is one whose
+  reading raises (logged as an error, once per 5 minutes and frame type; the connection and
+  the frames behind it go on); any other
   message type is ignored. An acknowledgement whose body has the length of the last sealed
   command of its frame type and starts with that command's GCM tag is the command as it
   was sent, which no station acted on: the link counts it (`commands_returned_unopened` in

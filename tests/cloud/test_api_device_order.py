@@ -1,18 +1,23 @@
 """The order of the device lists the cloud client returns: a list has the number it was stored
-under."""
+under, and each login scope's part of it is the answer asked for last."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 import aiohttp
 import pytest
 
 from eufy_home_security.cloud.api import EufyCloudApi
+from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.exceptions import CommunicationError, StorageError
 from eufy_home_security.storage import MemoryStore, SessionCache
-from eufy_home_security.testing import SYNTHETIC, FakeCloud, camera_device, station_device
+from eufy_home_security.testing import SYNTHETIC, camera_device, station_device
+from tests.held_cloud import HeldCloud
+
+GARAGE = "T8030P2000054321"
 
 
 class SlowStore(MemoryStore):
@@ -31,13 +36,14 @@ class SlowStore(MemoryStore):
         await super().async_save(data)
 
 
-async def _client() -> tuple[FakeCloud, SlowStore, SessionCache, EufyCloudApi]:
+async def _client(**kwargs: Any) -> tuple[HeldCloud, SlowStore, SessionCache, EufyCloudApi]:
     """A client after its first list."""
 
     def no_http() -> aiohttp.ClientSession:
         raise AssertionError("no request leaves the fake")
 
-    cloud, store = FakeCloud(devices=[station_device(), camera_device()]), SlowStore()
+    cloud = HeldCloud(devices=[station_device(), camera_device()], **kwargs)
+    store = SlowStore()
     cache = SessionCache(store, SYNTHETIC.email)
     await cache.async_load()
     api = cloud.make_api(no_http, cache, SYNTHETIC.email, SYNTHETIC.password)
@@ -85,3 +91,69 @@ async def test_a_list_read_from_the_cache_has_the_order_it_was_cached_under(sour
         cloud.call_errors.append(CommunicationError("no answer"))
     await api.async_get_devices(refresh=source != "cache")
     assert (api.device_list_source, api.device_list_order) == (source, 2)
+
+
+def _names(devices: Sequence[CloudDevice]) -> list[str]:
+    return [d.name for d in devices]
+
+
+async def test_an_answer_asked_for_first_does_not_replace_a_later_one() -> None:
+    """However late it comes: neither in the list returned nor in the cached one."""
+    cloud, _, cache, api = await _client()
+    async with asyncio.timeout(10):
+        cloud.devices[1]["device_name"] = "Side"
+        held = cloud.hold()
+        first = asyncio.create_task(api.async_get_devices(refresh=True))
+        await held.read.wait()
+        cloud.devices[1]["device_name"] = "Back"
+        later = await api.async_get_devices(refresh=True)
+        held.release()
+        earlier = await first
+    assert _names(earlier) == _names(later) == ["Home Base", "Back"]
+    assert (cache.cached_devices() or [])[1]["device_name"] == "Back"
+
+
+async def test_the_later_answer_counts_per_login_scope() -> None:
+    """Of two overlapping lists, the later one asked before the earlier one's second scope: each
+    scope shows what was asked of it last."""
+    cloud, _, cache, api = await _client(region_devices={"us": [station_device(GARAGE)]})
+    async with asyncio.timeout(10):
+        cloud.devices[1]["device_name"] = "Side"
+        held = cloud.hold()
+        first = asyncio.create_task(api.async_get_devices(refresh=True))
+        await held.read.wait()
+        cloud.devices[1]["device_name"] = "Back"
+        await api.async_get_devices(refresh=True)
+        cloud.region_devices["us"][0]["device_name"] = "Shed"
+        held.release()
+        earlier = await first
+    assert _names(earlier) == ["Home Base", "Back", "Shed"]
+    cached = [d["device_name"] for d in cache.cached_devices() or []]
+    assert cached == ["Home Base", "Back", "Shed"]
+
+
+async def test_a_later_request_that_failed_leaves_the_earlier_answer() -> None:
+    cloud, _, _, api = await _client()
+    async with asyncio.timeout(10):
+        cloud.devices[1]["device_name"] = "Side"
+        held = cloud.hold()
+        first = asyncio.create_task(api.async_get_devices(refresh=True))
+        await held.read.wait()
+        cloud.call_errors.append(CommunicationError("no answer"))
+        await api.async_get_devices(refresh=True)
+        assert api.device_list_source == "fallback"
+        held.release()
+        assert _names(await first) == ["Home Base", "Side"]
+
+
+async def test_a_scope_that_lists_nothing_in_the_later_answer_stays_suspended() -> None:
+    cloud, _, _, api = await _client()
+    async with asyncio.timeout(10):
+        held = cloud.hold()
+        first = asyncio.create_task(api.async_get_devices(refresh=True))
+        await held.read.wait()
+        cloud.devices = []
+        await api.async_get_devices(refresh=True)
+        held.release()
+        assert await first == []
+    assert "eu" in api.suspended_regions()

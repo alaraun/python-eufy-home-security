@@ -34,10 +34,11 @@ from eufy_home_security.exceptions import (
     DeviceTimeoutError,
     GuestAccessError,
     LockNotMovedError,
+    ProtocolError,
     StationUnreachableError,
     UnsupportedError,
 )
-from eufy_home_security.lock_commands import control
+from eufy_home_security.lock_commands import cm2, control
 from eufy_home_security.lock_commands.actions import LockAction, LockReply, LockResult
 from eufy_home_security.lock_commands.control import LockPath
 from eufy_home_security.models import FrameCipher
@@ -2849,3 +2850,144 @@ async def test_a_1911_lock_command_is_listed_once_with_its_outcome(
     finally:
         await station.async_close()
     assert _recorded(station) == [(1911, 1, result, code, error)]
+
+
+# ── cloud records a command cannot be built from ─────────────────────────────
+
+LOCK_1961 = "T8520P2000000001"
+_HKDF = {"main_sw_version": "2.2.0.0", "sec_sw_version": "0.3.0.0"}
+_HALF_PAIR = "Nick\ud83d"  # what a lone half of an escaped pair decodes to
+
+
+def _named(user_id: str) -> dict[str, Any]:
+    """A member record naming this account and ``user_id`` as the owner's id."""
+    member = {
+        "admin_user_id": user_id,
+        "member_type": 1,
+        "member_user_id": SYNTHETIC.account_id,
+    }
+    return {"owner_user_id": user_id, "member_type": 1, "raw": {"member": member}}
+
+
+@pytest.mark.parametrize(
+    ("serial", "record", "cloud_values", "words"),
+    [
+        (LOCK_1940, {"short_user_id": "0x0a"}, {}, "short user id is not hex"),
+        (LOCK_1940, {"short_user_id": "0b" * 256}, {}, "short user id is 256 bytes"),
+        (LOCK_1940, _named("abcde"), {}, "12 or more characters"),
+        (LOCK_1940, _named("é" * 40), {}, "a 1940 key is 16 bytes"),
+        (LOCK_1940, _named("c" * 300), {}, "owner's user id is 300 bytes"),
+        (LOCK_1940, _named("c" * 40 + "\ud83d"), {}, "owner's user id is not valid text"),
+        (LOCK_1940, {}, {"display_name": "n" * 300}, "account's name is 300 bytes"),
+        (LOCK_1940, {}, {"display_name": _HALF_PAIR}, "account's name is not valid text"),
+        (LOCK_1940, _HKDF | {"short_user_id": "0x0a"}, {}, "short user id is not hex"),
+        (LOCK_1940, _HKDF | _named("c" * 300), {}, "owner's user id is 300 bytes"),
+        (LOCK_1940, _HKDF | _named("c\ud83d"), {}, "owner's user id is not valid text"),
+        (LOCK_1930, {"short_user_id": None}, {}, "device list leaves out"),
+        (LOCK_1930, {"short_user_id": ""}, {}, "device list leaves out"),
+        (LOCK_1930, {"short_user_id": "0b"}, {}, "must be 2 bytes, got 1"),
+        (LOCK_1930, {"short_user_id": "0x0a"}, {}, "short user id is not hex"),
+        (LOCK_1930, {}, {"display_name": "n" * 300}, "account's name is 300 bytes"),
+        (LOCK_1930, {}, {"display_name": _HALF_PAIR}, "account's name is not valid text"),
+        (LOCK_1961, {}, {"display_name": _HALF_PAIR}, "not valid text"),
+        (LOCK_1911, {"device_type": 50} | _named("abcde"), {}, "40-character admin id"),
+        (LOCK_1911, _named(OWNER) | {"short_user_id": "0x0a"}, {}, "short user id is not hex"),
+        (LOCK_1911, _named(OWNER), {"display_name": _HALF_PAIR}, "not valid text"),
+    ],
+)
+async def test_a_command_the_cloud_records_give_no_data_for_is_refused_unsent(
+    fake: FakeStation,
+    serial: str,
+    record: dict[str, Any],
+    cloud_values: dict[str, str],
+    words: str,
+) -> None:
+    """Every form names what is missing or malformed, never its value or a serial."""
+    lock = FakeLock(serial=serial, channel=1, user_id=SYNTHETIC.account_id)
+    cloud = _Cloud(lock)
+    for name, value in cloud_values.items():
+        setattr(cloud, name, value)
+    station = await _hub(fake, _lock(serial, **record), lock, cloud)
+    sent = len(fake.received)
+    try:
+        with pytest.raises(UnsupportedError, match=words) as raised:
+            await station.async_lock(serial)
+        reading = station.lock_state(serial)
+    finally:
+        await station.async_close()
+    assert (lock.received, len(fake.received)) == ([], sent)
+    assert reading is None or reading.source is not LockStateSource.COMMAND
+    assert raised.value.device_sn == serial
+    text = f"{raised.value} {raised.value.__cause__}"
+    shown = [str(v) for v in (serial, *record.values(), *cloud_values.values())]
+    assert [v for v in shown if len(v) > 2 and v != "None" and v in text] == []
+
+
+@pytest.mark.parametrize(
+    ("serial", "params"), [(LOCK_1961, {}), (LOCK_1930, {}), (LOCK_1930, {6610: "1"})]
+)
+@pytest.mark.parametrize("break_key", [lambda k: k[:-1], lambda k: k[:-1] + bytes([k[-1] ^ 1])])
+async def test_a_command_with_a_malformed_public_key_is_refused_unsent(
+    fake: FakeStation,
+    serial: str,
+    params: dict[int, str],
+    break_key: Callable[[bytes], bytes],
+) -> None:
+    lock = FakeLock(serial=serial, channel=1)
+    cloud = _Cloud(lock)
+    cloud.keys = {k: break_key(v) for k, v in cloud.keys.items()}
+    fake.params[1] = dict(params)
+    station = await _hub(fake, _lock(serial), lock, cloud)
+    try:
+        with pytest.raises(UnsupportedError, match="public key"):
+            await station.async_lock(serial)
+    finally:
+        await station.async_close()
+    assert lock.received == []
+
+
+@pytest.mark.parametrize("now", [1000.0, 4294967301.0])
+async def test_a_1940_command_under_a_wrong_host_clock_is_refused_unsent(
+    fake: FakeStation, lock_1940: FakeLock, now: float
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    station._lock_control._clock = lambda: now
+    try:
+        with pytest.raises(UnsupportedError, match="host clock"):
+            await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()
+    assert lock_1940.received == []
+
+
+async def test_a_fault_of_the_builder_itself_is_not_taken_for_bad_cloud_data(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_: object, **__: object) -> bytes:
+        raise ValueError("a bug")
+
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    monkeypatch.setattr(cm2, "seal_body", broken)
+    try:
+        with pytest.raises(ValueError, match="a bug") as raised:
+            await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()
+    assert type(raised.value) is ValueError
+
+
+async def test_an_answer_whose_time_is_no_number_fails_with_a_typed_error(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    read = cm2.parse_on_off_reply
+
+    def garbled(answer: Mapping[str, object], request: Any) -> LockReply:
+        return read({**answer, "time": "12 34 56"}, request)
+
+    monkeypatch.setattr(cm2, "parse_on_off_reply", garbled)
+    try:
+        with pytest.raises(ProtocolError, match="8 hex digits"):
+            await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()

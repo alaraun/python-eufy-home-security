@@ -281,7 +281,9 @@ comes from a WebRTC live call.
   `storage_path` (`.zxvideo`, or HomeBase 2's validated `.dat` recording paths) passes
   the media-path rules (the page holding it is the last one asked), and fetches or plays
   it; `record_id` and `recorded_at` (the
-  row's `start_time`) identify the event. No such row in `days` days raises
+  row's `start_time`) identify the event, and `started_at` is that time with an offset: the
+  row's own, else the station's zone's, else the host's (a standalone camera's still has
+  none beside the time in its file name). No such row in `days` days raises
   `RecordNotFoundError`, whose message counts the rows read,
   the camera's and why the camera's were skipped (a DEBUG line adds the devices, path
   shapes and fields; see `docs/how-to/debug-logging.md`). A thumbnail that is not a
@@ -898,7 +900,9 @@ Where the library differs from the app, it does so to keep every delivered frame
 - A part whose frame already went out (audio records filled the hold first) is dropped
   (shape outcome `part_dropped`, counted in `media_pframes_without_start_code`) and video
   skips to the next keyframe (`media_frames_skipped_for_keyframe`), so no delivered frame
-  lacks a start code. A part that arrives while video waits for a keyframe is skipped
+  lacks a start code. A part that makes its frame larger than 8 MiB is dropped the same
+  way, with the frame (`MEDIA_PICTURE_BYTES`, the library's own bound; a WARNING once per
+  5 minutes). A part that arrives while video waits for a keyframe is skipped
   with it and counted only in `media_frames_skipped_for_keyframe`.
 
 Expected on HomeBase 2 cameras, whose diagnostics show keyframe-flagged records without a
@@ -965,13 +969,15 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
   recording's `v` 9 audio, under the PIN key, is dropped); otherwise version 1 is AAC-LC
   and a later version names its stream type in header byte 5 (0 = AAC-LC, 7 = AAC-ELD).
   The library delivers AAC-LC only (`AudioVariant`); `MediaStream.live_audio`
-  (`LiveAudio`) says what the latest audio record carried.
+  (`LiveAudio`) says what the latest audio record carried, and the
+  [debug log](../how-to/debug-logging.md#sound-of-a-live-view) names it per live view.
 - A stream whose video arrives in a variant its key does not decode (`ecc` on an RSA
   stream, `rsa_prefix` on an ECC one, `e2e` on a live stream) before its first keyframe
   fails with `UnsupportedError` naming the variant; a recording's `v` 9 record fails it
   with `PinProtectedKeyError` instead, on an RSA stream too.
   `SessionStats.media_frames_by_variant` counts every media record received by
-  `"video:<variant>"` / `"audio:<variant>"`.
+  `"video:<variant>"` / `"audio:<variant>"`; audio of another stream type than AAC-LC with
+  that type (`"audio:other:7"`).
 - **Diagnostics of a stream that plays no picture.** `SessionStats` also carries
   `media_video_codecs` (video records by the codec header byte 5 names; `"code:<n>"`
   for a code the library does not know, which a muxer takes as HEVC, logged once per

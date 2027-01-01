@@ -333,7 +333,7 @@ def test_create_time_is_the_fallback_event_time() -> None:
 
 def test_names_are_capped() -> None:
     long = "n" * 200
-    ev = _decode(_payload(name=long, nick_name=long, user_name=long))
+    ev = _decode(_payload(event_type=3111, name=long, nick_name=long, user_name=long))
     assert ev.device_name == ev.person_name == ev.user_name == "n" * NAME_MAX
 
 
@@ -397,6 +397,24 @@ def test_identified_person_name_from_nick_name() -> None:
     ev = _decode(_payload(event_type=3111, nick_name="Alice"))
     assert ev.detection is DetectionType.IDENTITY_PERSON
     assert ev.person_name == "Alice"
+
+
+def test_a_nick_name_on_a_motion_push_names_no_person() -> None:
+    ev = _decode(_payload(msg_type=1, event_type=3101, nick_name="Alice"))
+    assert ev.detection is DetectionType.MOTION
+    assert ev.person_name is None
+
+
+def test_a_lock_push_lifts_the_user_from_nick_name() -> None:
+    ev = _decode(_payload(msg_type=1, event_type=260, nick_name="Alice"))
+    assert ev.detection is None
+    assert ev.person_name == "Alice"
+
+
+def test_an_automatic_lock_push_does_not_lift_nick_name() -> None:
+    ev = _decode(_payload(msg_type=1, event_type=265, nick_name="Alice"))
+    assert ev.detection is None
+    assert ev.person_name is None
 
 
 # ── framing and robustness ───────────────────────────────────────────────────

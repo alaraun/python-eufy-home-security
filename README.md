@@ -33,9 +33,12 @@ automatically, so do not add this repository to HACS.
   station's event history, pan/tilt presets, doorbell quick responses and a doorbell's
   MiniBase Chimes (ringtone, volume, switch per chime). Once connected to a station on
   your LAN, commands and state stay on it.
-- **WebRTC (optional, `rtc` extra, experimental)**: stations and cameras the eufy app
-  reaches only that way. eufy's signaling server sets up each connection, which then runs
-  directly or over eufy's relay, also when the station is on your LAN.
+- **WebRTC (optional, `rtc` extra, opt-in)**: stations and cameras the eufy app reaches
+  only that way. eufy's signaling server sets up each connection, which then runs directly
+  or over eufy's relay, also when the station is on your LAN. Users report live view of
+  doorbells behind a HomeBase 3 and of cameras behind a HomeBase Professional S1 working.
+  Still experimental: arming over WebRTC, sound and talkback on these views, devices on
+  their own, and other stations.
 - **eufy cloud** (the `eufy_mega` backend): login with the e-mailed code or captcha,
   the device list, the per-station keys a local session needs, and firmware-update
   notices.
@@ -59,8 +62,9 @@ automatically, so do not add this repository to HACS.
   the broker.
 
 Pure `asyncio` on `aiohttp`, `cryptography`, `firebase-messaging` and `protobuf`: no
-Node.js bridge, no add-on, no threads (the optional MQTT extra's `aiomqtt` runs its
-broker connect step, name lookup to TLS handshake, in the event loop's executor).
+Node.js bridge, no add-on. Everything runs on the event loop but for a small thread per
+P2P session that only sends keepalives, work handed to worker threads (files, model data,
+name lookups), and the optional MQTT extra's broker connect step up to its TLS handshake.
 
 ## Status
 

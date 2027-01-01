@@ -6,12 +6,20 @@ import asyncio
 import gc
 import logging
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
 import pytest
 
-from eufy_home_security.rtc._tasks import cancel_and_reap, cancel_and_wait, log_failure
+from eufy_home_security.rtc import _tasks as _tasks_module
+from eufy_home_security.rtc._tasks import (
+    cancel_and_reap,
+    cancel_and_wait,
+    finish,
+    log_failure,
+    run_to_end,
+)
+from tests.awaited_close import ALL_WAYS, Close
 
 LOGGER = logging.getLogger("tests.rtc.reap")
 
@@ -249,3 +257,201 @@ async def test_a_task_reaped_by_two_closers_is_logged_once(
 async def test_cancel_and_reap_of_no_task_returns() -> None:
     async with asyncio.timeout(1):
         await cancel_and_reap([], LOGGER, "closing it")
+
+
+async def test_a_cancel_during_finish_reads_the_tasks_own_error(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    release = asyncio.Event()
+    inner = asyncio.create_task(converts_its_cancel(release))
+    await asyncio.sleep(0)
+    inner.cancel()
+    outer = asyncio.create_task(finish(inner))
+    await asyncio.sleep(0)
+    outer.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    del inner
+    await settle()
+    assert loop_errors == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_close_runs_past_every_cancel_and_then_ends_cancelled(
+    loop_errors: list[dict[str, Any]], caplog: pytest.LogCaptureFixture, fails: bool
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER.name)
+    release, steps = asyncio.Event(), []
+
+    async def close() -> None:
+        steps.append("begun")
+        await release.wait()
+        steps.append("ended")
+        if fails:
+            raise ValueError("cancel turned into an error")
+
+    closer = asyncio.create_task(run_to_end(close(), LOGGER, "closing it"))
+    await asyncio.sleep(0)
+    for _ in range(3):
+        closer.cancel()
+        await asyncio.sleep(0)
+        assert not closer.done()
+    release.set()
+    await asyncio.wait({closer})
+    assert closer.cancelled()
+    assert steps == ["begun", "ended"]
+    await settle()
+    assert reaped_lines(caplog) == ([CONVERTED] if fails else [])
+    assert loop_errors == []
+
+
+async def test_a_close_begins_at_once_and_raises_its_own_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER.name)
+    steps: list[str] = []
+
+    async def close() -> None:
+        steps.append("begun")
+        raise ValueError("boom")
+
+    coro = run_to_end(close(), LOGGER, "closing it")
+    with pytest.raises(ValueError, match="boom"):
+        coro.send(None)  # no turn of the loop
+    assert steps == ["begun"]
+    assert reaped_lines(caplog) == []
+
+
+@pytest.mark.parametrize("through", ALL_WAYS)
+@pytest.mark.parametrize("nested", [False, True], ids=["close", "close in a close"])
+@pytest.mark.parametrize("ends", ["wait", "reap"])
+async def test_a_close_does_not_wait_for_the_task_that_waits_for_it(
+    through: Callable[[Close], Coroutine[Any, Any, None]], nested: bool, ends: str
+) -> None:
+    """It still waits for every other task it ends, and that task ends cancelled after it."""
+    steps: list[str] = []
+    release = asyncio.Event()
+
+    async def slow() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+            steps.append("other ended")
+
+    async def end() -> None:
+        if ends == "wait":
+            await cancel_and_wait(waiting)
+            await cancel_and_wait(other)
+        else:
+            await cancel_and_reap([waiting, other], LOGGER, "it")
+        steps.append("closed")
+
+    async def outer() -> None:
+        await run_to_end(end(), LOGGER, "closing the part")
+
+    async def runs() -> None:
+        await through(lambda: run_to_end(outer() if nested else end(), LOGGER, "closing it"))
+        steps.append("ran on")
+
+    other = asyncio.create_task(slow())
+    waiting = asyncio.create_task(runs())
+    await asyncio.sleep(0.01)
+    assert steps == []
+    release.set()
+    done, _ = await asyncio.wait({waiting}, timeout=2)
+    assert done
+    assert waiting.cancelled()
+    assert steps == ["other ended", "closed"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_task_cancelled_by_a_close_without_a_wait_does_not_run_on(
+    caplog: pytest.LogCaptureFixture, fails: bool
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=LOGGER.name)
+    steps: list[str] = []
+
+    async def close() -> None:
+        await cancel_and_wait(task)
+        if fails:
+            raise ValueError("cancel turned into an error")
+
+    async def closes() -> None:
+        try:
+            await run_to_end(close(), LOGGER, "closing it")
+            steps.append("ran on")
+        finally:
+            await asyncio.sleep(0)  # no second cancel is due
+            steps.append("ended")
+
+    task = asyncio.create_task(closes())
+    await asyncio.wait({task})
+    assert task.cancelled()
+    assert steps == ["ended"]
+    assert reaped_lines(caplog) == ([CONVERTED] if fails else [])
+
+
+async def test_outside_a_close_a_task_is_cancelled_at_once() -> None:
+    task = asyncio.create_task(asyncio.Event().wait())
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Task(cancel_and_wait(task), loop=loop, eager_start=True)
+    assert task.cancelling() == 1
+    await waiting
+
+
+async def test_only_the_close_a_task_waits_for_leaves_it_out() -> None:
+    """Another close, the same one run again later and a task the close started wait for it."""
+    steps: list[str] = []
+    began = asyncio.Event()
+
+    async def closes_then_ends_slowly() -> None:
+        await run_to_end(start_one(), LOGGER, "closing it")
+        began.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            try:  # both cancel it, one a loop step after the other
+                await finish(asyncio.create_task(asyncio.sleep(0.01)))
+            finally:
+                steps.append("ended")
+
+    async def start_one() -> None:
+        started.append(asyncio.create_task(later()))
+
+    async def later() -> None:
+        await began.wait()
+        await cancel_and_wait(task)
+        steps.append("the started task waited")
+
+    async def close() -> None:
+        await cancel_and_wait(task)
+        steps.append("the later close waited")
+
+    started: list[asyncio.Task[None]] = []
+    task = asyncio.create_task(closes_then_ends_slowly())
+    async with asyncio.timeout(2):
+        await began.wait()
+        await run_to_end(close(), LOGGER, "closing it")
+        await started[0]
+    assert steps[0] == "ended"
+    assert sorted(steps[1:]) == ["the later close waited", "the started task waited"]
+
+
+async def test_a_finished_close_keeps_no_task_alive() -> None:
+    async def close() -> None:
+        await asyncio.sleep(0)
+
+    async def closes() -> None:
+        await run_to_end(close(), LOGGER, "closing it")
+
+    task = asyncio.create_task(closes())
+    await task
+    gone = weakref.ref(task)
+    del task
+    await settle()
+    assert gone() is None
+    assert not _tasks_module._CALLERS

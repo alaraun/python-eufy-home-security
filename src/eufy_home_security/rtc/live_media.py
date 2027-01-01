@@ -51,6 +51,7 @@ from typing import Any, Final
 
 from .._logging import LogThrottle
 from ..exceptions import ProtocolError
+from ..p2p.live_audio_log import LiveAudioLog
 from ..p2p.media import LiveAudio, MediaFrame, MediaKind, VideoCodec
 from .frame_crypto import TRAILER_LEN, MediaCipher, nal_type, strip_trailer
 from .live_audio import (
@@ -492,6 +493,8 @@ class RtcMediaReceiver:
         refused for its trailer, a keyframe dropped."""
         self.live_audio: LiveAudio | None = None
         """The audio the call carries, as its latest opened payload shows it."""
+        self.audio_log = LiveAudioLog(_LOGGER, "RTC live call")
+        """The debug log of the call's audio; its stream puts the camera into the name."""
         self.on_video: Callable[[RtpPacket, bool], None] | None = None
         """Gets every video packet as it arrives, and whether it carries part of a keyframe."""
         self._last_ts: int | None = None
@@ -579,6 +582,7 @@ class RtcMediaReceiver:
         opens, its framing) and return its frame when it is one to deliver."""
         stats, payload = self.stats, packet.payload
         stats.audio += 1
+        self.audio_log.came()
         if (stripped := self._stripped(payload)) is None:
             stats.audio_mismatched += 1
             self._mismatch("audio payload", payload)
@@ -596,19 +600,21 @@ class RtcMediaReceiver:
             self.live_audio = framing
         self._count_step(packet)
         if framing is not LiveAudio.AAC_LC:
-            self._log("eld", "RTC audio is not ADTS: not delivered")
+            if framing is not None:
+                self.audio_log.read(framing, delivered=False)
             return []
         stats.audio_adts += 1
         if stats.audio_format is None:
             stats.audio_format = format_text(payload)
         if (frame := playable_frame(payload)) is None:
             stats.audio_unsupported += 1
-            self._log("adts", "RTC audio not delivered: %s", format_text(payload))
+            self.audio_log.read(framing, delivered=False, detail=format_text(payload))
             return []
         at = self._audio_place(packet)
         if at is None or at < 0:
             stats.audio_unplaced += 1
             return []
+        self.audio_log.read(framing, delivered=True)
         if self._last_audio is not None:
             last, data = self._last_audio
             if frame == data and at - last < FRAME_TICKS:

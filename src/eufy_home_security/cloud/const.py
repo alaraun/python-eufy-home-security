@@ -83,6 +83,17 @@ def security_host(region: str) -> str:
     return _SECURITY_HOSTS[check_region(region)]
 
 
+#: eufy's own domains; every cloud host above is in one of them.
+EUFY_DOMAINS: Final = ("eufylife.com", "eufy.com")
+
+
+def is_eufy_host(host: str) -> bool:
+    """Whether ``host`` is one of eufy's own, which may get the account's headers: a
+    request redirected there, and a picture URL (the eufy app's image loader sends the
+    token there too). Any other host (a signed storage URL) gets none."""
+    return any(host == d or host.endswith(f".{d}") for d in EUFY_DOMAINS)
+
+
 # ── MegaCrypto keys ──────────────────────────────────────────────────────────
 
 # The eufy.com ("basic") realm preset: encrypts the client public key of the
@@ -159,6 +170,8 @@ CIPHERS_PATH: Final = "/v3/app/cipher/get_ciphers"
 LOCK_PUBLIC_KEY_PATH: Final = "/v3/app/public_key/query"
 """A lock's public key (security realm): a signed GET with ``device_sn`` and ``type`` (2: the
 key a command's AES key is wrapped to, 3: the ECDH key), see docs/protocol/locks.md."""
+LOCK_KEY_ECC: Final = 2
+"""The ``type`` whose key is ``X || Y`` without a SEC1 prefix."""
 DSK_KEYS_PATH: Final = "/app/devicerelation/get_dsk_keys"
 PUSH_TOKEN_PATH: Final = "/app/push/register_push_token"  # noqa: S105 — a URL path, not a secret
 OTA_ROM_PATH: Final = "/app/ota/get_rom_version"
@@ -177,9 +190,6 @@ ARMING_GROUP_LOGS_PATH: Final = "/v3/house/get_guard_logs"
 # The cloud's face records by AI face id, security realm (see docs/protocol/events.md
 # § Push pictures).
 FACES_BY_IDS_PATH: Final = "/v3/aiassis/get_faces_by_ids"
-#: Hosts whose picture URLs get the session's token and ``gtoken``, as the eufy app's
-#: image loader sends them; any other host (a signed storage URL) gets no credential.
-PICTURE_AUTH_DOMAINS: Final = ("eufylife.com", "eufy.com")
 #: The largest picture a URL fetch reads; a longer body is refused.
 PICTURE_MAX_BYTES: Final = 8 * 1024 * 1024
 
@@ -295,6 +305,14 @@ LOCKOUT_HOLD_OFF_SECONDS: Final = 24 * 3600.0
 # within a few hours; a challenge (code, then answer) takes two.
 LOGIN_BUDGET: Final = 3
 LOGIN_BUDGET_WINDOW_SECONDS: Final = 6 * 3600.0
+# How long after a login an HTTP 401 on a session that is not accepted yet is raised instead
+# of answered with another login. Each such login the cloud refuses in turn (it or its
+# session) doubles the wait, up to the longest.
+UNTRIED_SESSION_SECONDS: Final = LOGIN_BUDGET_WINDOW_SECONDS
+UNTRIED_SESSION_MAX_SECONDS: Final = 24 * 3600.0
+# How soon after a new session is accepted the cache is saved, unless another save has
+# written it by then.
+ACCEPTED_SESSION_SAVE_DELAY: Final = 5.0
 # How long a verify-code answer is sent inside the pending login (its token, key
 # identity and password wrap): the code's validity is not declared, so a short bound.
 PENDING_LOGIN_TTL_SECONDS: Final = 15 * 60.0
@@ -359,17 +377,20 @@ VERIFY_CODE_CODES: Final = frozenset(
 )
 # The login needs a captcha answer (a wrong one gets a new captcha).
 CAPTCHA_CODES: Final = frozenset({CloudCode.LOGIN_NEED_CAPTCHA, CloudCode.LOGIN_CAPTCHA_ERROR})
-# The credentials are wrong or the account cannot log in as it is.
-AUTH_FAILURE_CODES: Final = frozenset(
+# The password is wrong (or the e-mail, which the cloud does not tell apart).
+PASSWORD_REFUSED_CODES: Final = frozenset(
     {
-        CloudCode.EMAIL_NOT_REGISTERED,
         CloudCode.EMAIL_OR_PASSWORD_ERROR,
-        CloudCode.ACCOUNT_INACTIVATED,
         CloudCode.VERIFY_PASSWORD_ERROR,
-        CloudCode.EMAIL_UNACTIVATED,
         CloudCode.MEGA_EMAIL_OR_PASSWORD_ERROR,
     }
 )
+# The credentials are wrong or the account cannot log in as it is.
+AUTH_FAILURE_CODES: Final = PASSWORD_REFUSED_CODES | {
+    CloudCode.EMAIL_NOT_REGISTERED,
+    CloudCode.ACCOUNT_INACTIVATED,
+    CloudCode.EMAIL_UNACTIVATED,
+}
 
 
 class Throttle(NamedTuple):

@@ -235,7 +235,12 @@ acknowledgement alone never counts. In order:
    1961 one names no `userId`). A 1940 command (station or MQTT) raises `UnsupportedError`
    while the cloud client has no user id for the account (before its first login), and a
    1961 ECIES or 1930 command on a station built without a cloud client, which the lock's
-   public key comes from. An MQTT route that the app's MQTT selection leaves out
+   public key comes from. So does a record the command cannot be built from (every form,
+   both paths): a short user id that is missing (1930, 1911), not hex or of the wrong
+   length, a user id too short, too long or not of the key's length, an account name over
+   255 bytes (the 1911 form cuts it) or that is no valid text, a malformed public key; and,
+   for the 1940 time key, a host clock before 1978 or after 2106. The message names the
+   value and never shows it. An MQTT route that the app's MQTT selection leaves out
    ([mqtt.md](mqtt.md#which-devices): a T8506 with 7th serial character `8`) is not
    writable and raises `UnsupportedError`, as the account runs no connection for it. An
    MQTT route with no account given to `use_mqtt()` raises `MqttAccountRequiredError`;
@@ -258,7 +263,8 @@ acknowledgement alone never counts. In order:
 3. **The lock's answer** (1940 and 1930: a through-data notify `{"cmd": 1940|1930,
    "payload": {"dev_sn": ..., ...}}`; 1911: [its own](#1911-a-ble-frame-through-the-station);
    over MQTT a device message on the response topic): an answer to another request (another
-   time value) is skipped. "Already locked" to a lock command, or "already unlocked" to an
+   time value) is skipped; one that does not decode (a `time` that is not 8 hex digits)
+   raises `ProtocolError` over P2P and is skipped over MQTT. "Already locked" to a lock command, or "already unlocked" to an
    unlock (the codes above), is the lock's own word on its state: the reading takes it
    (`source` `lock`) and the call returns at once. Any other non-zero code, the "already" code
    of the other state included, raises `CommandRejectedError(code)` and leaves the reading as
@@ -330,7 +336,8 @@ them: a restart starts again from these fallbacks.
 **Public keys.** The 1961 (ECIES) and 1930 forms need the lock's key:
 `EufyCloudApi.async_get_lock_public_key(device_sn, key_type)`, a signed GET of
 `v3/app/public_key/query` (type 2 the ECC key, 3 the ECDH key), cached in memory per lock and
-type.
+type. A key that is not hex or no P-256 point raises `LockKeyUnusableError` (a
+`ProtocolError` and an `UnsupportedError`) and is not cached: the next command asks again.
 
 ## Battery level
 

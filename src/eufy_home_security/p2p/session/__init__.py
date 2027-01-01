@@ -49,7 +49,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from ipaddress import IPv4Network
@@ -105,6 +105,7 @@ from ...exceptions import (
 )
 from ...models import STATION_CHANNEL, E2EKey, E2EKeyType, GuardMode
 from ...recordings import RecordingRef
+from ...rtc._tasks import cancel_and_reap, run_to_end
 from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
 from ..clip import ClipWriter, MediaClip, SectionCallback
@@ -449,9 +450,9 @@ class P2PCredentials(CommandIdentity):
     which a station answering with the RSA CONN_INIT needs; None when not held.
     """
 
-    ecc_private_key: str
+    ecc_private_key: str = field(repr=False)
     cipher_id: int = CIPHER_ID_P2P
-    rsa_private_key: str | None = None
+    rsa_private_key: str | None = field(default=None, repr=False)
 
 
 class WakeProvider(Protocol):
@@ -617,6 +618,7 @@ class StationSession:
         did: Did | str | None = None,
         expect_channels: Iterable[int] = (),
         block_aliases: Mapping[int, Sequence[int]] | None = None,
+        paired_channels: Iterable[int] | None = None,
         on_demand: bool = False,
         idle_close: float = ON_DEMAND_IDLE_CLOSE,
         wake_provider: WakeProvider | None = None,
@@ -639,7 +641,9 @@ class StationSession:
         # expect_channels: the paired sub-devices' channels, used by every parameter
         # read that does not name its own (the liveness probes included).
         # block_aliases: dump blocks filed under other dev_types (a standalone device's
-        # block under 255 and its channel: params.standalone_aliases).
+        # block under 255 and its channel: params.standalone_aliases). With any, the
+        # station is a standalone device and its dumps are filed by params.OwnBlocks.
+        # paired_channels: see the paired_channels property.
         # on_demand: never hold the session (a battery station): async_start connects
         # nothing, nothing reconnects, and a link idle for idle_close seconds is closed.
         # wake_provider: the rendezvous connect's material (see _rendezvous_on).
@@ -746,6 +750,9 @@ class StationSession:
         """Timed-out 1308 requests whose reply may still arrive: (path, expiry)."""
         self._health = HealthCounters()
         self._last_error_name: str | None = None
+        self.own_key_lost = False
+        """See :attr:`SessionStats.own_key_lost`; set by the client, which remembers the
+        station's earlier sessions."""
         self._media_counters = MediaCounters()
         self._supervisor: asyncio.Task[None] | None = None
         self._device_ping_task: asyncio.Task[None] | None = None
@@ -798,6 +805,7 @@ class StationSession:
             param=self._param,
             block_aliases=block_aliases,
             expect_channels=expect_channels,
+            paired_channels=paired_channels,
         )
         self._budget = SessionBudget(self, max_sessions=max_sessions)
         self._media_slot = MediaSlot(self)
@@ -855,6 +863,13 @@ class StationSession:
         station's frames under every encryption type (clear, 1, 2), and none of its
         pushes is authenticated."""
         return self._keys.static_key_session
+
+    @property
+    def own_key(self) -> bool | None:
+        """Whether the session runs under a key of its own: True for a GCM session and an
+        RSA one with its own key, False for a :attr:`static_key_session`. None without a
+        link, over WebRTC, and while the cloud could not be asked for the missing key."""
+        return self._keys.own_key
 
     @property
     def state_authenticated(self) -> bool | None:
@@ -1089,6 +1104,17 @@ class StationSession:
         self._param_state.expect_channels = channels
 
     @property
+    def paired_channels(self) -> frozenset[int]:
+        """The paired sub-devices' channels: the dump blocks that are never a standalone
+        device's own, its own channel included when a paired device holds it. Not given:
+        :attr:`expect_channels` without the standalone device's own."""
+        return self._param_state.paired_channels
+
+    @paired_channels.setter
+    def paired_channels(self, channels: Iterable[int]) -> None:
+        self._param_state.paired_channels = channels
+
+    @property
     def command_channel(self) -> int:
         """The channel a 1350 command to the station itself names, in subheader byte 2
         (its low byte) and in the body's ``mChannel``: 255 for a HomeBase-class station,
@@ -1236,6 +1262,7 @@ class StationSession:
             key_probe=link.key_probe,
             key_override=link.key_override,
             static_key_session=self.static_key_session,
+            own_key_lost=self.own_key_lost,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
             media_pframes_without_start_code=media.pframes_without_start_code,
@@ -1371,15 +1398,18 @@ class StationSession:
                 )
 
     async def async_close(self) -> None:
-        """Stop supervising and close the session for good."""
+        """Stop supervising and close the session for good. A cancel of the caller does not
+        cut it short: it is raised once the session is closed."""
+        await run_to_end(self._close(), _LOGGER, f"{self._log_name}: closing the session")
+
+    async def _close(self) -> None:
         self._closed = True
         self._param_state.cancel_push_timer()
         if self._supervisor is not None:
-            self._supervisor.cancel()
-            # A supervisor that died on an unexpected error holds it here; closing must
-            # not re-raise someone else's failure.
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._supervisor
+            what = f"{self._log_name}: supervising"
+            # Only a cancel of every task (the loop ends) lands here: the link still closes.
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancel_and_reap([self._supervisor], _LOGGER, what)
             self._supervisor = None
         self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
         answer, self._device_ping_task = self._device_ping_task, None  # cancelled by the teardown
@@ -1410,8 +1440,9 @@ class StationSession:
         station's own frame. With no channels expected, the settle always runs.
 
         ``expect_params`` (channel → parameter ids) also gives those parameters
-        :data:`PARAM_SETTLE` seconds to follow: a device that is its own station has one
-        block, so any frame of a dump in several, or a push, completes the channels.
+        :data:`PARAM_SETTLE` seconds to follow: on a device that is its own station any
+        frame of a dump in several, or a push, can complete the channels, since every label
+        no paired device claims is its own (:class:`~.params.OwnBlocks`).
         """
         timeout = _or(timeout, PARAM_QUERY_TIMEOUT)
         await self.async_connect()
@@ -1424,7 +1455,7 @@ class StationSession:
             # Only the station itself expected: nothing tells the last block, so settle.
             return (
                 len(expected) > 1
-                and expected <= dump.devices.keys()
+                and expected <= dump.reported
                 and all(
                     set(params) <= dump.devices.get(ch, {}).keys()
                     for ch, params in (expect_params or {}).items()
@@ -2433,8 +2464,9 @@ class StationSession:
         (:class:`CommandUnsupportedError` for -103, a command it takes in no scalar
         form; :class:`AccountRejectedError` for -104), or
         :class:`CommandNotAppliedError` / :class:`DeviceTimeoutError` when no result came
-        back. A ``channel`` or account id the frame cannot carry raises
-        :class:`ValueError` before anything is sent, like any out-of-domain argument.
+        back. A ``channel`` the frame cannot carry raises :class:`DeviceChannelError` (a
+        :class:`ValueError` too), an account id it cannot carry :class:`ValueError`, before
+        anything is sent, like any out-of-domain argument.
         """
         started = time.monotonic()
         timeout = _or(timeout, result_timeout(command))
@@ -4149,7 +4181,9 @@ class StationSession:
             value = inbound.alarm_mode()
             _LOGGER.debug("%s: alarm-mode report %s", self._log_name, value)
             if value is not None:
-                self._note_mode_report(as_guard_mode(value))
+                self._note_mode_report(
+                    as_guard_mode(value), authenticated=inbound.frame.cipher == FrameCipher.GCM
+                )
         elif inbound.type in ALARM_FRAME_VALUES and inbound.channel != 0:
             # On the request channel a frame of this type is a command's result (an ECB
             # light write's), not the station's state.
@@ -4279,7 +4313,9 @@ class StationSession:
             )
         if notify.values:
             self._take_state(frame)
-            self._param_state.apply_notify(channel, notify.values)
+            self._param_state.apply_notify(
+                channel, notify.values, authenticated=self._keys.under_own_key(frame)
+            )
 
     def _note_storage(self, obj: Mapping[str, Any]) -> bool:
         """Keep a storage record (asked for or pushed); whether ``obj`` was one.
@@ -4332,7 +4368,12 @@ class StationSession:
             return
         dump = ParamDump()
         self._param_state.ingest_dump(dump, obj)
-        self._param_state.merge_dump(dump, "read" if self._probing else "unsolicited", time.time())
+        self._param_state.merge_dump(
+            dump,
+            "read" if self._probing else "unsolicited",
+            time.time(),
+            authenticated=self._keys.under_own_key(inbound.frame),
+        )
         now = time.monotonic()
         straggler = self._probe_ended_at is not None and now - self._probe_ended_at < PARAM_SETTLE
         if not self._probing and not straggler and self._reprobe_at is None:
@@ -4341,7 +4382,7 @@ class StationSession:
             # A block right after this session's own read is that read's late sub-device block.
             self._reprobe_at = now + UNSOLICITED_REPROBE_DELAY
         if not self._probing:
-            self._param_state.note_pushed_blocks(dump.devices, PARAM_SETTLE)
+            self._param_state.note_pushed_blocks(dump.reported, PARAM_SETTLE)
 
     def _handle_alarm(self, frame: Frame) -> None:
         """An alarm frame (tone, siren, light, delay): cache its value per channel, emit
@@ -4379,8 +4420,9 @@ class StationSession:
                     and not waiter.done()
                 ):
                     waiter.set_result(None)
-        at = datetime.now(UTC)
-        change = alarm.alarm_change(self.serial, at=at)
+        # GCM only: ECB has no tag, so any block decrypts to some alarm type.
+        at, authenticated = datetime.now(UTC), frame.cipher == FrameCipher.GCM
+        change = alarm.alarm_change(self.serial, at=at, authenticated=authenticated)
         if change is not None:
             for alarming, future in self._tone_waiters:
                 if alarming == change.alarming and not future.done():
@@ -4391,7 +4433,7 @@ class StationSession:
                 self._delaying = False  # the delay ran out into the alarm
             _LOGGER.debug("%s: alarm %s", self._log_name, "on" if change.alarming else "off")
             self._bus.emit(change)
-        delay = alarm.delay_change(self.serial, at=at)
+        delay = alarm.delay_change(self.serial, at=at, authenticated=authenticated)
         if delay is not None and (delay.delaying or self._delaying):
             self._delaying = delay.delaying
             _LOGGER.debug(
@@ -4401,7 +4443,7 @@ class StationSession:
             )
             self._bus.emit(delay)
 
-    def _note_mode_report(self, value: GuardMode | int) -> None:
+    def _note_mode_report(self, value: GuardMode | int, *, authenticated: bool = False) -> None:
         """A ``0x047F`` report: the effective mode.
 
         Outside Schedule (or before the selection is known) the selected mode is the
@@ -4414,11 +4456,11 @@ class StationSession:
         """
         arming = self._arming_to
         if arming is GuardMode.SCHEDULE:
-            self._param_state.set_modes(GuardMode.SCHEDULE, value)
+            self._param_state.set_modes(GuardMode.SCHEDULE, value, authenticated=authenticated)
         elif self._param_state.guard_mode != GuardMode.SCHEDULE or value == arming:
-            self._param_state.set_modes(value, value)
+            self._param_state.set_modes(value, value, authenticated=authenticated)
         else:
-            self._param_state.set_modes(None, value)
+            self._param_state.set_modes(None, value, authenticated=authenticated)
             if self._reprobe_at is None:
                 self._reprobe_at = time.monotonic() + UNSOLICITED_REPROBE_DELAY
         if not self._param_state.dump_carries_mode():
@@ -4436,7 +4478,7 @@ class StationSession:
         """
         encryption = self._keys.state_encryption(frame)
         self._health.state_frames[encryption] += 1
-        if frame.cipher == FrameCipher.GCM or self._keys.session_ecb_frame(frame):
+        if self._keys.under_own_key(frame):
             self._state_authenticated = True
             return
         if self._state_authenticated is None:
@@ -4834,6 +4876,7 @@ class StationSession:
     def _link_up(self, identity: CommandIdentity) -> None:
         """The link is up: its commands name ``identity`` (see :class:`~.link.LinkHost`)."""
         self._creds = identity
+        self._param_state.link_up()
         self._account_mismatch_reported = False  # a new connection may report it again
 
     def _link_name(self) -> str:

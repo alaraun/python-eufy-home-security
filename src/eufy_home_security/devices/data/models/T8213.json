@@ -344,6 +344,7 @@
      "5": 4,
      "6": 5
     },
+    "member": "radar_wd_time",
     "param": 2708
    },
    "role": "setting",
@@ -406,6 +407,7 @@
      "4": 3,
      "5": 4
     },
+    "member": "radar_wd_distance",
     "param": 2707
    },
    "role": "setting",
@@ -453,6 +455,7 @@
    "kind": "bool",
    "read": {
     "map": null,
+    "member": "radar_wd_switch",
     "param": 2706
    },
    "role": "setting",

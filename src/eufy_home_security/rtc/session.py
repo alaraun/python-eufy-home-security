@@ -65,7 +65,7 @@ from ..exceptions import (
     StationUnreachableError,
     UnsupportedError,
 )
-from ._tasks import cancel_and_reap, cancel_reaped, log_failure
+from ._tasks import cancel_and_reap, cancel_reaped, finish, log_failure
 from .client import Call, CallEvent, SignalingClient
 from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
@@ -421,21 +421,6 @@ def candidate_resend_delay(line: str, count: int) -> float:
     else:
         wait = 0.8 if count < 4 else 2.0
     return wait if count < 5 else 2 * wait
-
-
-async def _finish(task: asyncio.Task[Any]) -> None:
-    """Wait for ``task`` to end. A cancel meanwhile does not stop the wait; it is raised
-    once the task has ended."""
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        if not task.cancelled():
-            task.exception()  # read: the cancel wins over the task's own error
-        raise asyncio.CancelledError
 
 
 def c_text(value: str | None) -> str:
@@ -1227,7 +1212,7 @@ class RtcSession:
                     self._newest.end = AttemptEnd.TIMED_OUT
                 cancel_reaped(run, _LOGGER, self._run_what)
                 try:
-                    await _finish(run)  # a cancel during the cleanup wins over the timeout
+                    await finish(run)  # a cancel during the cleanup wins over the timeout
                 finally:
                     if first.done() and not first.cancelled():
                         first.exception()  # read: nobody else will
@@ -1467,7 +1452,7 @@ class RtcSession:
         finally:
             if not steps.done():
                 steps.cancel()
-                await _finish(steps)  # a cancel meanwhile is the run's own: raised after
+                await finish(steps)  # a cancel meanwhile is the run's own: raised after
             if not steps.cancelled():
                 steps.exception()  # read: a cancel of the run skips the result() below
             answered = attempt.call is not None and ResponseCode.OK in attempt.call.codes
@@ -1533,7 +1518,7 @@ class RtcSession:
         close is logged at DEBUG, not raised."""
         task = asyncio.get_running_loop().create_task(self._close_parts(attempt, keep_login))
         task.add_done_callback(log_failure(_LOGGER, f"{self._log_name}: closing the RTC call"))
-        await _finish(task)
+        await finish(task)
 
     def _log_link(self, attempt: RtcAttempt) -> None:
         """Log an ended ``attempt``'s :class:`RtcLinkRecord` at DEBUG, when it has one."""
@@ -1594,7 +1579,7 @@ async def _drop_client(login: _Login) -> None:
         login.end_calls(CommunicationError(LOGIN_ENDS_CALLS))
         task = asyncio.get_running_loop().create_task(client.close())
         task.add_done_callback(log_failure(_LOGGER, "closing the RTC signaling client"))
-        await _finish(task)
+        await finish(task)
 
 
 def _accepted(call: Call) -> bool:

@@ -28,7 +28,6 @@ from typing import Any, Final, Protocol
 
 from ..exceptions import (
     DeviceTimeoutError,
-    EufySecurityError,
     ProtocolError,
     SignalingError,
 )
@@ -243,7 +242,7 @@ async def open_media_call(
     :class:`~..exceptions.ProtocolError` for an answer that does not decode or for a key or IV
     the in-frame cipher cannot take (before ICE gathers, :func:`media_cipher`), and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect within ``ice_timeout``;
-    the call is then hung up and ``ice`` closed, as after an :class:`OSError` or a cancel,
+    the call is then hung up and ``ice`` closed, as after any other error or a cancel,
     ``on_failed`` having run first.
     ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
@@ -290,7 +289,7 @@ async def open_media_call(
         except TimeoutError as err:
             raise DeviceTimeoutError("the RTC media call's ICE did not connect in time") from err
         signaling.report_connected(call)
-    except (EufySecurityError, OSError, asyncio.CancelledError):
+    except BaseException:
         if on_failed is not None:
             on_failed()
         try:

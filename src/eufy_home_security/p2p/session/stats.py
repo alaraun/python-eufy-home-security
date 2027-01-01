@@ -123,8 +123,8 @@ class SessionStats:
     :attr:`state_frames_by_encryption`."""
     dropped_undecodable: int
     """Non-media frames dropped undecoded: GCM authentication failure, a malformed ECB
-    body, a body that is not a JSON object, or a DRW stream reset. Command receipts
-    are never counted here."""
+    body, a body that is not a JSON object, a DRW stream reset, or a frame (media
+    included) whose reading raised. Command receipts are never counted here."""
     receipts_by_code: Mapping[str, int]
     """Command receipts and results by code: on a GCM session the channel-0 receipts
     (not ciphertext, whatever their data area;
@@ -148,7 +148,8 @@ class SessionStats:
     """The same failures by camera channel (``"3"``), then by exception class name."""
     media_frames_by_variant: Mapping[str, int]
     """Media records received, by protection: ``"video:<VideoVariant>"`` and
-    ``"audio:<AudioVariant>"`` (:func:`~..media.media_variant_label`)."""
+    ``"audio:<AudioVariant>"``, with the stream type for another one than AAC-LC
+    (``"audio:other:7"``, :func:`~..media.media_variant_label`)."""
     media_video_codecs: Mapping[str, int]
     """Video records received, by the codec their header names
     (:func:`~..media.video_codec_label`; ``"code:<n>"`` for a code the library does not
@@ -222,6 +223,10 @@ class SessionStats:
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""
+    own_key_lost: bool = False
+    """Whether the station had a session key of its own before, in an earlier run too, and
+    has connected without one since (:attr:`StationSession.own_key`). Set only for a
+    station of :class:`~...client.EufySecurity`, which logs it once as a warning."""
     media_frames_dropped_for_reader: int = 0
     """Media frames dropped because a stream's reader fell behind (``MediaStream.dropped``
     summed), the video up to the next keyframe included."""

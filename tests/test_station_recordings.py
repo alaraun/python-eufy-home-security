@@ -396,10 +396,11 @@ async def test_the_newest_camera_image_is_looked_for_from_the_stations_today(
     station = Station(entry, session, sub_devices=[CAMERA])
     try:
         fake.rows = [_row(local, 5, SYNTHETIC.camera_sn)]
-        record = await station._newest_camera_record(
-            SYNTHETIC.camera_sn, ImageSource.TRIGGER_FRAME, 1
+        image = await station.async_camera_image(
+            SYNTHETIC.camera_sn, ImageSource.TRIGGER_FRAME, days=1
         )
-        assert record.record_id % HISTORY_RECORD_COUNTER == 5
+        assert image.record_id is not None
+        assert image.record_id % HISTORY_RECORD_COUNTER == 5
         assert _asked(fake) == [local.strftime("%Y%m%d")]
     finally:
         await station.async_close()

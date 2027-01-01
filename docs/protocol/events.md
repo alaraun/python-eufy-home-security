@@ -192,6 +192,8 @@ A camera paired to a HomeBase 2 is reported this way: a 3101 push with a face id
 person. `SecurityEvent.detection_evidence` names the grade of the kind an event reports.
 A doorbell press (3103) stays a press whatever `fetch_id` and `person_name` say, as the
 eufy app's lock and doorbell push paths take a press from the `event_type` alone **[app]**.
+A `msg_type` 1 push whose `event_type` sets a lock's state
+([Lock pushes](#lock-pushes-declared-app)) reports no kind, whatever those two fields say.
 
 A `msg_type` 14 (MOTION_SENSOR) push is motion whatever its `e` field says, as the eufy
 app shows it; `e` (opened / closed) is read only on a `msg_type` 3 entry-sensor push.
@@ -239,7 +241,7 @@ Both decoders lift the same fields from the inner payload:
 | `alarm_delay` | `alarm_delay` | seconds |
 | `user` | `arming_user` | who armed, as a code |
 | `user_name` | `user_name` | whatever the arming client sent; **not authenticated** |
-| `nick_name` / `person_name` | `person_name` | the identified person (event 3111) |
+| `person_name` (short key `f`); `nick_name` on event 3111 and on a lock push in `PUSH_USER_EVENTS` | `person_name` | the identified person, or the lock's user. On a lock push whose `event_type` is 259, 260, 261, 264, 266-271, 530, 531 or 538, `nick_name` is the user of the lock **[app]** and is lifted as `person_name` when `person_name` is empty; on any other event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
 | `push_count` | `push_count` | |
 
 Derived properties, which apply the authentication rule of the frame:
@@ -271,7 +273,9 @@ The enum members carry this grading in code (`PushMessageType.evidence`,
 also arrives under the static key (16 bytes) right after an ECB 1400 write, reading 0
 whether the write switched the light on or off in every observed run; it is filed into
 param 1400, as the eufy app files the light notify, and the write's own value replaces it
-once the write's result arrives (after these frames), until the next dump. What that 0
+once the write's result arrives (after these frames), until the next dump. It has also come
+under the static key unasked, before the session's first parameter read
+([session-crypto.md](session-crypto.md#station-state-under-any-encryption-declared-app)). What that 0
 means is not established. The subheader's byte 2 is the channel (255 = the station). Bodies
 are u32le values.
 
@@ -328,8 +332,9 @@ a consumer expires its pending state a little after `seconds` (a grace of about 
 exactly at it.
 
 The session caches the alarm type as param 1164 of the frame's channel (`ParamChanged`)
-and emits `AlarmDelayChanged(station_sn, delaying, channel, alarm_type, seconds, at)` with
-that channel: a start for every frame that starts a countdown (a second trigger restarts
+and emits `AlarmDelayChanged(station_sn, delaying, channel, alarm_type, seconds, at,
+authenticated)` with that channel, `authenticated` saying whether the frame came under GCM:
+a start for every frame that starts a countdown (a second trigger restarts
 it), an end only after a start. An alarm that starts (`AlarmChanged`) ends the delay
 without an end event; a disarm in time ends it as the station reports it. The library
 does not infer the triggering device.
@@ -406,10 +411,15 @@ result), None without one. It comes from the library, not from a frame, and is a
 ### Alarm lifecycle
 
 `AlarmChanged(station_sn, alarming, channel, event_type, duration_s, stop_source,
-source, at, event_time)` is the alarm's state, from both channels. `at` is when the
-library saw the change (UTC, the host clock; not part of equality), `event_time` the
-push's own time (`SecurityEvent.event_time_ms`), None for a tone frame or a disarm. `EufySecurity` passes both through
-one account-wide `AlarmTracker` (`events.py`), so each alarm is one start and one end.
+source, at, event_time, authenticated)` is the alarm's state, from both channels. `at` is
+when the library saw the change (UTC, the host clock; not part of equality), `event_time` the
+push's own time (`SecurityEvent.event_time_ms`), None for a tone frame or a disarm.
+`authenticated` (not part of equality) says whether the frame or push behind the change
+proves its origin and the state
+([session-crypto.md](session-crypto.md#station-state-under-any-encryption-declared-app)):
+True for a tone frame under GCM and for a cloud push, False for any other tone frame (all of
+an RSA session's), and for a disarm the flag of its `GuardModeChanged`. `EufySecurity`
+passes both through one account-wide `AlarmTracker` (`events.py`), so each alarm is one start and one end.
 `Station.alarming` and `Station.last_alarm` hold the station's current state, set before
 the event is emitted:
 
@@ -425,6 +435,9 @@ the event is emitted:
   trigger (3 and 25) and of an app stop (on the camera's channel and on 255).
 - A push more than 300 s old, or older than the station's last transition (a late
   trigger arriving after the alarm ended), is ignored; so is an unauthenticated push.
+- A tone frame is applied under any encryption, an end included. One that repeats the state
+  emits nothing and leaves `Station.last_alarm.authenticated` as it was, whatever it proves
+  itself; the other fields of `last_alarm` become the repeat's.
 - The `SecurityEvent` of each alarm push is still delivered, with `alarm_phase`.
 - **Cloud only:** an alarm that times out sends no push, so without a P2P session it
   stays on until a stop push or a disarm.
@@ -559,6 +572,14 @@ them per station:
   from the last one emitted for that station. A change seen on both channels is emitted once, with the
   source of the channel that delivered it first; the `SecurityEvent` of each arming
   push that passes is still delivered.
+- **`GuardModeChanged.authenticated`** speaks for the mode in force, not for the selected
+  one. It is True when a frame or push of proven origin named that mode: a `0x047F` report
+  under GCM, a dump or notify under GCM or an RSA session's own key, a push that sets a mode,
+  the cloud's copy of the parameters. A selected mode other than `SCHEDULE` names it too. It is
+  False when `SCHEDULE` came alone (param 1224 without 1151, or a push without `mode`): the
+  mode in force is then the one held before, from any frame. It is False for the result of
+  this client's own arm (a station's report that comes before it has made the change
+  already).
 - **`GuardModeChanged.origin`** says which of the two it came from:
   `GuardModeOrigin.REPORT` (the station's own state, over P2P or as the device list's
   copy of its parameters) or `GuardModeOrigin.PUSH` (an arming push, cloud or P2P,
@@ -718,6 +739,22 @@ for a listed lock no station of the client serves), emitting `LockStateChanged` 
 | 262-268, 271, 531, 533, 551, 552, 561 (locked by the same methods, the keypad, automatically) | `locked` |
 | 517, 519 (mechanical fault) | `jammed` |
 | 516 (the lock went offline) | `unknown`: the app sets a code its card shows as its fault state; the library does not call an offline lock jammed |
+
+A lock push can name the user in `nick_name` when the eufy app names a user: a code,
+fingerprint, app, temporary code, NFC, palm or face (`event_type` 259, 260, 261, 264,
+266-271, 530, 531, 538; `devices.locks.PUSH_USER_EVENTS`). Both decoders lift that into
+`SecurityEvent.person_name` when `person_name` is empty, the same field an
+identified-person detection uses. An automatic lock, a turn by hand, the keypad, one key,
+Matter, a jam or an offline report names no user, even when the payload carries
+`nick_name`. The push still names no detection (`SecurityEvent.detection` is None),
+whatever `person_name` says.
+
+`SecurityEvent.lock_method` is how that push says the lock was locked or unlocked, a
+`LockMethod` (`devices.locks.PUSH_METHODS`). Unlock and lock of one method share the
+name: `manual` (one key too, 532 and 533, as the app's notification words it),
+`automatic` (258 and 265), `passcode`, `fingerprint`, `app`, `temporary_passcode`, `nfc`,
+`palm`, `face`, `matter`; 263 is `keypad` (one tap on the lock). Any other event has
+`lock_method` None, 516, 517 and 519 included.
 
 Other lock pushes (low battery, a door left open, tamper) set no state. A lock's own status
 report (over its station after a lock command, or over the MQTT broker,

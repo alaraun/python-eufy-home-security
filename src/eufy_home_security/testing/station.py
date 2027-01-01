@@ -758,6 +758,10 @@ class FakeStation:
     own_channel: int = 0
     """The ``device_channel`` of a device that is its own station: a 1255 entry for it lands
     in the fake's one block, labelled with the cloud device type (:meth:`_own_label`)."""
+    own_labels: tuple[int, ...] = ()
+    """The labels of a device that is its own station, sent in one object in this order
+    ahead of the other blocks of :attr:`params` (a T8360: ``(0, 1000)``, no 255). Its guard
+    mode is kept under the last one. Empty: one object per block."""
     mode_table_store: dict[int, int] | None = None
     """``mode_id`` → the station param a pro-alarm station keeps that mode's table in
     (61301 Away, 61300 Home, …). With it a 1255 is stored as the base64 of its body in
@@ -1594,8 +1598,11 @@ class FakeStation:
             self.params.setdefault(subheader[2], {})[command] = str(value)
 
     def _own_label(self) -> int | None:
-        """The label of a standalone device's one dump block (its cloud device type), when
-        the fake holds it; None for a hub."""
+        """The label of a standalone device's own dump block (the last of
+        :attr:`own_labels`, else its cloud device type when the fake holds it); None for a
+        hub."""
+        if self.own_labels:
+            return self.own_labels[-1]
         model = model_for_serial(self.serial)
         if model is None or connect_type(self.serial, self.serial) is not ConnectType.SINGLE:
             return None
@@ -1605,7 +1612,7 @@ class FakeStation:
     def _own_blocks(self) -> list[int]:
         """The dump blocks that carry the station's own parameters (its guard mode).
 
-        A HomeBase labels its own block 255. A standalone device labels its one block
+        A HomeBase labels its own block 255. A standalone device labels its own block
         with its cloud device type (48 for a T8170), so an arm lands there too; 255 is
         written only when the fake holds it, or when there is no other block.
         """
@@ -2525,20 +2532,24 @@ class FakeStation:
     # ── outbound ─────────────────────────────────────────────────────────────
 
     def send_param_dump(self, *, cipher: int = FrameCipher.GCM) -> None:
-        def send_block(dev_type: int) -> None:
+        def send_block(*labels: int) -> None:
             params = [
                 {"dev_type": dev_type, "param_type": pid, "param_value": value}
-                for pid, value in self.params[dev_type].items()
+                for dev_type in labels
+                for pid, value in self.params.get(dev_type, {}).items()
                 if pid not in self.cloud_only_params
             ]
             body = {"params": params, "main_sw_version": "3.8.7.4"}
-            if dev_type == STATION_CHANNEL:
+            if STATION_CHANNEL in labels:
                 body.update(self.dump_extra)
             self.send_json(FrameType.PARAM_NOTIFY, body, cipher=cipher)
 
-        subs = [d for d in sorted(self.params) if d != 255]
-        # A standalone device has no 255 block: its one block is labelled its device type.
-        own = [255] if 255 in self.params else []
+        if self.own_labels:
+            send_block(*self.own_labels)
+        rest = self.params.keys() - set(self.own_labels)
+        subs = [d for d in sorted(rest) if d != 255]
+        # A standalone device can have no 255 block: its one block is labelled its device type.
+        own = [255] if 255 in rest else []
         if self.sub_blocks_after is None:
             for dev_type in [*subs, *own]:  # station block last
                 send_block(dev_type)

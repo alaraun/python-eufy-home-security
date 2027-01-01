@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from .._logging import redact_serial
+from ..cloud.const import LOCK_KEY_ECC
 from ..devices.lock_routes import LockForm, lock_route
 from ..devices.locks import LockReading, LockState
 from ..exceptions import (
@@ -57,6 +58,7 @@ from ..lock_commands.control import (
     LockAccount,
     LockControl,
     LockPath,
+    building,
     check_control,
     ends_wait,
     has_member_record,
@@ -80,7 +82,7 @@ SEQ_REPORT_COMMAND: Final = 1916
 """The station's notify of a lock's sequence number."""
 PASS_ERROR_COMMAND: Final = 1918
 """The station's notify that a 1911 frame did not reach its lock (``err`` 1)."""
-KEY_TYPE_ECC: Final = 2
+KEY_TYPE_ECC: Final = LOCK_KEY_ECC
 """``app/public_key/query`` type of the key a command's AES key is wrapped to."""
 KEY_TYPE_ECDH: Final = 3
 """``app/public_key/query`` type of the lock's ECDH key."""
@@ -130,7 +132,7 @@ class _Sent:
     """A command as built: what goes on the wire and how its answer reads."""
 
     command: int
-    payload: Mapping[str, object] | str
+    payload: Mapping[str, object] | str = field(repr=False)
     head: Mapping[str, object] | None = None
     read: Callable[[Mapping[str, Any]], LockReply] | None = None
     """The through-data answer's reader; None when the station's result is the answer."""
@@ -394,6 +396,12 @@ class StationLockControl:
         return device.station_user_id(account) or ""
 
     async def _build(self, device: CloudDevice, form: LockForm, action: LockAction) -> _Sent:
+        """The command as built; :class:`UnsupportedError` when the cloud records lack or
+        garble what it needs (:func:`~..lock_commands.control.building`)."""
+        with building(device.device_sn):
+            return await self._build_form(device, form, action)
+
+    async def _build_form(self, device: CloudDevice, form: LockForm, action: LockAction) -> _Sent:
         serial = device.device_sn
         user_name = (
             self._station.session.user_name if self._cloud is None else self._cloud.display_name
@@ -461,18 +469,15 @@ class StationLockControl:
                 "lock member's short user id, which the device list leaves out",
                 device_sn=serial,
             )
-        try:
-            request = ble.build_1911_request(
-                action,
-                admin_user_id=admin,
-                short_user_id=short,
-                nickname=user_name,
-                station_sn=station_sn,
-                seq_num=self._sequences.next(station_sn),
-                timestamp=int(now),
-            )
-        except ValueError as err:
-            raise UnsupportedError(f"{redact_serial(serial)}: {err}", device_sn=serial) from err
+        request = ble.build_1911_request(
+            action,
+            admin_user_id=admin,
+            short_user_id=short,
+            nickname=user_name,
+            station_sn=station_sn,
+            seq_num=self._sequences.next(station_sn),
+            timestamp=int(now),
+        )
         return _Sent(
             request.command, request.payload, read=lambda a: ble.parse_1911_reply(a, request)
         )

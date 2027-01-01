@@ -37,6 +37,11 @@ Code: `src/eufy_home_security/cloud/crypto.py` (pure primitives),
 - `POST mega-{region}-pr.eufy.com/passport/estimate_domain` names a country's cluster;
   the library uses it to find the home region of the login country (see
   [Login country](#login-country)).
+- A redirect is followed as `aiohttp` does (the tenth in a row fails), but the account's
+  headers and body go only to https on the same host, `*.eufy.com` or `*.eufylife.com`. A
+  signed call (the login and the key exchanges included) redirected anywhere else is not
+  followed and fails as an unreachable cloud does (`CommunicationError`, naming the host).
+  No redirect by eufy has been seen **[open]**.
 
 ## Request envelope (MegaCrypto)
 
@@ -54,7 +59,7 @@ Every call is `POST` with a JSON body, over HTTPS (the app uses HTTP/2, but HTTP
 | `x-request-once` | random 32-hex nonce |
 | `x-signature` | `hex(HMAC-SHA256(signing_key_ascii, ts + "+" + once + "+" + signed_body))` |
 | `x-auth-token`, `authorization` | the session token (authenticated calls) |
-| `gtoken` | lowercase hex MD5 of the logged-in user id (authenticated calls) |
+| `gtoken` | lowercase hex MD5 of the login answer's `user_id` (authenticated calls, both realms) **[app]**. Another id is answered HTTP 401, body code 401 `gtoken not equal userid error` **[reported]** |
 | `category`, `app-tab` | `eufy_security`. **Required** on `get_ciphers` and **forbidden** on the security-realm key exchange. The app sends it on other calls, and whether they need it is not established **[open]**. |
 
 **Body encryption.** A request body is `base64(IV16 ‖ AES-128-CBC-PKCS7(json))` with
@@ -145,7 +150,8 @@ repeatedly **[verified]**. Change it only against a capture of the app's own log
 | field | use |
 |---|---|
 | `auth_token` | session token, valid for weeks (`token_expires_at` when present) |
-| `ap_cloud_user_id` | the **logged-in** user's id. It feeds `gtoken`. It is **not** the P2P `account_id` for a shared member (see below). |
+| `user_id` | the **logged-in** account's id **[app]**: `gtoken` hashes it, a `member` record names the account by it (`member_user_id`), and it is the owner id of the account's own stations. It is **not** the P2P `account_id` for a shared member (see below). |
+| `ap_cloud_user_id` | equal to `user_id` on one account **[verified]**; on a second only the last four characters of both were compared, and they match; another id on a third **[reported]**. The app sends it in none of the calls described here **[app]**; the library uses it only when an answer has no `user_id`. |
 | `mega_domain` / `domain` | the cluster's host base when present; empty on the answers seen |
 | `ab_code` | echoes the request's `ab` |
 | `country_code` | echoes the request's `country` header (`US` on an EU-homed account sent `US`); not the account's home |
@@ -157,7 +163,7 @@ The eufy app logs in with the user's country, and the library does the same **[a
 
 1. **Country**: the `country` argument (ISO 3166 alpha-2; Home Assistant passes its own
    country setting; the first code of a list, see *Extra countries* below), else the
-   host's IP country: `POST
+   login country in use (*Changed countries* below), else the host's IP country: `POST
    app-passport-{region}-pr.eufy.com/passport/get_client_real_code`, body `{}`, on a
    fresh key-exchange identity before any login, answers `{"ab_code": "<IP country>"}`
    **[verified]**. Neither known: `ab` is the region (`eu`/`us`) and the `country` header
@@ -177,16 +183,21 @@ The eufy app logs in with the user's country, and the library does the same **[a
    the caller's IANA zone (default `UTC`). A login in the other cluster with the same
    `ab` succeeds but lists nothing there **[verified]**. While no country is known, every
    region logs in with `ab` = the region and the empty ones are suspended.
-4. **Sessions made with another `ab`**: each cached session records the `ab` it was made with; one made with
-   another `ab` logs in again once, inside the login budget. A plain body-code
+4. **Sessions made with another `ab`**: each cached session records the `ab` it was made
+   with. A changed country is tried beside the session in use (*Changed countries* below).
+   Where no device list was cached yet, or the session was made with the region as `ab`, a
+   session made with another `ab` logs in again once, inside the login budget. A plain body-code
    refusal of a country login (26502 "Failed to request." was seen for `ab` `US` on the
    `eu` cluster) keeps the old session there, or, for a fresh login, retries once with
    the region as `ab`; either way that country is not asked again for that region: a
    later login there (an expiry, a forced login) sends the `ab` the session settled on.
    The one-time re-login runs unattended: when it meets a challenge it asks for no
-   e-mailed code and keeps the old session the same way. One that does not get through
-   (a hold-off, no network, or a lapsed key identity the re-key resend did not restore:
-   `KeyExchangeRefusedError`) keeps the old session and is asked again at a later login.
+   e-mailed code and keeps the old session. That, and any refusal without a plain body
+   code (HTTP 401), is not repeated by the library either, but settles nothing: a later
+   login there sends the country (`ab_open` in the cached session). One that does not get
+   through (a hold-off, no network, or a lapsed key identity the re-key resend did not
+   restore: `KeyExchangeRefusedError`) keeps the old session and is asked again at a later
+   login.
 
 `POST app-passport-{region}-pr.eufy.com/passport/get_last_login_code`, body `{"email":
 …}`, answers `{"ab_code": …}`: the `ab` of the account's last login on that cluster, by
@@ -225,9 +236,103 @@ and cached): a `BB` login from another install id left an `AA` session on `eu` v
 login is not retried with the region as `ab`: a plain body-code refusal is recorded
 (`cloud.refused`) and that scope is skipped, with no login and no device list, until a
 rescan or a change of the extra countries; the other scopes carry on, and the devices
-it listed last stay in the list. An extra country whose lookup does not
-answer gets no session until a later lookup does: the next login or device-list fetch
-asks again.
+it listed last stay in the list. A scope that still holds an accepted session when a
+login the caller asked for is refused so keeps it and is not skipped. An extra country
+whose lookup does not answer gets no session until a later lookup does: the next login or
+device-list fetch asks again.
+
+**Changed countries.** Once a device list is cached, the countries it was listed with are
+*in use*. When the `country` argument names another login country or a further one, the
+library tries each new country in a scope of its own, `<region>:<country>`, under that
+scope's own install id, so the sessions in use stay valid. A new country is served once eufy
+answers its whole device list, and put in use in one store write: an added country at once, a
+changed login country together with every other new one:
+
+- The scopes are renamed: the new login country's `eu:CH` becomes `eu`, the old one's `eu`
+  becomes `eu:EE`. The session, its marks and waits, MQTT certificate, pending login,
+  challenge, listing and the devices' region tags follow the name. The session keeps the
+  install id it was made with (`install_id`), which its later logins send too. `openudid`,
+  the push identity and the login budget (per cluster) do not change.
+- A country whose stored session eufy accepted needs no login while that session is valid: a
+  changed order, a removed country and a country chosen again cost none. The session of a
+  country no longer named stays stored until it expires; its devices leave the list.
+- A device two countries list is cached once, under one of them. A stored list that is short of
+  devices does not put its country in use: the country is asked for its list first, on its
+  stored session. The cached devices of a country that left stay until every country in use
+  that is short of devices has answered a list, and so does a device no list names any more.
+- A login to a new country is sent only when it leaves the cluster's login budget one for each
+  country in use whose session has lapsed (not for a suspended, refused or removed one).
+  Without the `country` argument nothing changes: the login country in use stays, and the IP
+  country is not asked for.
+
+Until then the countries before the change stay in use, a removed one included. The library
+never logs in to a removed country by itself: its session serves while eufy accepts it. After
+that its lists are not asked, its devices stay as it listed them last (`not_asked`; `failed` in
+the list that found the session ended), a call for one of them raises `NoCachedSessionError`, and
+nothing it answers is an error of the account: no re-login, no code question, no
+session-replaced latch. Only a login that names its scope, a forced one that goes to the login
+country in use, or a try that names the country still reaches it.
+
+The login to a new country runs unattended: it asks for no e-mailed code and no captcha. One
+exception: while the login country in use is still asked for and has no usable session, a changed
+one's question is raised, as at a first login. With the one in use removed it is only reported,
+so every start goes on from the cached list; only a missing password (none stored, none given
+that eufy did not refuse before for the same countries) raises `AuthenticationError` then, as
+for any account. What stopped the login is kept in `cloud.refused` and reported
+(`CloudStatus.countries_waiting`):
+
+| eufy's answer | `refusal` | asked again by the library |
+|---|---|---|
+| the login refused (HTTP 401) | `login` | after the wait of a refused login: 6 h, 12 h, then 24 h |
+| the login refused with a body code | `login` | at a rescan, except the first one after the refusal by the same client; or after another change of the extra countries |
+| the e-mail or password refused (a credential body code) | `password` | no: not with a password this country named wrong, whatever changes; with another one once a country in use accepted it |
+| the login passed, its session refused | `session` | after the same wait; never when the login needed a code |
+| a code or captcha question | `verify_code`, `captcha` | no: a login with someone to answer it |
+| no cluster named | `no_cluster` | with the next lookup |
+| none (no network, a hold-off, a spent login budget) | none | as soon as a login may be sent |
+
+A password a waiting country refuses is not dropped from the cache: the countries in use log in
+with it, and it can be right. `cloud.refused_passwords` keeps a slow salted hash of it for that
+country, so that no login nobody asked for sends it there again. A session another client took
+over does not set the session-replaced latch when a waiting country met it.
+`async_reauthenticate(password, scope=<region>:<country>)` sends another password to the
+waiting country and puts it in use; refused there, only its hash is stored. Without a `scope` a
+reauthentication goes to the changed login country until eufy refused that one, then to the
+login country in use, so a password only the new country refuses can still be stored. With no
+password stored a removed login country in use that refuses it too passes the turn back to the
+new one. A country in use as an extra one can wait too, to become the login country: with its
+session lapsed and its login refused, its devices stay listed, and no call for one of them logs
+in again. A list fetched meanwhile names the waiting scope in `refused` or `not_asked`. A
+running client takes an added country with a later device list, and a changed login country
+with its next `async_login()`, since that changes the region of every station.
+
+**Trying countries.** `EufySecurity.async_try_countries()` does the same for countries that are
+not asked for yet, and puts none of them in use. A country in use is asked for its list on its
+own session, any other one in its scope `<region>:<country>`, on the stored session or that of
+one login. The result compares every country's whole list, by serial, with the cached list and
+the last discovery, so a device two countries list is neither added nor removed; a list that
+fails raises.
+
+- *Without a login* (`login=False`): a country with no usable session raises before any list is
+  asked for, and a session eufy answers as ended raises too and stays stored, for the next
+  ordinary call to renew (a removed country's is dropped, as by any call).
+- *Stored:* the session of each country eufy served, the install id and home region of each one
+  tried, and an open question (`cloud.pending_logins`, `cloud.challenges`). A refused country's
+  session and refusal are put back as they were; only a country in use keeps the refused
+  session, or the end of its session and the wait after a login refused with HTTP 401, as
+  after any call. No list, scope name or login country is written, so a later start is the
+  same, but for the logins saved, the recorded refusal of a country, which is gone once a try
+  of it passes, and that wait: a start then logs in to the country in use, as after a device
+  list that met the refusal.
+- *Budget:* before the first login, each cluster needs one login for each tried country without
+  a usable session, one for the answer to a question and one for each lapsed country in use that
+  is neither tried nor removed (at most the whole budget), and no hold-off; else
+  `LoginLimitedError`. Each
+  further country is checked again before its login. An answer is always sent while the budget
+  has a login.
+- *Beside other calls:* two tries run one after the other. While one runs, no waiting country
+  is put in use, so no scope changes its name; the next call does it. Closing the client
+  cancels a try.
 
 ## Login challenges
 
@@ -310,8 +415,9 @@ the next answer. A second re-key answer raises `KeyExchangeRefusedError`.
 challenge. The library keeps the scope of every unanswered challenge in the cache
 (`cloud.challenges`, with the `login_id` its answer carried, if any; no code, no captcha
 answer) and sends an answer to the scope whose `login_id` it carries, else to the only
-one pending, else to the home region; that scope's successful login clears it. Two-step verification therefore costs
-two logins per scope, which count in its cluster's login budget.
+one pending, else to the home region; a call that names a `scope` sends its answer there.
+That scope's successful login clears it. Two-step verification therefore costs two logins
+per scope, which count in its cluster's login budget.
 
 ## Device list
 
@@ -331,7 +437,9 @@ scope and in this order **[declared: app]**:
 Each house's answer is merged as the app merges it: it replaces every entry of that
 house (`house_id`) and every entry of a serial it names. A scope is suspended only when
 the merged list is empty, i.e. when every list is. Each fetch costs two requests plus
-one per house per scope.
+one per house per scope. Of two fetches that overlap, each scope keeps the answer asked for
+last, in the cached list too; that is the library's rule (the app joins a request for the
+same house that is less than 10 s old **[declared: app]**).
 
 The device entries:
 
@@ -484,8 +592,9 @@ record is left out. Not yet seen live: no captured push has carried a face id.
 `EufyCloudApi.async_fetch_picture(url)` downloads such a picture (and a push's https
 `pic_url`): one GET with `app-name` and `model-type`; on eufy's own hosts
 (`*.eufylife.com`, `*.eufy.com`) also the session's `x-auth-token` and `gtoken`, as the
-app's image loader sends on every picture request; elsewhere no credential. https only,
-at most 8 MiB.
+app's image loader sends on every picture request; elsewhere no credential, also when
+eufy's host redirects there. The URL must be https; a redirect to plain http is followed
+without a credential. At most 8 MiB.
 
 ## Arming groups
 
@@ -654,6 +763,8 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 - **Success can carry no data.** `code 0` without `data` is a real answer (for
   example, `get_ciphers` under the wrong user id). Treat it as "nothing", not as a
   parse error.
+- A refusal's message can quote the request's token **[reported]**. The library masks
+  token-like text in it, in errors, in the debug log and in the wire dump.
 - An answer that is no JSON object is a `CommunicationError`; a non-numeric `code`, or `data`
   that does not decrypt to JSON of the expected shape, is a `ProtocolError`. A device-list
   success without a `devices` field is one too, and it leaves the cached list untouched.
@@ -665,11 +776,11 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | group | codes (`cloud/const.py: CloudCode`) | client action |
 |---|---|---|
 | success | 0 | read `data` if present |
-| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login; refused again: `SessionRejectedError` |
+| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session that is not accepted yet: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)). As the answer to a login: `LoginRefusedError`, the password kept |
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
 | re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
-| bad credentials | 22008, 26006, 26015, 26055, 26105, 26108 | stop and ask the user. Never log in again automatically: each failure counts toward the lock. On a verification-code answer: `LoginVerificationError`, the password kept (see Login challenges). |
+| bad credentials | 22008, 26006, 26015, 26055, 26105, 26108 | stop and ask the user. Never log in again automatically: each failure counts toward the lock. 26006, 26055 and 26108 name the password: the library remembers it (see [Caching and rate limits](#caching-and-rate-limits)); the others are about the account. On a verification-code answer: `LoginVerificationError`, the password kept (see Login challenges). |
 | challenge | 26050–26054, 26167, 100032, 100033 | see Login challenges |
 | throttled (requests) | 26145 `API_REQUEST_LIMIT`, 250999 `REQUEST_TOO_FAST` **[reported]**, HTTP 429 | hold off every call (1 h, or a longer `Retry-After`) |
 | throttled / locked (logins) | **100028 `MAX_LOGIN_LIMIT`** (hold off logins 2 h); 10019, 100056, 26053 (24 h) | hold off logins; a valid session keeps working |
@@ -738,7 +849,8 @@ per start.
 |---|---|---|
 | `openudid` | forever | a new value looks like a new device to the backend and orphans push registrations |
 | account password | until the cloud rejects it | a lost session (expiry, cache layout change) logs in again unattended |
-| `key_ident`, `shared_key`, `auth_token`, logged-in `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
+| each password the cloud named wrong, as a slow salted hash with the login countries and the `region` option asked for | until a login succeeds | a client given it again with the same ones, after a restart too, does not send it by itself; a login a person asks for does |
+| `key_ident`, `shared_key`, `auth_token`, the login answer's `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
 | per-station owner `admin_user_id` | until the sharing changes | every command needs it |
 | per-station `ecc_private_key` of the cipher the station names (`ciphers.<id>`), its RSA `private_key` when served (`rsa_ciphers.<id>`), that id (`cipher_id`), and a key override's key (`key_override`) | until the station is re-bound | several round trips behind a WAF, and may cost a login |
 | FCM credentials and token | install-scoped | Google identity of the install ([events.md](events.md)) |
@@ -746,16 +858,60 @@ per start.
 Rules the library follows: at most one automatic re-login per call, and only on a
 session-expired code (a login-free call raises `NoCachedSessionError` instead) — never
 on a re-key answer (a key exchange instead) and never after a kick-out (26084), which
-blocks automatic logins until a forced one; concurrent calls share one login; a cooldown
-(15 min) on forced cipher re-fetches and, separately, on the forced device-list re-read
+blocks automatic logins until a forced one; growing waits while eufy keeps
+refusing (*Refused logins and sessions*, below); concurrent calls share one login; a cooldown (15
+min) on forced cipher re-fetches and, separately, on the forced device-list re-read
 behind an owner-id refresh (inside it the cached owner id is used); no retries on
 throttle or credential codes; no cloud call on a timer except the device-list refresh
 (`cloud_state_refresh`, 1 h) while the client runs a station or keeps the state of a
-lock no station serves, and, for a lock without a held session that the list has offline,
-one confirming fetch after 60 s and one every 15 min for at most 6 h per outage (none while
-no usable session is held or a hold-off runs). The cipher fetch (security-realm key exchange plus
-`get_ciphers`) sits inside the same one-re-login retry as every other authenticated
-call. Every session change is saved to the store immediately.
+lock no station serves, and, for a lock without a held session that the list has
+offline, one confirming fetch after 60 s and one every 15 min for at most 6 h per
+outage (none while no usable session is held or a hold-off runs). The cipher fetch
+(security-realm key exchange plus `get_ciphers`) sits inside the same one-re-login
+retry as every other authenticated call. Every session change is saved to the store
+immediately, but for the call that makes a new session an accepted one: when it saves
+nothing itself, a save of its own follows within 5 s, and the call does not wait for it.
+
+**Refused logins and sessions.** The eufy app never logs in by itself: after a refused
+session it returns to its login screen. The library's own logins, and these limits on
+them, are its own rule.
+
+- A session is **accepted** by the first call the cloud serves on it. One whose login
+  needed an e-mailed code is accepted only by a whole device list: the account-wide list,
+  the house list and each house's own list, all served on that session. Any other call
+  (the house list alone, invitations, the profile, the push token, the MQTT certificate,
+  thing descriptions) does not show that the cloud serves the device list on it, and
+  renewing a session it refuses has another code e-mailed each time. This is the library's
+  own caution: whether eufy ever serves one and refuses the other is not known.
+- A session refused before it is accepted is kept and tried by every later call, which
+  raises `SessionRejectedError`: another login would get the same answer.
+- A login that is itself answered as an expired session raises `LoginRefusedError`; there
+  is no session.
+- After either, the library's next own login in that login scope comes no sooner than 6 h
+  after the last (`UNTRIED_SESSION_SECONDS`), and each one refused in turn doubles the
+  wait: 12 h, then 24 h (`UNTRIED_SESSION_MAX_SECONDS`) for as long as it lasts, across
+  restarts. `next_login_in` on both errors is what is left. An accepted session and
+  every login the caller asks for with `async_login(force=True)`, a challenge answer or
+  `async_reauthenticate` start it over. Those and a plain `async_login()` without a cached
+  session are sent whatever the wait; a plain one that is refused doubles the wait too.
+- A session not accepted yet whose login needed an e-mailed code is not replaced by a
+  login of the library's own, however long ago that login was: `next_login_in` is None.
+  Once a device list was served on it, or the token has run out, the ordinary renewal
+  applies. A client that lives on its cached list and never fetches one therefore gets
+  `SessionRejectedError` when such a session ends early, not a new login; the hourly
+  refresh of a client that runs a station and `async_probe_cloud_session` fetch one.
+- Both errors name the login scope as `scope`. `async_login(force=True, scope=…)` and
+  `async_reauthenticate(…, scope=…)` log in to that scope alone and leave the sessions of
+  the others as they are; the login counts in its cluster's budget, and its challenge is
+  answered with the same `scope`. Without `force` or an answer, `async_login(scope=…)`
+  logs in only when that scope has no usable session. A name that is no login scope of the
+  account (a removed extra country) raises `NoCachedSessionError` with no login sent, and
+  a scope in `cloud.refused` its recorded `CloudApiError`. A forced login after a kick-out
+  takes the account back for every scope.
+- `async_refused_sessions()` asks the device list on the sessions in use that are not
+  accepted yet and returns a `SessionRejectedError` for each the cloud refuses, without a
+  login and without storing the lists. It leaves out suspended extra scopes and sessions
+  whose token has run out; an unreachable cloud, a throttle and a takeover raise.
 
 **Stale cipher keys.** A P2P handshake whose session key does not unwrap asks for the
 station's cipher again. The cipher cooldown is per station, so one base's refresh

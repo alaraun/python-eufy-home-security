@@ -862,11 +862,13 @@ async def test_only_a_refusal_without_a_100_makes_the_next_start_discover(
     script: str,
     discovers: bool,
 ) -> None:
-    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
     fake.call_reply = script
     session = make_session()
-    with pytest.raises((CallRefusedError, DeviceTimeoutError)):
-        await session.start()
+    with monkeypatch.context() as patch:
+        if script == "trying":  # the one the timeout ends
+            patch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+        with pytest.raises((CallRefusedError, DeviceTimeoutError)):
+            await session.start()
     fake.received.clear()
     fake.call_reply = "answer"
     await session.start()
@@ -1486,6 +1488,7 @@ async def test_a_first_start_against_a_dead_server_gives_up_at_its_bound(
     assert ends(session) == [([], "timed_out")]
     assert session.stats().last_error == "DeviceTimeoutError"
     fake.drop_logins = 0
+    monkeypatch.setattr(session_mod, "START_TIMEOUT", 5.0)
     await session.start()  # nothing of the given-up start is left in the way
     assert session.connected
 
@@ -1991,39 +1994,6 @@ async def test_close_during_a_reconnect_wait_stops_it(
     assert len(fake.of_type(MessageType.CALL)) == calls
 
 
-async def test_a_cancel_during_finish_reads_an_inner_task_s_own_error() -> None:
-    """A cancel delivered while waiting for a task that then fails leaves no unread error."""
-    loop = asyncio.get_running_loop()
-    seen: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
-    try:
-        release = asyncio.Event()
-
-        async def fails_on_its_way_out() -> None:
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                await release.wait()
-                raise RuntimeError("cleanup failed") from None
-
-        inner = asyncio.create_task(fails_on_its_way_out())
-        await asyncio.sleep(0)
-        inner.cancel()
-        outer = asyncio.create_task(session_mod._finish(inner))
-        await asyncio.sleep(0)
-        outer.cancel()
-        await asyncio.sleep(0)
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await outer
-        del inner
-        gc.collect()
-        await asyncio.sleep(0)
-    finally:
-        loop.set_exception_handler(None)
-    assert seen == []
-
-
 async def test_on_connection_reports_each_connection_and_loss(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2191,7 +2161,8 @@ async def test_stats_say_how_an_unanswered_attempt_ended(  # noqa: PLR0917
     codes: list[int],
     end: AttemptEnd,
 ) -> None:
-    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+    if end in (AttemptEnd.STATION_SILENT, AttemptEnd.NO_ANSWER):  # those the timeout ends
+        monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
     fake.call_reply = script
     session = make_session()
     with pytest.raises((CallRefusedError, DeviceTimeoutError)):
@@ -3578,11 +3549,17 @@ async def test_a_silent_station_gets_a_new_call_and_no_new_login(
     fake.ignore_calls = 1
     session = make_session()
     await session.start()
+
+    def every_copy_answered() -> bool:
+        now = session.stats()
+        return now.answer_codes.get("100") == now.last_attempts[0].copies + 2
+
+    await until(every_copy_answered)
     stats = session.stats()
     [attempt] = stats.last_attempts
     assert (attempt.calls, attempt.end) == (2, AttemptEnd.UP)
     assert attempt.copies >= 3
-    assert [code for code, _ in attempt.answers] == [100, 200]  # the newest CALL's
+    assert [code for code, _ in attempt.answers[:2]] == [100, 200]  # the newest CALL's
     assert stats.answer_codes["100"] == attempt.copies + 2  # every CALL's
     assert stats.last_steps[2:5] == ("call", "call", "answer")
     first, second = fake.placed_calls()

@@ -95,7 +95,18 @@ async def async_setup_entry(hass, entry):
 `async_close` is bounded: the push listener drops its MCS socket instead of waiting for
 the TLS close the server never answers, and waits at most `push.const.STOP_TIMEOUT`
 (2 s) for its tasks; the P2P sessions close without a round trip. A reload or options
-change from the UI therefore does not outlive the HTTP request that started it.
+change from the UI therefore does not outlive the HTTP request that started it. A station
+or live view reached over WebRTC through a relay can take longer: its close waits up to
+64 s for a TURN server that does not answer, twice on a station that holds both a data
+call and a live call. The stations close one after another.
+
+`async_close` always runs to its end, a cancel of its caller included: an
+`asyncio.timeout` around it raises `TimeoutError` once every station, the push listener,
+the subscriptions and the cache are closed or saved, not at the limit. So do
+`Station.async_close` and `StationSession.async_close`. A part that fails to stop stops
+nothing else: the client logs it, a station closed on its own raises it at the end. All
+three can be awaited in a callable the library awaits, such as `password`, also through
+`hass.async_create_task`, but not in an `asyncio.TaskGroup` there: such a close never ends.
 
 The config flow is the only place that passes a password. A successful login caches
 it together with the session, so the entry itself stores just the e-mail:
@@ -114,7 +125,8 @@ async def async_step_user(self, user_input):
         timezone=self.hass.config.time_zone,
     )
     try:
-        await eufy.async_login()  # caches the session and the password
+        # force: a typed password is sent even when eufy refused it before
+        await eufy.async_login(force=True)  # caches the session and the password
     finally:
         await eufy.async_close()
     return self.async_create_entry(title=email, data={CONF_EMAIL: email})
@@ -128,11 +140,13 @@ is not a two-letter ISO 3166 code; HA's `hass.config.country` always is one (or 
 `country` and `timezone` make the logins look like the eufy app's: the login sends the
 country as `ab`, only the home cluster of that country (eufy's own lookup) logs in, and
 every request carries the country and the zone as headers. Without `country` the
-library uses the country eufy places the HA host's IP address in; when neither is known
-it logs in with `ab` = the region. A cached session made with another `ab` (a session
-cached without an `ab`, or one made before the HA country changed) logs in again once per
-region, inside the login budget; when that login is refused, the old session stays in
-use and is not asked again for the same country. See
+library keeps the login country in use; an account without a device list yet uses the
+country eufy places the HA host's IP address in, and when neither is known it logs in with
+`ab` = the region. A country that changes (HA's own included) is tried
+beside the one in use, see [§ Changed countries](#changed-countries). A session cached
+without an `ab` logs in again once per region, inside the login budget; when that login is
+refused, or meets a code or captcha question, the old session stays in use and the library
+does not ask again for the same country. See
 [cloud.md § Login country](../protocol/cloud.md#login-country). Every login, a code
 answer included, first sends eufy's account check, which can ask for the password's
 SHA-256 instead of the password; its refusals raise the same errors as a login's
@@ -145,8 +159,11 @@ only with `BB`, as the
 eufy app does. HA's country and the host's IP are guesses. Offer a country list in the
 config flow and the options (default: HA's country), pass it as
 `country=[first, *extra]`, and rescan after it changes
-(`async_discover(rescan_regions=True)`): each extra country costs one login on its home
-region, and its devices come back with `CloudDevice.region` `<region>:<country>`.
+(`async_discover(rescan_regions=True)`): each new country costs one login on its home
+region, a changed order or a country chosen again none while eufy still accepts its stored
+session, and its devices come back with
+`CloudDevice.region` `<region>:<country>`. An options dialog can try the choice first, see
+[§ Trying countries in the options dialog](#trying-countries-in-the-options-dialog).
 When the list comes back empty, tell the user to check the country the eufy app logs
 in with.
 
@@ -164,16 +181,18 @@ provides where it lives.
 |---|---|---|
 | `openudid` | this install's eufy device identity, minted once | never; kept, with `cloud.install_ids`, when the account changes |
 | `password` | the account password of the last successful login | on every successful login; dropped as soon as the cloud rejects it |
-| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, user id, expiry, the `ab` the login sent and the one it asked for (`ab_wanted`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
+| `refused_passwords` | a random salt and a slow hash (PBKDF2) of each password eufy refused, so that the library does not send it again by itself; never the password | when eufy refuses the password at a login to a country in use; counts for the same list of login countries and the same `region`; removed by the next successful login |
+| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`) and how long that wait is (`login_wait`), whether the login needed an e-mailed code (`code_login`), all three gone once the session is accepted (by any call, after a code by a whole device list), the `ab` the login sent and the one it asked for (`ab_wanted`; with `ab_open` when eufy did not refuse that one with a plain body code, so that a later login sends it), the install id it was made with once its scope was renamed (`install_id`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
 | `cloud.country` | the login country (`code`, `source` `option` or `ip`, `home_region`) | on the first login of a process when the country or its home region changed |
-| `cloud.extra_countries` | each extra country's home region | when a login or a device list first needs an extra country not looked up |
+| `cloud.extra_countries` | the home region of each extra country, and of each changed login country | when a login or a device list first needs a country not looked up |
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
-| `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
+| `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then); also each changed country not in use yet, with its `reason` and, when the library asks again by itself, from when on (`until`) | on that refusal; cleared by a rescan (a changed country's only when it can help), a later login there, or a change of the countries |
+| `cloud.refused_passwords` | per scope of a country not in use, a random salt and a slow hash (PBKDF2) of each password eufy named wrong there; never the password | when eufy refuses the password at a login there, one of `async_try_countries` left out; cleared by the next successful login there |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
 | `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
-| `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, the key override a user agreed to (`key_override`: the two cipher ids, the key and the owner's account id; see [§ A key filed under another cipher](#a-key-filed-under-another-cipher)), a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
+| `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, the key override a user agreed to (`key_override`: the two cipher ids, the key and the owner's account id; see [§ A key filed under another cipher](#a-key-filed-under-another-cipher)), a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked), whether a session of it ever had a key of its own (`had_own_key: true`, never the key) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `had_own_key` once, at the first such session, then kept, also when the station gets another owner; `presets` on each preset read that differs |
 | `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, and a lock that is its own station reached on demand, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`; for the latter only one that is not the list's own copy), dropped once the lock is paired to a station of the client or another account serves it, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
@@ -187,7 +206,7 @@ The layout version is exported as `CACHE_LAYOUT_VERSION`. A deploy script can co
 before and after an upgrade and warn while the account is throttled or kicked out.
 
 A library update that changes the document's layout (its `version`) keeps the install
-identity, the password, the throttle state and the `replaced` latch, and drops the rest. The next cloud call logs in
+identity, the passwords, the throttle state and the `replaced` latch, and drops the rest. The next cloud call logs in
 again with the cached password and fetches the device list and keys again. That is one
 login cycle, within the hold-off and the login budget, and nobody is asked for anything.
 Version 1 (one session, before regions) is migrated instead: its session and devices
@@ -201,8 +220,9 @@ station's ECC key is enough to control that station from the LAN. So:
 
 - create the HA `Store` with `private=True` and `atomic_writes=True` (HA's default is a
   plain overwrite: a crash mid-write would lose the session and `openudid`);
-- never put the document in diagnostics or logs unredacted: drop `password`, `cloud`,
-  `push`, `openudid` and every `ciphers`, `rsa_ciphers` and `key_override` entry;
+- never put the document in diagnostics or logs unredacted: drop `password`,
+  `refused_passwords`, `cloud`, `push`, `openudid` and every `ciphers`, `rsa_ciphers` and
+  `key_override` entry;
 - do not expose it as an entity attribute.
 
 ### Where it lives
@@ -223,6 +243,22 @@ normalised e-mail as the entry's `unique_id` as well, so one account cannot be a
 A `EufySecurity` loads the document once and later writes the whole document back. Two
 live instances on the same store therefore overwrite each other's changes: a lost
 session means another login, and a lost hold-off means calling a throttled cloud again.
+
+Once `async_close()` returned, that instance writes nothing more, so a reload may build a
+new one on the store, and a removal may empty it, whatever call of the old one still runs.
+Such a call raises `StorageError` where it would save:
+
+- A login that was already sent is not kept, also when eufy accepts it. It is counted in
+  the login budget. It can end the stored session: on its next cloud call the new instance
+  then logs in once more by itself, or raises `SessionReplacedError` when eufy calls the
+  session taken over.
+- A login not yet counted in the login budget is not sent. It is counted before eufy's
+  account check, so one closed during that check is still sent.
+- A refused password or a hold-off that eufy answers after the close is not kept either: the
+  next instance may send that password once more.
+
+A public call begun after the close (`async_login`, `async_discover`, ...) uses the closed
+instance on, and it saves again. Begin none once the store has another user.
 
 - **Config flow, adding the account:** nothing else is running. Build an instance, log
   in, `await eufy.async_close()` (which saves), then create the entry.
@@ -292,13 +328,14 @@ async def async_remove_entry(hass, entry):
     await async_forget_account(cache_store(hass, entry.data[CONF_EMAIL]))
 ```
 
-It removes the password, the session, the station keys and owner ids, the device list,
+It removes the passwords, the session, the station keys and owner ids, the device list,
 the push registration and the refresh stamps, and the kick-out latch (re-adding the
 account is the user's decision). It keeps `throttle`, so removing and re-adding the
 integration cannot walk a throttled account back into the cloud, and the install identity,
 `openudid` and `cloud.install_ids` (`keep_install_identity=False` drops them too). Throttle stamps expire by themselves. It
 never contacts the cloud. No live instance may be open on the store, which holds in
-`async_remove_entry`.
+`async_remove_entry`: a closed one writes nothing back, even when a sign-in it began is
+answered later ([§ One live instance per store](#one-live-instance-per-store)).
 
 ### Refreshing on purpose
 
@@ -310,13 +347,18 @@ the integration is the device list:
 - Refresh it deliberately: a daily `async_discover(refresh=True)`, or a "refresh
   devices" service. Never on every start.
 - A refresh that cannot reach the cloud, or runs into a hold-off, returns the cached list,
-  without the devices of a login scope no longer in use (a removed extra country).
+  without the devices of a login scope no longer in use (a removed extra country). They stay
+  while a scope in use that has fewer devices cached than it listed has not answered a list (as
+  long as eufy refuses its login, too): a device two countries list is cached under one of
+  them, which can be the removed one.
 - `eufy.device_list_source` says how the last list was obtained: `"fetched"` (every scope
-  in use answered now: a whole, fresh list), `"cache"` (the cached list, covering every
-  scope in use), `"fallback"` (the cached list after a refresh the cloud did not answer)
-  or `"unsent"` (every scope suspended, nothing asked). Every one of them holds only
-  devices of the scopes in use, so a removed country's devices are gone from each; a
-  cleanup that must also see devices eufy stopped listing waits for `"fetched"`.
+  asked answered now; `eufy.device_list_scopes`, below, names the others), `"cache"` (the
+  cached list, covering every scope in use), `"fallback"` (the cached list after a refresh
+  the cloud did not answer) or `"unsent"` (nothing asked: every scope is suspended, or is a
+  removed country's without a session). Every one
+  of them holds only devices of the scopes in use, so a removed country's devices are gone
+  from each (but for the exception above); a cleanup that must also see devices eufy
+  stopped listing waits for `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
@@ -350,9 +392,29 @@ the integration is the device list:
   after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
+- Every list the cloud answered emits `DeviceListFetched(left_out)`, changed or not: from a
+  discovery, the cloud-state refresh and the session probe, never for a cached list. It comes
+  when `eufy.listed_devices` holds the new list and before the `DevicesChanged` and
+  `StationsChanged` of the same list. Use it to read what only a fetched record carries
+  (`CloudDevice.mac_address`; the cached list has none) instead of looking on a timer.
+  `left_out` names the login scopes the list has no new answer of; their devices are the
+  ones listed last. Two overlapping calls can tell the same list twice.
+- `async_refresh_cloud_state(login=False)` costs no login on any path, for a refresh nobody
+  asked for (a page that opens): no country lookup, no login for a scope without a usable
+  session, no renewal of a session eufy no longer accepts. Such a scope is left out and keeps
+  the devices it listed last, so none of them looks deleted. `eufy.device_list_scopes` (a
+  `DeviceListScopes`) says what the last fetched list covers, each login scope in one field, as
+  `async_read_pending_invites()` does: `answered`, `failed` (its session is no longer
+  accepted), `not_asked` (no usable session, or a changed country not tried yet), `refused` and
+  `suspended`; `complete` is false
+  when a scope failed or was not asked. When that leaves no scope the call raises
+  `NoCachedSessionError` (a `CloudProblem` too, as every cloud failure): no reauth, the next
+  call that may log in restores the session. Like every refresh it falls back to the cached
+  list when the cloud cannot be reached.
 - `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
-  the hourly refresh); the integration needs no lock. The list obtained last stands: a call
-  that finds a newer one taken before it applied its own applies the newer one.
+  the hourly refresh); the integration needs no lock. The answer asked for last stands, for
+  each login scope, however late an earlier request is answered, and a call that finds a newer
+  list taken before it applied its own applies the newer one.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh
@@ -375,6 +437,19 @@ device, the *login scope* that listed it: the region (`eu`) for the login countr
   asks, so a login challenge surfaces there; its `LoginChallengeError.region` names the
   scope, and the answer (`async_login(verify_code=…)`) goes back to it, on
   this instance or a new one on the same store.
+- When eufy refuses the session of one scope, `SessionRejectedError.scope` names it. Sign in to
+  that one alone with `async_login(force=True, scope=err.scope)`, or
+  `async_reauthenticate(password, scope=err.scope)`; without `scope` both go to the login
+  country, which leaves the refused scope as it is. Keep the name for the whole dialog and pass
+  it with the code or captcha answer and to `async_new_captcha`, also from a new instance:
+  `async_login(verify_code=…, scope=…)` signs in to no other scope. The sessions of the other
+  scopes stay in use, and the login counts in the cluster's budget (two with a code). Fetch the
+  device list afterwards (`async_probe_cloud_session()` or `async_discover(refresh=True)`): it
+  shows whether eufy accepts the new session. `NoCachedSessionError` means that the account has
+  no such scope any more (the country was removed): nothing was signed in to, so drop the
+  repair. A plain `CloudApiError`: eufy refused that country's login; an extra country
+  without an accepted session is then skipped until a rescan (`login_refused`; a changed
+  country's refusal is in `countries_waiting`).
 - While no country is known (no `country`, and eufy names no IP country), both regions
   log in with the region as `ab`.
 - A scope's device list is its account-wide list merged with each of its houses' own
@@ -395,12 +470,109 @@ device, the *login scope* that listed it: the region (`eu`) for the login countr
 - `EufySecurity(region="eu" | "us")` pins the login country's scope to that region and
   leaves out extra countries homed on the other one.
 
+#### Changed countries
+
+Build the client with the new `country` list and start it as always: `async_login()`, then
+`async_discover(rescan_regions=True)`. The library reuses every stored session and logs in only
+to a country it holds none for. When eufy does not serve a new country, neither call raises for
+it: the countries before the change stay in use with their sessions, device list and devices,
+and `(await eufy.async_cloud_status()).countries_waiting` names each new country eufy has not
+served, by its code, as a `CountryStatus`:
+
+| field | meaning |
+|---|---|
+| `scope` | what `async_login(force=True, scope=…)` and `async_reauthenticate(password, scope=…)` log in to it with; None while eufy has named no cluster for it |
+| `refusal` | a `CountryRefusal`: `login` (eufy refuses the login), `password` (eufy refuses the account's e-mail or password for this country; the stored password is kept and can be right), `session` (the login passed, its session is refused), `verify_code` or `captcha` (a question nobody answered; nothing was e-mailed), `no_cluster` (eufy does not know the country); None: not tried yet (no network, a hold-off, a spent login budget) |
+| `next_login_in` | seconds until the library may try again by itself, None when it does not |
+
+Read it after each setup and each `DeviceListFetched`, and show one notice per account while it
+is not empty: name the country, say that the countries before it stay in use, and give the
+reason. For `verify_code` and `captcha` offer a sign-in with that `scope` and ask for the code
+there. For `password` say that eufy refused the password for this country, not that the
+password is wrong, and offer `async_reauthenticate(password, scope=…)`: a right one puts the
+country in use, a refused one leaves everything as it is. The library sends no password there
+again by itself that this country named wrong, whatever changes in the list of countries; after
+a login elsewhere with another password it tries that one there once. For the others offer the
+country choice, and say when the library tries again. Sign in on the entry's own client, or
+unload the entry first: a loaded client writes its own copy of the store when it closes, and
+the session of a second client beside it is lost, the code used. Reload the entry after a
+sign-in: a changed login country gives every station another `CloudDevice.region`. Remove the
+notice when the mapping is empty. Going back to the countries before costs no login while eufy
+still accepts their sessions.
+
+An extra country already in use can be in the mapping too, when the change needs its session
+renewed (it becomes the login country, say): its devices stay listed as they were listed last.
+
+The device list holds the devices of the countries in use, all of them, so a cleanup by it
+deletes nothing of theirs; `eufy.device_list_scopes.left_out` names the waiting ones. Once the
+new countries are in use, the devices of a country no longer named leave the list. The one case
+that raises: with no usable session of the login country in use, a changed one that asks for a
+code raises its `LoginChallengeError`, as a first login does, when the one in use stays in the
+list. A session of a country in use that eufy refuses raises as without a change.
+
+A removed country is never signed in to by the library itself (a try or a sign-in someone asks for
+can): while a new one waits, its session serves until it ends. Then its devices stay listed as they
+were listed last and work locally, but get nothing new from the cloud (device state, snapshots,
+keys), until the new country is in use or the old one is chosen again.
+`regions[<its scope>].in_use` False tells it (`session_state` can still be `usable`): say so in
+the notice then, instead of that everything works as before.
+
+With the login country removed, the account always starts from the cached list, whatever eufy
+answers the new one. The one error left is `AuthenticationError` when no password is stored and
+the removed country's session ended: start the reauth, as for any account. Without a `scope` it
+tries the new country first. When eufy refuses that one, the same password entered once more goes
+to the country in use, is stored, and the entry starts. That country can ask for its code then.
+When it refuses the login too, the next password goes to the new country again.
+
+#### Trying countries in the options dialog
+
+`await eufy.async_try_countries(countries)` on the loaded entry's client says what a country
+choice would do before it is saved. It signs in to what the choice needs beside the countries
+in use and lists the devices; the countries, sessions, device list and events of the entry stay
+as they are, whatever comes out. The recipe:
+
+1. **Try.** On submit call it with the chosen list. Show a progress step: it sends several
+   requests.
+2. **Ask.** `LoginChallengeError`: show the code or captcha field (`err.kind`,
+   `err.captcha_image`), then call again with the *same* countries and
+   `verify_code=…` or `captcha_id=…, captcha_answer=…`. `async_new_captcha()` fetches another
+   picture. A second country can ask in turn. Closed and opened again within 15 minutes, the
+   dialog gets the same question without another e-mail (`err.code_requested` is False: say that
+   the code is the one already sent). `LoginVerificationError`: eufy refused the answer. A call
+   without one asks anew, but only with two logins free: after one question and one refused
+   answer it raises `LoginLimitedError`.
+3. **Show what goes.** The `CountryTrial` holds `countries` (the codes to save), `added` and
+   `removed` (`CloudDevice`s). When `removed` is not empty, name those devices and ask before
+   saving: the cleanup deletes them.
+4. **Save** `countries` as the option and **reload**. The new sessions are stored, so the reload
+   signs in to none of these countries again. Discover with `rescan_regions=True` once, as after
+   every change.
+
+Not saving needs no cleanup: the stored sessions are not used and expire.
+
+A choice that only removes or reorders countries can be tried with `login=False`: nothing signs
+in, no answer is sent and no question is raised. When a country would need a login (no usable
+session is stored, or eufy ended it), `NoCachedSessionError` is raised and the session is left as
+it is (a removed country's is dropped, as by any call): save without naming the devices, the
+reload then signs in once.
+
+| raised | meaning | the dialog says |
+|---|---|---|
+| `CountryRefusedError` | eufy does not serve `err.country`; `err.reason` is a `CountryRefusal`: `login`, `password` (the account's e-mail or password refused there; the stored password is kept), `session` (refused, or taken over by another client) or `no_cluster`. The first refused country is named; no session of it is stored, the countries that passed before it keep their session | the country and the reason; choose another one. For `password` do not blame the country alone: with a changed eufy password sign in again first (`async_reauthenticate(password)`), then try again |
+| `LoginLimitedError` | fewer logins are left than the choice can need (one per country without a session, and one for the answer to a code), or a hold-off runs. Raised before the first login, and again before that of a further country that no longer fits | try again in `err.retry_after`; countries that passed need no login then |
+| `SessionReplacedError` | another client took the account's session over, before or during the try | the entry's own repair |
+| `NoCachedSessionError` | no device list yet, or the entry was unloaded meanwhile; with `login=False` also a country that needs a login | try again once the entry is loaded; with `login=False` save without the list of devices |
+| `AuthenticationError` itself | no password is stored, or eufy refused the given one before for the same login countries | the reauth flow |
+| another `CloudError` | no answer, or a list that broke off: nothing is known, so nothing is returned | try again |
+| `ValueError` | not a two-letter country code | - |
+
 For the integration:
 
 | what | where | use |
 |---|---|---|
 | a device's region | `CloudDevice.region` (`station.device.region`, each sub-device's `CloudDevice`) | a diagnostic attribute; never part of an entity id |
-| per-region state | `(await eufy.async_cloud_status()).regions[<region>]`: `devices` (None = never listed), `suspended`, `in_use`, `login_refused` (an extra country the cloud refused to log in: skipped until a rescan), `logins_in_window` (its cluster's logins in the budget window; the account-wide `CloudStatus.logins_in_window` is the fullest cluster's), `next_login_allowed_in` (0.0 when this scope may log in now), `session_state` (`SessionState`: `usable`; `none` never stored; `expired` past its expiry; `ended` the cloud answered it expired early, e.g. after another login under the same install id; `replaced` another client took it over), `listed_age`, `session_expires_in`, `country_code` | diagnostics; a repair issue when every region is suspended ("the account lists no devices in any eufy region") with a *rescan* fix |
+| per-region state | `(await eufy.async_cloud_status()).regions[<region>]`: `devices` (None = never listed), `suspended`, `in_use`, `login_refused` (an extra country the cloud refused to log in: skipped until a rescan), `logins_in_window` (its cluster's logins in the budget window; the account-wide `CloudStatus.logins_in_window` is the fullest cluster's), `next_login_allowed_in` (0.0 when this scope may log in now), `session_state` (`SessionState`: `usable`, for a session the client is using also past its expiry, until eufy refuses it; `none` never stored; `expired` past its expiry; `ended` the cloud answered it expired early, e.g. after another login under the same install id; `replaced` another client took it over), `listed_age`, `session_expires_in`, `country_code` | diagnostics; a repair issue when every region is suspended ("the account lists no devices in any eufy region") with a *rescan* fix |
+| countries not in use | `(await eufy.async_cloud_status()).countries_waiting` | a notice per account, see [§ Changed countries](#changed-countries) |
 | rescan | `async_discover(rescan_regions=True)` | only on the user's request: the "refresh device list" button and the repair's fix. Timers and automatic refreshes pass `refresh=True` alone, so a suspended region is never retried by itself |
 | scan on every refresh | `EufySecurity(scan_regions=...)` | an options-flow switch, off by default |
 
@@ -553,7 +725,7 @@ and opens no session:
 | `reachable_via` | `ConnectPath.LAN` (`"lan"`) if the station answered LAN discovery, `ConnectPath.RENDEZVOUS` (`"rendezvous"`) if a punch through its rendezvous servers reached it (another subnet behind a stateful gateway, or another site; see the network section), None if neither did |
 | `reach` | `Reach.LOCAL` when `reachable_via` is set, else `Reach.REMOTE`. A station reached through its servers gets the same full session as one on the LAN |
 | `rendezvous` | the rendezvous probe's outcome: True (reached, or a built station whose last link came through the servers: its last link of this run, or before the first the path stored from an earlier run), False (no punch within the probe's time), None (not tried or not finished: it answered the LAN probe, it is reached on demand, it lists no servers, its DSK could not be fetched, it is built and its last link did not come through the servers, or its probe was still running when the probe budget ended) |
-| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera, doorbell or lock whose bundled settings declare it a battery device); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
+| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera, doorbell or lock whose bundled settings declare it a battery device, or a camera or doorbell without bundled settings that shows other signs of one); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
 | `sub_devices` | the cameras and sensors paired to it; they are included with it |
 | `supported` | whether the device catalog knows the model |
 | `enabled_by_default` | local **and** supported |
@@ -602,7 +774,8 @@ With `rtc=True`, `local` also stands for a station the eufy app reaches only ove
 link instead, with live view, live image and live snapshot over a live call and without
 recordings; that link needs eufy's signaling server and [may run over eufy's
 relay](../protocol/rtc-signaling.md#direct-or-relayed). Label it "over WebRTC through eufy's
-servers (experimental)", not "local control". One that did not answer the LAN probe reads
+servers", not "local control", and add "(experimental)" for any but a T9000. One that did
+not answer the LAN probe reads
 `remote`, although it may still be served as `local`: offer that choice for it, unselected.
 
 **Config flow step "stations"** (after the login step):
@@ -839,7 +1012,11 @@ A `DataUpdateCoordinator[StationState]` per station:
   held session keeps a battery device awake, so the library holds none for it: the
   prefixes the eufy app does not reconnect (`ON_DEMAND_PREFIXES`, a T8170 among them)
   and every camera, doorbell or lock whose bundled settings declare it a battery device
-  (`device_is_battery_device` with the default True: a T81A0, a T85M0 lock).
+  (`device_is_battery_device` with the default True: a T81A0, a T85M0 lock). A camera or
+  doorbell without bundled settings counts too when the eufy app files it under battery
+  cameras or the cloud lists both a battery level and a charging source for it, so two
+  units of such a model can differ. The decision is taken when the station is built: a unit
+  whose entry gets the two values later follows it from the next start.
   Gate polling on `station.connects_on_demand`, the decision taken, not on
   `has_battery()`, which is also True for models the rule leaves held (a T8203 doorbell,
   a cloud-listed model):
@@ -1022,14 +1199,58 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
 - The station sends **no** arming push (msg_type 9) over P2P [verified]; the
   library's P2P arming-push path is dormant.
 
-**Which events to trust.** Anyone on the LAN can derive a station's static key, so a
-frame under it (ECB), or in clear, is forgeable. The library takes guard-mode reports,
-parameter dumps and alarm frames under any encryption, as the eufy app does, so
-`GuardModeChanged`, `AlarmChanged`, `ParamChanged` and `StationState` (and an arm's or
-siren's confirmation) can come from such a frame; `stats().state_authenticated` says
-whether the station's state has come under a key only the session holds (see
-`docs/protocol/session-crypto.md`). `SecurityEvent` delivers every camera push and says
-where it came from:
+**Which events to trust.** Anyone on the LAN can derive a station's static key, so a frame
+under it (ECB), or in clear, is forgeable. The library takes guard-mode reports, parameter
+dumps and notifies, alarm, alarm-delay and siren frames and a lock's status reports under
+any encryption, as the eufy app does; also a camera's zoom reports and the answers to its
+own preset and storage reads. So `GuardModeChanged`, `AlarmChanged`, `AlarmDelayChanged`,
+`DeviceAlarmChanged`, `LockStateChanged`, `GarageDoorChanged`, `ZoomChanged`,
+`PresetsChanged`, `StorageChanged` and `ParamChanged` can come from such a frame, and with
+them all that is built from the station's parameters: `StationStateChanged`,
+`StationConfigChanged`, `MotionActivity`, `DetectedEventsCounted` and
+`RecordedEventsCounted`. `DeviceOnlineChanged` with `source` `PUSH` can come from a local
+push that is not authenticated. So can the confirmation of an arm, a siren, a lock command
+or a door command. A `LockStateChanged` or `GarageDoorChanged` with `source` `CLOUD` is the
+device list's (TLS); a lock's `PUSH` and `LOCK` can be either (a push from the cloud or the station, a report over MQTT or the
+station), and `COMMAND` is this client's own command. `stats().state_authenticated` says
+whether any of the station's state has come under a key only the session holds (see
+`docs/protocol/session-crypto.md`), not whether a given change did.
+
+**The change's own flag.** `AlarmChanged`, `AlarmDelayChanged` and `GuardModeChanged` carry
+`authenticated`, for the frame or push behind that change:
+
+| behind the change | `authenticated` |
+|---|---|
+| a P2P frame under GCM | True |
+| a parameter dump or notify under an RSA session's own key | True |
+| an alarm, alarm-delay or mode-report frame of an RSA session | False: its encryption has no tag, so any bytes decrypt to some state |
+| a P2P frame in clear or under the static key (any frame of a `static_key_session`) | False |
+| a cloud push; the device list's copy of the guard mode | True (TLS) |
+| `SCHEDULE` reported or pushed alone, without the mode in force | False, whatever carried it |
+| an alarm ended by a change to a disarmed mode | that `GuardModeChanged`'s |
+| the result of this client's own arm, when no mode report of the station came before it | False |
+
+On `GuardModeChanged` the flag speaks for the mode in force (`active_mode`), not for the
+selected one (`mode`): the mode in force is what ends an alarm. It takes no part in equality,
+and an object built without it says False. The other events named above carry no such flag: a
+lock, a door, a device's own alarm, a parameter.
+
+**False is common and no sign of a forgery.** A genuine change reads False when the
+station reports `SCHEDULE` alone after a user selected it; for every alarm, alarm-delay
+and mode-report frame of an RSA session; and for an arm of your own that no mode report
+preceded.
+
+- Use it to say the truth about a change, for example as an attribute of the alarm event or
+  in the log.
+- **Do not ignore an alarm's end, or wait for a second one, because it is False.** The
+  library has ended the alarm by then, so an authenticated end that follows is a repeat and
+  emits nothing: the alarm would stay on in Home Assistant. A genuine station can send its
+  state under the static key too, for example before the session's first parameter read.
+- True proves origin, not freshness: a recorded frame can be sent again within the session.
+- A repeat never changes the flag: `station.last_alarm.authenticated` stays as it was when
+  the alarm started or ended. The other fields of `last_alarm` are the last report's.
+
+`SecurityEvent` delivers every camera push and says where it came from:
 
 | `event.frame_cipher` | `event.authenticated` | meaning |
 |---|---|---|
@@ -1038,8 +1259,9 @@ where it came from:
 | `FrameCipher.ECB`, `event.session_ecb` | `True` | a P2P push under an RSA session's key (legacy firmware) |
 | `None` | `True` | a cloud push (TLS) |
 
-- Let only an authenticated event drive a security decision: clearing TRIGGERED,
-  setting `changed_by`, attributing an arm to a keypad or fob.
+- Let only an authenticated `SecurityEvent` drive a security decision: clearing TRIGGERED
+  (`AlarmChanged` ends it whatever its flag, see above), setting `changed_by`, attributing
+  an arm to a keypad or fob.
 - Show an unauthenticated detection as a detection, but never let it change the alarm
   state.
 - `authenticated` proves origin, not freshness: a GCM frame can be replayed within a
@@ -1249,7 +1471,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
   (verified), `KEYPAD` or `HOMEBASE` when a stop named one, `duration_s` the tone's
   length over P2P. `at` is when the library saw the change (UTC, aware: the time to show
   as "triggered at"), `event_time` the time an alarm push carries itself (the station's
-  trigger time where its payload names one), None for a P2P frame or a disarm. A cloud-only station gets no end when the alarm times out: expect it
+  trigger time where its payload names one), None for a P2P frame or a disarm.
+  `authenticated` says whether the frame or push behind the change proves it ("Which events
+  to trust" above). A cloud-only station gets no end when the alarm times out: expect it
   to stay triggered until a stop or disarm, or end it on a timer of your own. The same
   state is on the station: `station.alarming` (bool) and `station.last_alarm` (the last
   `AlarmChanged`, None before any), already set when a subscriber receives the event, so
@@ -1393,7 +1617,8 @@ A closed session (`async_close`) never reconnects on its own — build a new
   it on the path the setting's codec names (an ECB scalar, a 1350 or 1700 sub-command, or
   a command of its own id) and returns the `CommandOutcome`: `APPLIED` when the station
   answered, `DELIVERED` when it only acknowledged. A rejection raises a typed
-  `CommandError` (`CommandRejectedError`, `CommandNotAppliedError`): map it to your
+  `CommandError` (`CommandRejectedError`, `CommandNotAppliedError`; its subclass
+  `CurrentValueUnknownError` when nothing was sent): map it to your
   write-failed error, and `AccountRejectedError` (code −104) to the account hint of the
   errors table ([§ Errors map to HA control flow](#errors-map-to-ha-control-flow)). A
   setting the library does not write raises `UnsupportedError` with its `note`.
@@ -1408,9 +1633,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
   one number (T8203, T8210, T8210C, T8213, T8220, T8221, T8222). Write each like any other
   setting: the library keeps the others' part and, for these only, reads the value back for
   up to 5 s, so the call returns when the doorbell reports the change and the state then
-  holds it for all of them. `CommandNotAppliedError` also says that the current number could
-  not be read or is not one of theirs (nothing sent), or that the station accepted the
-  change but the doorbell does not show it. A doorbell that never reports the number
+  holds it for all of them. `CurrentValueUnknownError` says that the current number could
+  not be read or is not one of theirs (nothing sent), `CommandNotAppliedError` that the
+  station accepted the change but the doorbell does not show it. A doorbell that never reports the number
   locally is written from the last known one (the cloud's copy, a notify or the library's
   own last write) and confirmed by the station's result, without a read-back; when it is
   paired to a station, a change made in the app after such a write is not seen and the next
@@ -1424,7 +1649,7 @@ A closed session (`async_close`) never reconnects on its own — build a new
   zone](../protocol/commands.md#radar-zone)). The mode reads Standard for an empty or
   unreadable zone, as the app shows it (unreported: its `default`, Standard, on a standalone
   doorbell). When the station's fresh read does not report the device, the write raises
-  `CommandNotAppliedError` and sends nothing. Writes of one parameter on one device (two
+  `CurrentValueUnknownError` and sends nothing. Writes of one parameter on one device (two
   angles, a mode switch, two bits of one mask) run one after the other, so an automation may
   send them at once. Declared, not tested on hardware.
 
@@ -1589,7 +1814,7 @@ A closed session (`async_close`) never reconnects on its own — build a new
   sensor's `notification` and `station_alarm` too, and asking for either on in the same
   edit is a `ValueError`. `expect_revision` is checked against the revision of
   the configuration the fresh read gives (`ConfigChangedError`, nothing sent, when it
-  differs; see [Station configuration](#station-configuration)).
+  differs in more than `sources`; see [Station configuration](#station-configuration)).
 
   **Labels:** `mode_action_label(flag)` (or `MODE_ACTION_LABELS`, from
   `eufy_home_security.devices`) gives each flag's display title in sentence case, the
@@ -1965,7 +2190,7 @@ kept. Do not write them from the coordinator's cached value:
   `switching_notification`): write one member with `async_set_flag`;
 - a `BOOL` with `setting.bit` (`notification_ignore_switch`, the per-type
   notification switches `notification_ai_*_switch`): `async_set_setting(key, on)` as
-  for any switch; it raises `CommandNotAppliedError` (nothing sent) when the station
+  for any switch; it raises `CurrentValueUnknownError` (nothing sent) when the station
   does not report the current mask.
 
 ### `applies_when`
@@ -2120,7 +2345,11 @@ Entry and exit were tested by a contributor on T8910 behind HomeBase 2.
 - `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
 - `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
 
-Both operations require a fresh matching 1612 work-mode report.
+Both operations require a fresh matching 1612 work-mode report. `timeout` covers the
+connect, the send and that report: `DeviceTimeoutError` when it ran out before the command
+went out, `CommandNotAppliedError` when no report followed the command. A sensor the cloud
+lists on a channel above 50 cannot be sent the exit (`DeviceChannelError`, an
+`UnsupportedError` and a `ValueError`; nothing was sent).
 This confirmation has been reported on T8910 only.
 Operation was tested in Disarmed, Home and Custom modes, independently of the
 React to motion setting.
@@ -2342,8 +2571,9 @@ path and return the `LockState` once the lock reports the asked state, never on 
 acknowledgement ([protocol/locks.md](../protocol/locks.md#commands)). Before sending they
 raise `GuestAccessError` (the account is a guest of the lock), `UnsupportedError` (no
 route the library sends, no member record for the lock in the cloud's device list, no
-cloud user id before the first login, or a lock paired to a station the inclusion leaves
-out), `MqttAccountRequiredError` (an MQTT lock: call
+cloud user id before the first login, a member record, account name or public key the
+command cannot be built from, which the message names without its value, or a lock paired
+to a station the inclusion leaves out), `MqttAccountRequiredError` (an MQTT lock: call
 `eufy.use_mqtt(account)` with the account's `EufyMqttAccount`), `CommunicationError`
 (the account runs no connection for the lock now: not started, starting or stopped),
 `ServedByOtherAccountError` (another account of this Home Assistant serves the lock,
@@ -2418,6 +2648,11 @@ The state is the lock-state code as the eufy app's lock controls read the lock's
 | `privacy_mode` | 9 (locked against every key but the owner's) | | locked |
 | `jammed` | | 517, 519 (mechanical fault) | jammed |
 | `unknown` | any other code, a value that is no number, nothing reported | 516 (the lock went offline) | unknown |
+
+A lock or unlock push also names how the lock was operated: `SecurityEvent.lock_method`
+(`LockMethod`: `manual`, `automatic`, `passcode`, `fingerprint`, `app`, `keypad`,
+`temporary_passcode`, `nfc`, `palm`, `face`, `matter`; None for a fault or offline push).
+Read that field; the integration needs no eufy event-type numbers.
 
 Every source feeds one reading per lock, the station's reports, pushes and the lock's own
 status reports over its station or the MQTT broker alike, and the newest report wins, as
@@ -2704,8 +2939,8 @@ the choices or a switch that is not a bool, `UnsupportedError` for a doorbell wi
 list, a chime it does not list or a repeater chime, all before anything is sent;
 `ChimeLimitError` (`limit`; an `UnsupportedError`) for switching on a chime past the
 doorbell's limit (a T8217 takes 7), checked on the fresh list before anything is written;
-`CommandNotAppliedError` when the list cannot be read first or, for a write the doorbell
-only took, a fresh read does not show the chime's written switch, volume and tone. The
+`CurrentValueUnknownError` (nothing sent) when the list cannot be read first, and
+`CommandNotAppliedError` when, for a write the doorbell only took, a fresh read does not show the chime's written switch, volume and tone. The
 generic `async_set_setting` refuses the chime list.
 
 ### Camera images
@@ -2726,9 +2961,9 @@ source raises `UnsupportedError` before anything is sent.
 | `LIVE` | a keyframe of the live stream now (`video/hevc` or `video/h264`) | 3840×2160 on a T8160; none over a WebRTC live call (declared, see [Which cameras stream](#which-cameras-stream)) | **wakes a battery camera** | a few seconds (the camera wakes first) |
 
 Two calls, each returning a `CameraImage(source, device_sn, data, content_type,
-record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high_resolution`
-(`width`/`height`: a live keyframe's picture size, None for the other sources;
-`preset`: the slot of a preset image, else None):
+record_id, recorded_at, started_at, preset, width, height, codec)`, with `is_jpeg` and
+`high_resolution` (`width`/`height`: a live keyframe's picture size, None for the other
+sources; `preset`: the slot of a preset image, else None):
 
 - **For a detection:** `await station.async_event_image(event, source)`. `THUMBNAIL`
   is `async_event_thumbnail` (the bound path, else the history row by `record_id`);
@@ -2746,6 +2981,15 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
   without spending battery. `record_id` and `recorded_at` say which event it shows;
   `RecordNotFoundError` when there is none in the window (for example after a format).
   `LIVE` takes a live keyframe.
+- **When it was recorded:** `started_at` is the recording's start as an aware time (at a
+  fixed UTC offset), to show or to compare with other times; `recorded_at` is the
+  station's own text, without an offset. The start is read in the history row's own
+  offset, else (a row without one, a standalone camera's still) in the station's zone
+  (`async_device_zone`), else in the host's: also where the zone cannot be read, which
+  never fails an image. In the hour a clock set back repeats, a time without an offset is
+  the first pass. `recorded_at` and `started_at` are None for a live image and for a
+  detection's (`async_event_image`: use the event's own time), `started_at` also where the
+  text is no time.
 - **For a cloud push that names a picture of its own:** `await
   eufy.async_push_image(event)` when `event.picture_sources` is not empty, returning a
   `PushImage(source, device_sn, data, content_type, face_id)` (`PushPictureSource.FACE`:
@@ -2826,14 +3070,21 @@ image.
   the app streams over WebRTC where the library opens no WebRTC live call for it.
 - **A standalone camera's detection** (cloud push only, no path or record):
   `async_event_image(event, THUMBNAIL)` wakes it, reads its newest still and returns it
-  only when the still's time lies within `STANDALONE_STILL_WINDOW` (2 s before to 30 s
+  only when the still's time lies within `STANDALONE_STILL_WINDOW` (15 s before to 30 s
   after) of the detection, read in the camera's own `timezone_set` (else its cloud
-  entry's `time_zone`, else the host's zone). Otherwise
-  `StillNotWrittenError` when the newest still is older than the detection (retry once,
-  about 20 s later; `offset` is the still's time minus the detection's), a plain
-  `RecordNotFoundError` when a later detection's still replaced it or there is no dated
-  still (give up). On a T8170 the still was named 2 s after the
-  trigger and the call took 2.5 s (one sample).
+  entry's `time_zone`, else the host's zone). Otherwise `StillNotWrittenError` when the
+  newest still is older, or lies more than 2 s before the detection and may be an earlier
+  one's: the detection is less than 12 s old by the host's clock, or the still was
+  already returned for an earlier detection it lies nearer to (retry later; `offset` is
+  the still's time minus the detection's), a plain `RecordNotFoundError` when a later
+  detection's still replaced it or there is no dated still (give up). On a T8170 the
+  still was named 2 s after the trigger and the call took 2.5 s (one sample). On a T8417
+  a user measured names 8 to 12 s before the detection. Looked at every 20 s or so, the
+  still was found about 20 s after the motion for 62 of 68, after 43 s for 5 and after 66
+  s for one, so a single retry misses a few. Each try wakes a battery camera: bound them.
+  A host clock that runs behind delays a still named well before the detection, and
+  refuses it when it is further behind than the retries reach; one that runs ahead
+  shortens the 12 s, so an earlier detection's picture can be shown.
 - **A standalone camera's database is not ready:** a `THUMBNAIL` request
   through `async_camera_image`, or through `async_event_thumbnail` without a
   bound still path, retries the event-count query for up to 15 s by default
@@ -2957,7 +3208,10 @@ lost one is placed again by itself, so a stream closed once it is back
 sends its stop there. An open waits up to 20 s for its answer or its first
 picture, or on the data call 15 s for its answer (a T8223 or T8224 behind a
 T8025, or on its own up to firmware 3.3.7.5 or 3.4.7.5, whose open rides
-it), signing in and placing the calls apart. On its own such a device's
+it), signing in and placing the calls apart. Behind a HomeBase the sign-in, with
+the wait for another open's, ends after 60 s with `DeviceTimeoutError`; the next
+open signs in anew. Live views that end first because the station refused a call
+(480) can add 64 s to it. On its own such a device's
 open first waits up to 60 s more for a data call lost meanwhile, and fails
 with `CommunicationError` when the live call ends during that wait. Once an
 open succeeded, the first picture may take 20 s on every model. A live or
@@ -3508,7 +3762,9 @@ that does not keeps the cut.
 - `HistoryRecord` carries what a media browser needs: `video_path` (the validated
   recording path: a `/zx/…/….zxvideo` path, or a HomeBase 2 camera's `.dat` file; else
   None), `started_at`/`ended_at` (aware, in the row's own UTC
-  offset), `duration_s`, `frame_count`, `size_bytes`, `thumb_path`, `record_id`, `ref`,
+  offset; a row without one is read in the host's zone, `times_near(near, zone)` reads it
+  in the station's), `duration_s`, `frame_count`, `size_bytes`, `thumb_path`,
+  `record_id`, `ref`,
   and `e2e_key` (`E2EKey(key_type, key_id)` when the recording is end-to-end encrypted:
   `E2EKeyType.PIN` does not play, see *End-to-end encrypted recordings* below; from the
   row's `cipher_id`).
@@ -4585,7 +4841,9 @@ station.config  # the same, built from the current state, no I/O
   the same content in every process (it fits a JSON number exactly). A write call that
   takes `expect_revision` reads the station fresh first and raises `ConfigChangedError`
   without sending anything when the revision differs; `err.config` is the fresh
-  configuration, so a card shows it and asks the user to redo the edit. `ModeInUseError`
+  configuration, so a card shows it and asks the user to redo the edit. It does not raise
+  when that read changed only `sources`: the guard mode of a camera reached on demand comes
+  from the cloud until the write's own connection reads the same value. `ModeInUseError`
   (an `UnsupportedError`) refuses a change to a mode that is in use; its `reason` is a
   sentence a UI can show.
 
@@ -4638,8 +4896,9 @@ await station.async_set_mode_actions("away", {cam_sn: {"camera_siren": True}})
   built. `ModeInUseError` (`reason`) for deleting the current mode or one the schedule
   uses. `ConfigChangedError` for a stale `expect_revision`.
 - **`expect_revision`.** Pass the `revision` of the configuration the user edited; the
-  call compares it with the fresh read it writes from. On `ConfigChangedError` show
-  `err.config` and let the user redo the edit.
+  call compares it with the fresh read it writes from, leaving out what that read changed
+  in `sources` alone. On `ConfigChangedError` show `err.config` and let the user redo the
+  edit.
 - **Confirmed, then shown.** A write counts only when the station confirms it. Where its
   parameter dump carries the value (1072, 1073, 1257, the mode tables), a fresh dump must
   show it (`CommandNotAppliedError` otherwise). A HomeBase 3's dump carries neither the
@@ -4779,13 +5038,16 @@ The library raises typed errors; translate them at the coordinator / setup bound
 
 | library error | HA response |
 |---|---|
-| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session again after one fresh login |
+| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` and `LoginRefusedError` are `AuthenticationError`s too: catch them first, next two rows |
+| `LoginRefusedError` (a `SessionRejectedError`; `code`, `next_login_in`, `scope`) | eufy refused the login itself (HTTP 401) without naming the e-mail or password wrong; it gave no session. Catch it before `SessionRejectedError`. `raise ConfigEntryAuthFailed`: without a session nothing works until a login gets through, so ask the user, and say that eufy refused the sign-in rather than "wrong password". The password is kept. The library's own next login comes no sooner than `next_login_in` seconds (None: no wait runs). When an earlier session is still cached (`next_login_in` None, `login_need` `NONE`; only after a login you asked for), it stays in use. `scope` names the sign-in country, as in the next row |
+| `SessionRejectedError` itself (`code`, `next_login_in`, `scope`) | the login passed, and eufy refuses its session before it accepted any call on it or, when that login needed an e-mailed code, before it served a whole device list on it (other calls may have worked). The e-mail, password and code were right and the session is kept, so start no reauth by yourself: say that eufy refuses the new session, and carry on from the cache as below; `raise ConfigEntryNotReady` only on a cold cache. Every later call tries the kept session again, and the state ends by itself once eufy accepts it. `next_login_in` says when the library makes a new login by itself: 6 h after the last one, then 12 h, then every 24 h. None: not while it holds this session, because its login needed an e-mailed code. Then offer the user a new sign-in (a repair or reconfigure step that calls `async_login(force=True, scope=err.scope)` or `async_reauthenticate(password, scope=err.scope)`), and say that it e-mails a code. `scope` is the refused sign-in country (`"eu"`, `"eu:FR"`); without it the sign-in goes to the login country ([§ Cloud regions](#cloud-regions)) |
 | `SessionReplacedError` | not a reauth: another app or integration logged in with this account and the cloud ended the library's session. Raise a repair issue ("give Home Assistant its own eufy account, shared from the owner"). At setup, carry on from the cache: `async_discover()` and `async_start()` need no login when the cache is warm, so local control keeps working. `raise ConfigEntryNotReady` only if `async_discover()` fails too (a cold cache). Nothing logs in again by itself, restarts included (`EufySecurity.session_replaced`); when the user confirms in the repair flow, call `async_login(force=True)` and reload the entry |
 | `LoginLimitedError` (a `RateLimitedError`) | not a reauth: the credentials are fine. Raise a repair issue ("eufy is refusing logins, retrying in …"; with `origin == "budget"` it is the library's own limit for `scope`, see below the table) and carry on from the cache as above; `raise ConfigEntryNotReady` only on a cold cache. Clear the issue on the next successful login |
 | `RateLimitedError` | `raise ConfigEntryNotReady` / `UpdateFailed`; schedule the next attempt no sooner than `err.retry_after` seconds |
 | `StationUnreachableError`, `DeviceTimeoutError` | `raise UpdateFailed` — the session's own supervisor is already reconnecting. A reply wait moves its deadline out by the time something else held the event loop (another integration's blocking setup at HA start; up to `p2p.session.LOOP_STALL_MAX`, 30 s), so a held loop alone does not raise `DeviceTimeoutError` |
 | `DeviceBusyError` (a `CommunicationError`, raised while an image capture holds the camera: by another capture, a default-preset write or a pan/tilt step; and for a garage door command while another one waits for its door) | not an outage: from a button or service action, `raise HomeAssistantError` ("capture in progress", "the door is still moving"); never `UpdateFailed` |
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
+| `CurrentValueUnknownError` (a `CommandNotAppliedError`) | nothing was sent: the write changes one part of a value (a bit of a mask, one entry of a list, one device of a mode table) and the device or the station did not report the current value, or reported one that is none of the setting's. `raise HomeAssistantError` ("the current setting of … is not known, so nothing was sent; check that the device is online and try again"), never "took the change but did not apply it". Catch it before `CommandNotAppliedError` |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open or opening (not closing, nor an open that was cancelled or failed) on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
@@ -4809,10 +5071,12 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
+| `LockKeyUnusableError` (a `ProtocolError` and an `UnsupportedError`) | the cloud's public key of a lock is malformed: nothing was sent. `raise ServiceValidationError` as for any other `UnsupportedError` of a lock command. The key is not kept, so the next command works once the cloud's record is corrected |
+| `DeviceChannelError` (an `UnsupportedError` and a `ValueError`) | the cloud lists the device on a channel above 50, which this command's frame cannot carry (a scalar setting, a quick response, the end of a walk test): nothing was sent. Catch it before `ValueError` where that means an invalid value |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it (also on a login or a captcha answer, which the library sends once more under a new key exchange first). Not a reauth and not a kick-out: no login reached eufy and none helps by itself. In a config flow show it as a cloud error, not a new captcha picture. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
-| any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
+| any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, `CurrentValueUnknownError` (nothing sent) for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
 
 Errors that happen in the background (a key or owner-id refresh inside a running session,
 the push listener's token upload) do not raise anywhere the integration can catch. They
@@ -4820,7 +5084,8 @@ arrive on `eufy.subscribe` instead:
 
 | event | HA response |
 |---|---|
-| `CloudProblem(error=AuthenticationError)` | start the reauth flow (`entry.async_start_reauth(hass)`), the event-side equivalent of `ConfigEntryAuthFailed` |
+| `CloudProblem(error=AuthenticationError)`, `LoginRefusedError` included | start the reauth flow (`entry.async_start_reauth(hass)`), the event-side equivalent of `ConfigEntryAuthFailed` |
+| `CloudProblem(error=SessionRejectedError)`, not a `LoginRefusedError` | no reauth: as in the table above |
 | `CloudProblem(error=SessionReplacedError)` | the replaced repair issue, as in the table above |
 | `CloudProblem(error=LoginLimitedError / RateLimitedError)` | the limited repair issue, using `error.retry_after` |
 | `CloudProblem(error=KeyExchangeRefusedError)` | as in the table above: retry later, a repair issue only if it persists |
@@ -4830,14 +5095,16 @@ arrive on `eufy.subscribe` instead:
 
 A `CloudProblem` is emitted at most once per error type until the next successful login,
 reauthentication, token upload, forced fetch, device-session-key fetch, cloud-state
-refresh or session probe; clearing its repair issue is the integration's call.
+refresh or session probe; clearing its repair issue is the integration's call. So with two
+sign-in countries refused, the second one's problem comes after the first is signed in to.
 
 **Noticing a lost session while idle.** An account of HomeBases alone makes no
 authenticated cloud call on a timer, so a kick-out or a lapsed key identity would stay
 unseen until the next command needs the cloud. Call `await eufy.async_probe_cloud_session()`
-on a long interval (hours): one device-list fetch on the cached session that applies
-nothing (no `DevicesChanged`, no station update, no wake). It **never** answers from the
-cached list: every failure raises (and is reported once as a `CloudProblem`), including
+on a long interval (hours): one device-list fetch on the cached session, applied as the
+hourly cloud-state refresh applies its own (`DeviceListFetched`, then `DevicesChanged` when
+something changed: a probe can be what reloads the entry); no wake. It **never** answers from
+the cached list: every failure raises (and is reported once as a `CloudProblem`), including
 `CommunicationError` when the cloud could not be reached. It costs a login only where
 every call does (a session-expired answer); a lapsed key identity costs a key exchange.
 `async_discover(refresh=True)` and `async_refresh_cloud_state()` still fall back to the
@@ -4861,11 +5128,13 @@ The fake also answers device-session-key requests (`dsk_keys`, else a synthetic 
 **The 24-hour lockout is the sharp edge.** The eufy cloud locks an account for a day
 after a handful of failed logins. The cache exists so a normal restart performs **no**
 login and **no** device fetch at all — keep it that way: never call
-`async_login(force=True)` on a timer, and let `RateLimitedError` stop retries.
-The library itself re-logs in at most once per call, and only when the server says
-the session expired or wants a re-key — never after a credential rejection, and never
-after another client's login ended the session. Calls
-made concurrently on a cold cache share a single login.
+`async_login(force=True)` on a timer, and let `RateLimitedError` stop retries. The
+library itself re-logs in at most once per call, and only when the server says the
+session expired — never after a credential rejection, never after another client's login
+ended the session, and never to replace a session whose login needed an e-mailed code
+before eufy has served a whole device list on it. While eufy keeps refusing the logins
+or their sessions, they come 6, 12, 24 and then every 24 h (`next_login_in` on the
+error), across restarts. Calls made concurrently on a cold cache share a single login.
 
 **Throttling is held off for the whole account, and survives a restart.** When the
 cloud throttles (HTTP 429, a "too fast" or request-limit code, a login limit or lock),
@@ -4999,12 +5268,28 @@ it for every later login (an expired session, a cache layout change), so
 - **Precedence:** a password passed in, then the cached one, then a `PasswordSource`
   callable (`Callable[[], Awaitable[str]]`), which is awaited only when a login really
   happens and nothing is cached.
-- **A rejected password is not tried again.** If the cloud rejects the cached password,
-  the library drops it and raises `AuthenticationError`: raise
-  `ConfigEntryAuthFailed`, and the reauth flow passes the new one to
-  `async_reauthenticate`. With no password
-  given and none cached, a login raises `AuthenticationError` without contacting the
-  cloud.
+- **A rejected password is not tried again** by the library itself, also not after a
+  restart. If the cloud rejects the cached password, the library drops it and raises
+  `AuthenticationError`: raise `ConfigEntryAuthFailed`, and the reauth flow passes the
+  new one to `async_reauthenticate`. A rejected password that was passed in raises
+  `AuthenticationError` at every later login without contacting the cloud, and
+  `login_need` is `password_required`; so does a login with no password given and none
+  cached. The refusal counts for the list of login countries it was met with: after a
+  change of the list, or of `region`, the password goes out once more (the order of the
+  extra countries is no change).
+- **What a user does sends it again:** `async_reauthenticate(password)`,
+  `async_login(force=True)` and the answer to a challenge always send the password, a
+  rejected one too (it may have been changed back). Another password is always sent, and
+  a successful login forgets the rejected ones. `async_forget_account` does too. What a
+  waiting country rejected is also sent there by `async_login(scope=…)` and
+  `async_try_countries`, and forgotten only by a successful login there. An extra country in
+  use that refused the password raises `AuthenticationError` at each start: sign in with its
+  `scope`, or take it off.
+- A password that only a country not in use rejects, one that waits
+  (`CountryRefusal.PASSWORD`) or that `async_try_countries` tries, does not count as
+  rejected: it can be right for the countries in use. Nor does a refusal that is about
+  the account and not the password: not registered (22008), not activated (26015, 26105).
+  The stored password is dropped then too, but the same one passed in is sent again.
 - The cached password lives in the private store, with the same protection as Home
   Assistant's own config entries. Redact it from diagnostics.
 
@@ -5109,6 +5394,9 @@ the last reply was opened with, None when the named cipher's key opened it. `sta
 True on an RSA session whose key is the static key (cipher 0, a reply with fewer than 128 bytes
 after its cipher id, a station that wraps its static key, or a cipher the cloud serves no usable RSA
 key for): it works, but none of its pushes is authenticated (see `docs/protocol/session-crypto.md`).
+`own_key_lost` is True when such a station had a session key of its own before, in an earlier run
+too; the library logs that once per start as a warning and changes nothing else. It is False again
+once a session has its own key.
 `state_frames_by_encryption` counts the state frames taken by encryption (`"type2"`, `"type1"`,
 `"clear"`, `"gcm"`, `"ecb"`, …), and `state_authenticated` is False while the station's state came
 only in clear or under the static key (an RSA station such as a T8414 sends its state under the
@@ -5145,7 +5433,9 @@ camera's channel): [rtc-signaling.md § Receiving](../protocol/rtc-signaling.md#
 table of which counts name which failing layer. For "the WebRTC live view has no sound":
 `audio` 0 is a camera that sends none (its microphone may be off), `audio_adts` 0 beside opened
 packets is AAC-ELD, which is not delivered, and `audio_unsupported` another format than AAC-LC at
-16 kHz mono (`audio_format`).
+16 kHz mono (`audio_format`). A debug log answers it for a P2P live view too: which audio came and
+whether it was delivered ([debug-logging.md § Sound of a live
+view](debug-logging.md#sound-of-a-live-view)).
 
 ### Last connects and commands
 
@@ -5376,8 +5666,14 @@ station's record. A setting whose write is a scalar (ECB-form) command, of the s
 a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
 guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
 data channel. The link is declared from the eufy app and verified on a HomeBase 3 for reading
-parameters and storage only: offer it as an experimental option, off by default. The same option opens the WebRTC live views
-of its cameras and of those behind a HomeBase 3 or T8025, which are not authenticated
+parameters and storage only: offer it as an option, off by default. Users report live view
+of a T8215 and a T8223 behind a HomeBase 3 and of the cameras tried behind a T9000 working,
+for one user often laggy there and at times without a picture ([reported by
+users](../reference/hardware-verification.md#reported-by-users)). Call the rest
+experimental: arming over this link, sound and talkback over WebRTC, a device on its own,
+and any other station; behind a T8N00 a user reports live view with lost video packets.
+The same option opens the WebRTC live views of its cameras and of those behind a HomeBase 3
+or T8025, which are not authenticated
 ([Which cameras stream](#which-cameras-stream)). Both need eufy's signaling server for every
 connect and may run over eufy's relay, also on the station's LAN: do not call them local.
 Without the opt-in or the extra the station

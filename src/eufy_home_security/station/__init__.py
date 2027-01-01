@@ -23,7 +23,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -162,11 +162,13 @@ from ..events import (
     coerce_int,
     is_station_recording_path,
     is_station_still_path,
+    row_time,
 )
 from ..exceptions import (
     CommandNotAppliedError,
     CommandUnsupportedError,
     CommunicationError,
+    CurrentValueUnknownError,
     DeviceTimeoutError,
     EufySecurityError,
     ModelDataError,
@@ -264,7 +266,9 @@ from ..p2p.storage_info import (
     sd_status_group,
     storage_query,
 )
+from ..push.decode import push_clip_path
 from ..recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
+from ..rtc._tasks import run_to_end
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
 from .activity import StationActivity, motion_activity_support
 from .alarms import AlarmWaits, StationAlarms
@@ -342,9 +346,16 @@ RECORDING_MATCH_FRESH: Final = 5.0
 """Seconds a finished listing of a camera's recordings answers another look of that
 camera (detections close in time share their listings), at most half of
 :data:`RECORDING_MATCH_RETRY` and of the look's ``quiet``."""
-STANDALONE_STILL_WINDOW: Final = (-2.0, 30.0)
+STANDALONE_STILL_WINDOW: Final = (-15.0, 30.0)
 """Seconds a standalone device's newest still may lie before and after a detection's time
-to be that detection's (its file name is the device's local second)."""
+to be that detection's (its file name is the device's local second). The early limit rests
+on the largest distance reported, 12 s before on a T8417, plus a margin of 3 s; the late one
+is not measured (at most 6 s after has been seen)."""
+STANDALONE_STILL_EARLY: Final = -2.0
+"""A still named further before the detection than this may be an earlier detection's: it
+counts only once the detection is :data:`STANDALONE_STILL_AGE` old."""
+STANDALONE_STILL_AGE: Final = 12.0
+"""Seconds a camera is given to write a detection's still (chosen, not measured)."""
 PRESET_SETTLE_SECONDS: Final = 7.0
 """How long a preset image streams after the turn before its keyframe is kept: a T8170
 reports its zoom about 2 s after the turn and stands still within 7 s."""
@@ -367,11 +378,12 @@ old) and follow it with a fresh one about 0.2 s later."""
 RTC_IMAGE_CALL_TIMEOUT: Final = 290.0
 """Seconds a live call a live image opens for itself may take from its start to its
 keyframe, then :class:`~..exceptions.DeviceTimeoutError` (library bound, above the sum of
-its steps' bounds: a slow but working sign-in or the re-login after a 480, the station's
+its steps' bounds: the sign-in or the re-login after a 480, the station's
 data call where the open rides it, the live call's answer, candidates and ICE, the open,
 the first frame and the fresh-keyframe window). It also cuts the steps without a short
-bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
-or data call, and a second data call the open places when the first one ended before it.
+bound of their own: the owner id's cloud read, the end of the live views a re-login hangs
+up, another open's data call, and a second one the open places when the first one ended
+before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
 RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
@@ -992,8 +1004,9 @@ def station_channels(device: CloudDevice, sub_devices: Sequence[CloudDevice]) ->
 
 
 def station_block_aliases(device: CloudDevice) -> dict[int, tuple[int, ...]]:
-    """The session's ``block_aliases`` for ``device``: a standalone station's block goes
-    under 255 and its own channel (:func:`~..p2p.params.standalone_aliases`)."""
+    """The session's ``block_aliases`` for ``device``: a standalone station's blocks go
+    under 255 and its own channel (:func:`~..p2p.params.standalone_aliases`,
+    :class:`~..p2p.params.OwnBlocks`)."""
     channel = own_channel(device)
     return {} if channel is None else standalone_aliases(device.device_type, channel)
 
@@ -1005,6 +1018,31 @@ def _still_time(path: str) -> str | None:
     if len(stamp) != 14 or not stamp.isdigit():
         return None
     return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]}"
+
+
+def _from_named_second(taken: str, name: object) -> str:
+    """Seconds from the time ``name`` starts with (a push's session or clip) to ``taken``
+    (:func:`_still_time`'s form), for the log; ``-`` when it names none."""
+    named = _still_time(name) if isinstance(name, str) else None
+    if named is None:
+        return "-"
+    try:
+        gap = datetime.fromisoformat(taken) - datetime.fromisoformat(named)
+    except ValueError:
+        return "-"
+    return f"{gap.total_seconds():+.0f}s"
+
+
+def _image_start(text: str | None, offset: object, zone: tzinfo | None) -> datetime | None:
+    """:func:`~..events.row_time` as an image's start: at a fixed UTC offset, since a time
+    that keeps its zone compares by wall clock; None also for a time UTC cannot hold."""
+    try:
+        started = row_time(text, offset, zone)
+        if started is None or (shift := started.utcoffset()) is None:
+            return None
+        return started.astimezone(timezone(shift))
+    except (OverflowError, ValueError):
+        return None
 
 
 #: The longest root directory or file extension a media path's shape names.
@@ -1350,6 +1388,9 @@ class Station:
         each value of the newest list."""
         self._cloud_time_zone: _CloudValue | None = None
         """The station entry's ``time_zone``."""
+        self._event_still: tuple[str, float, str | None] | None = None
+        """The still :meth:`_standalone_event_still` returned last: its path, and the offset
+        and recording of the nearest event it was returned for."""
         self._lens_reads: dict[int, int] = {}
         """Per channel, the session's :attr:`~..p2p.session.StationSession.link_generation`
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
@@ -1512,8 +1553,9 @@ class Station:
         switch, volume and tone; the station's state then holds the list. Raises ``ValueError`` for a tone outside the
         choices, ``UnsupportedError`` for a doorbell without a chime list, a chime it does not
         list or one written through its repeater (all before anything is sent), and
-        :class:`~..exceptions.CommandNotAppliedError` when the list cannot be read first or
-        the write does not show. Declared (eufy app), not tested on hardware.
+        :class:`~..exceptions.CurrentValueUnknownError` when the list cannot be read first
+        (nothing sent), :class:`~..exceptions.CommandNotAppliedError` when the write does
+        not show. Declared (eufy app), not tested on hardware.
         """
         return await self._chimes.async_set_tone(doorbell_sn, chime_sn, tone)
 
@@ -2060,6 +2102,7 @@ class Station:
         new = {d.device_sn: d for d in sub_devices}
         self.sub_devices = tuple(sub_devices)
         self.session.expect_channels = self.channels
+        self.session.paired_channels = device_channels(self.sub_devices)
         kept = new.keys() & old.keys()
         event = DevicesChanged(
             station_sn=self.serial,
@@ -2133,23 +2176,30 @@ class Station:
     async def async_close(self) -> None:
         """End a managed alarm (no stop sent), close the session and the WebRTC live calls
         (``rtc_live``: their streams end, its signaling closes); forget the device-siren
-        states and cancel their expiry and the held garage doors' and locks' expiry."""
-        await self._managed.close()
+        states and cancel their expiry and the held garage doors' and locks' expiry. A cancel
+        of the caller does not cut it short: it is raised once the station is closed. A part
+        that fails to close is raised after the others were closed."""
+        await run_to_end(self._close(), _LOGGER, f"{self._log_name}: closing the station")
+
+    async def _close(self) -> None:
         try:
+            await self._managed.close()
             if self._rtc_live is not None and self._rtc_slot is not None:
                 await self._rtc_live.close()  # its call is on the session's login
-            await self.session.async_close()
         finally:
-            if self._rtc_live is not None:
-                await self._rtc_live.close()
-            await self._activity.close()
-            self._garage.close()
-            self._locks.close()
-            for timer in self._alarms.siren_expiry.values():
-                timer.cancel()
-            self._alarms.siren_expiry.clear()
-            self._alarms.sirens.clear()
-            self._alarms.alarm_tests.clear()
+            try:
+                await self.session.async_close()
+            finally:
+                await self._activity.close()
+                self._garage.close()
+                self._locks.close()
+                for timer in self._alarms.siren_expiry.values():
+                    timer.cancel()
+                self._alarms.siren_expiry.clear()
+                self._alarms.sirens.clear()
+                self._alarms.alarm_tests.clear()
+                if self._rtc_live is not None:
+                    await self._rtc_live.close()
 
     @property
     def connected(self) -> bool:
@@ -2169,7 +2219,9 @@ class Station:
     @property
     def last_alarm(self) -> AlarmChanged | None:
         """The last :class:`~..events.AlarmChanged` for this station (its channel, event
-        type, duration or stop source); None before any."""
+        type, duration or stop source); None before any. A repeat of the state replaces
+        all but ``authenticated``: that speaks for the state, as the change that set it did,
+        the other fields are the last report's."""
         return self._alarms.alarm
 
     def note_alarm(self, change: AlarmChanged) -> None:
@@ -2177,13 +2229,17 @@ class Station:
 
         The station records its own session's at once; :class:`~..client.EufySecurity`
         records the ones its tracker makes from a push or a disarm before emitting
-        them. A change for another station is ignored. A transition is also a
+        them. A change for another station is ignored; one that repeats the state keeps the
+        ``authenticated`` the state was set with (:attr:`last_alarm`). A transition is also a
         :class:`~..events.DeviceAlarmChanged` for every device here whose alarm is the
         station's tone (:meth:`device_alarm_on`).
         """
         if change.station_sn != self.serial:
             return
-        was = self._alarms.alarm is not None and self._alarms.alarm.alarming
+        held = self._alarms.alarm
+        was = held is not None and held.alarming
+        if held is not None and held.alarming == change.alarming:
+            change = replace(change, authenticated=held.authenticated)
         self._alarms.alarm = change
         if change.alarming != was:
             self._alarms.emit_device_alarms(
@@ -2718,10 +2774,10 @@ class Station:
         part is already as asked. Some doorbells never report the number locally: there the
         write starts from the last known value (the cloud's copy, a notify or this
         library's own write; 0 when there is none), is always sent, and the station's
-        result confirms it. :class:`CommandNotAppliedError` when the fresh read lacks the
-        device or a number an earlier dump carried, or the number is not one of the two
-        settings (nothing sent), and when the read-back does not show the write within
-        :data:`SPLIT_READBACK_WINDOW` seconds.
+        result confirms it. :class:`CurrentValueUnknownError` (nothing sent) when the fresh
+        read lacks the device or a number an earlier dump carried, or the number is not one
+        of the two settings; :class:`CommandNotAppliedError` when the read-back does not show
+        the write within :data:`SPLIT_READBACK_WINDOW` seconds.
 
         A per-mode delay or action (:func:`~..devices.model_settings.mode_table_settings`)
         is written as that guard mode's whole table and confirmed by reading every value
@@ -2771,8 +2827,8 @@ class Station:
         bit kept, and the mask is written. Per-mode action masks go through
         :meth:`async_set_mode_action`. Raises ``UnsupportedError`` for a key that is not
         a writable ``FLAGS`` setting, ``ValueError`` for an unknown member (both before
-        anything is sent) and :class:`CommandNotAppliedError` when the current mask
-        cannot be read.
+        anything is sent) and :class:`CurrentValueUnknownError` (nothing sent) when the
+        current mask cannot be read.
         """
         ctx = self._write_context(device_sn, channel)
         setting = self.setting(key, device_sn=device_sn, channel=channel)
@@ -2807,13 +2863,13 @@ class Station:
     async def _with_write_params(self, setting: Setting, ctx: WriteContext) -> WriteContext:
         """``ctx`` with the current values of the parameters ``setting``'s write takes
         (:attr:`~..devices.model_settings.Setting.write_params`): from the session's
-        parameters, else from a fresh read. Raises :class:`CommandNotAppliedError` when
+        parameters, else from a fresh read. Raises :class:`CurrentValueUnknownError` when
         the device does not report one, since the handler would send null in its place.
         A parameter the write merges into
         (:attr:`~..devices.model_settings.Setting.stored_params`) comes from a fresh read
         only, so that the merge keeps what the device holds now; one the device does not
         report is left out (the write starts from its default). A fresh read without the
-        device's channel at all raises :class:`CommandNotAppliedError` before anything is
+        device's channel at all raises :class:`CurrentValueUnknownError` before anything is
         sent, since the merge would then start from the default over what it holds."""
         needed = setting.write_params
         stored = setting.stored_params
@@ -2825,7 +2881,7 @@ class Station:
             dump = await self.session.async_get_params(expect_channels=(ctx.channel,))
             if stored and ctx.channel not in dump.devices:
                 param = min(stored)
-                raise CommandNotAppliedError(
+                raise CurrentValueUnknownError(
                     param,
                     f"{setting.key}: the device on channel {ctx.channel} does not report its "
                     f"parameters, so parameter {param} cannot be merged; refusing to write "
@@ -2835,7 +2891,7 @@ class Station:
             block = {**block, **fresh}
         missing = sorted(needed - block.keys())
         if missing:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 missing[0],
                 f"{setting.key}: the write takes parameter {missing[0]}, which the device "
                 f"on channel {ctx.channel} does not report; refusing to send it without",
@@ -2857,7 +2913,7 @@ class Station:
         param = cast(int, setting.read_param)
         stored, dumped = await self._split_number(setting, param, ctx)
         if stored is not None and split.own(stored) is None:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 param,
                 f"{setting.key}: parameter {param} on channel {ctx.channel} holds {stored!r}, "
                 "not a number of the two settings it stands for; refusing to write over it",
@@ -2902,7 +2958,7 @@ class Station:
         the cloud's copy, a notify, this library's own write), or None when there is none,
         which counts as 0 as in the eufy app. A read without the device, or without a number
         an earlier dump carried, is incomplete: it is repeated, then
-        :class:`CommandNotAppliedError`."""
+        :class:`CurrentValueUnknownError`."""
         carried = self.session.dump_has_carried(ctx.channel, param)
         for attempt in range(READBACK_ATTEMPTS):
             if attempt:
@@ -2915,16 +2971,16 @@ class Station:
                 device = self.device if own else self.sub_device(ctx.device_sn)
                 known = self._param_report(device, param)
                 return None if known is None else known.value, False
-        raise CommandNotAppliedError(
+        raise CurrentValueUnknownError(
             param,
             f"{setting.key}: the device on channel {ctx.channel} does not report parameter "
             f"{param}, which holds another setting too; refusing to write it blind",
         )
 
     async def _split_block(self, param: int, ctx: WriteContext) -> Mapping[int, str] | None:
-        """The device's parameters from a fresh read; None when it lacks the device. A device
-        that is its own station has one block, so any frame of it completes the channel:
-        there the read also waits (bounded) for ``param``."""
+        """The device's parameters from a fresh read; None when it lacks the device. Any
+        frame of a device that is its own station can complete the channel: there the read
+        also waits (bounded) for ``param``."""
         own = ctx.device_sn == self.serial
         dump = await self.session.async_get_params(
             expect_channels=(ctx.channel,),
@@ -2934,12 +2990,12 @@ class Station:
 
     async def _current_mask(self, setting: Setting, channel: int) -> int:
         """The mask ``setting``'s parameter holds now, from a fresh read; raises
-        :class:`CommandNotAppliedError` when the station does not report it, since a
+        :class:`CurrentValueUnknownError` when the station does not report it, since a
         mask written blind would clear the bits other settings own."""
         param = setting.read_param
         current = None if param is None else await self._read_back(param, channel)
         if current is None or current < 0:
-            raise CommandNotAppliedError(
+            raise CurrentValueUnknownError(
                 param or 0,
                 f"{setting.key}: the station does not report the current mask on channel "
                 f"{channel}; refusing to write the whole mask blind",
@@ -3008,7 +3064,8 @@ class Station:
         (:meth:`async_set_mode_action`, :meth:`async_set_setting`) share the station's
         mode-table lock, so concurrent writes keep each other's bits. ``expect_revision`` is
         checked against the configuration of the fresh read
-        (:class:`~..exceptions.ConfigChangedError`, nothing sent, when it differs).
+        (:class:`~..exceptions.ConfigChangedError`, nothing sent, when it differs in more
+        than ``sources``).
 
         Raises, before anything is sent: ``UnsupportedError`` when the station's mode
         tables (for ``changes``) or delays are *unknown* (:meth:`config_support`), for a
@@ -3020,7 +3077,7 @@ class Station:
         ``ValueError`` for a flag value that is not a bool, a flag turned on that a flag
         turned off in the same edit clears, a delay that is not one of
         ``MODE_DELAY_CHOICES``, or a delay change :meth:`with_count_down` refuses;
-        :class:`CommandNotAppliedError` when a device is missing from the fresh read or
+        :class:`CurrentValueUnknownError` when a device is missing from the fresh read or
         does not report its mask. After sending: :class:`CommandNotAppliedError` naming
         the device and flag (or delay) the read-back does not show, and the session's
         typed errors.
@@ -3242,7 +3299,7 @@ class Station:
         *unknown*, for a mode without per-device actions (Schedule,
         Off, Disarmed, Geofence), a device whose kind is unknown or has no catalogued
         actions, or a flag its kind, cloud type and serial do not name (all before anything is
-        sent); :class:`CommandNotAppliedError` when the current mask cannot be read; and
+        sent); :class:`CurrentValueUnknownError` when the current mask cannot be read; and
         ``ValueError`` when both or neither target is given.
         """
         return await self._configuration.async_set_mode_action(
@@ -4456,9 +4513,10 @@ class Station:
         On a standalone device (its detections come by cloud push, with no path or
         record) the device's newest event still (event-count query, waking it) is
         returned when its time falls within :data:`STANDALONE_STILL_WINDOW` of the
-        event's; :class:`~..exceptions.StillNotWrittenError` when it is older (not
-        written yet: retry once, later), :class:`~..exceptions.RecordNotFoundError` when
-        it is newer (a later detection replaced it).
+        event's; :class:`~..exceptions.StillNotWrittenError` when it is older or may be an
+        earlier event's (not written yet: retry later),
+        :class:`~..exceptions.RecordNotFoundError` when it is newer (a later detection
+        replaced it).
         While the database is not ready, the event-count query is retried
         until ``timeout`` (15 seconds by default), then raises
         :class:`~..exceptions.DeviceTimeoutError`. Other commands to that
@@ -4605,7 +4663,8 @@ class Station:
         in the station's history (today in the station's time zone, the host's where it is
         not known, then day by day back over ``days`` days); the camera stays asleep.
         ``LIVE`` is a live keyframe now and wakes a battery camera.
-        The image's ``record_id`` and ``recorded_at`` say which event it shows.
+        The image's ``record_id``, ``recorded_at`` and ``started_at`` say which event it
+        shows.
         ``keyframe_number`` selects the 1-based recording keyframe for
         ``TRIGGER_FRAME`` only; the default is the original first keyframe. Values
         other than 1 with ``LIVE`` or ``THUMBNAIL`` raise :class:`ValueError`.
@@ -4663,7 +4722,9 @@ class Station:
             )
         if self.session.standalone:
             return await self._standalone_image(device_sn)
-        row = await self._newest_camera_record(device_sn, source, days)
+        zone = await self._image_zone()
+        row = await self._newest_camera_record(device_sn, source, days, zone)
+        started_at = _image_start(row.start_time, row.raw.get("time_zone"), zone)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_fetch_still(cast(str, row.thumb_path))
             _require_jpeg(still, "record's thumbnail")
@@ -4674,6 +4735,7 @@ class Station:
                 content_type=JPEG_CONTENT_TYPE,
                 record_id=row.record_id or None,
                 recorded_at=row.start_time,
+                started_at=started_at,
             )
         data = await self.async_trigger_frame(
             cast(str, row.storage_path),
@@ -4687,12 +4749,21 @@ class Station:
             data=data,
             record_id=row.record_id or None,
             recorded_at=row.start_time,
+            started_at=started_at,
         )
 
     async def _standalone_event_still(
         self, event: SecurityEvent, *, timeout: float | None
     ) -> Still:
-        """A standalone device's newest event still, when it is ``event``'s."""
+        """A standalone device's newest event still, when it is ``event``'s.
+
+        No push is known to name its still on every device, so the still's time decides
+        (:data:`STANDALONE_STILL_WINDOW`). One further before the event than
+        :data:`STANDALONE_STILL_EARLY` may be an earlier event's: it counts only once the
+        event is :data:`STANDALONE_STILL_AGE` old, and not when it was already returned for
+        an earlier event, unless it lies nearer to this one or both belong to one recording
+        (``unique_id``, else ``dedupe_key``).
+        """
         if event.event_time_ms is None:
             raise UnsupportedError("the event carries no time to match a still to")
         device_sn = event.device_sn or self.serial
@@ -4709,16 +4780,32 @@ class Station:
         offset = taken.timestamp() - event.event_time_ms / 1000
         early, late = STANDALONE_STILL_WINDOW
         _LOGGER.debug(
-            "%s: newest still is %+.1fs from the event (found in %.2fs)",
+            "%s: newest still is %+.1fs from the event, %s from its session, %s from its clip"
+            " (found in %.2fs)",
             self._log_name,
             offset,
+            _from_named_second(stamp, event.session_id),
+            _from_named_second(stamp, push_clip_path(event.raw)),
             time.monotonic() - started,
         )
         if offset < early:
             raise StillNotWrittenError("the event's still is not written yet", offset=offset)
         if offset > late:
             raise RecordNotFoundError("a later event's still replaced the event's")
-        return await self.async_fetch_still(path, timeout=timeout)
+        recording = event.unique_id or event.dedupe_key
+        known_path, nearest, owner = self._event_still or (None, 0.0, None)
+        if offset < STANDALONE_STILL_EARLY and (
+            time.time() - event.event_time_ms / 1000 < STANDALONE_STILL_AGE
+            or (path == known_path and recording != owner and offset < -abs(nearest))
+        ):
+            raise StillNotWrittenError(
+                "the event's still is not written yet: the newest may be an earlier event's",
+                offset=offset,
+            )
+        still = await self.async_fetch_still(path, timeout=timeout)
+        if path != known_path or abs(offset) < abs(nearest):
+            self._event_still = (path, offset, recording)
+        return still
 
     async def async_device_zone(self) -> tzinfo | None:
         """The time zone this station's clock follows; None when the station names none, or
@@ -4749,6 +4836,13 @@ class Station:
         except (ZoneInfoNotFoundError, ValueError):
             return None
 
+    async def _image_zone(self) -> tzinfo | None:
+        """:meth:`async_device_zone` for an image call, which does not fail for a zone that
+        cannot be read, whatever a damaged zone file raises: None then too, the host's."""
+        with contextlib.suppress(Exception):
+            return await self.async_device_zone()
+        return None
+
     async def _standalone_image(self, device_sn: str) -> CameraImage:
         """A standalone device's thumbnail: its newest still by the event-count query
         (10013), which it answers where it does not answer the history list."""
@@ -4759,18 +4853,21 @@ class Station:
             )
         still = await self.async_fetch_still(summary.newest_still)
         _require_jpeg(still, "newest still")
+        stamp = _still_time(summary.newest_still)
         return CameraImage(
             source=ImageSource.THUMBNAIL,
             device_sn=device_sn,
             data=still.data,
             content_type=JPEG_CONTENT_TYPE,
-            recorded_at=_still_time(summary.newest_still),
+            recorded_at=stamp,
+            started_at=_image_start(stamp, None, await self._image_zone()),
         )
 
     async def _newest_camera_record(
-        self, device_sn: str, source: ImageSource, days: int
+        self, device_sn: str, source: ImageSource, days: int, zone: tzinfo | None
     ) -> HistoryRecord:
-        """The newest history record of ``device_sn`` carrying ``source``'s media path.
+        """The newest history record of ``device_sn`` carrying ``source``'s media path,
+        looked for from today in ``zone`` (the station's; None: the host's) back.
 
         Use the station's native camera filter where supported, and count all fresh
         returned rows for diagnostics even if the station ignores it. Rows come
@@ -4783,7 +4880,7 @@ class Station:
             scan = _HistoryScan(device_sn, "thumb_path")
         else:
             scan = _HistoryScan(device_sn, "storage_path")
-        today = datetime.now(await self.async_device_zone()).date()  # the station's own day
+        today = datetime.now(zone).date()
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
             row = await self.session.async_scan_camera_history(day, device_sn, keep=scan.usable)

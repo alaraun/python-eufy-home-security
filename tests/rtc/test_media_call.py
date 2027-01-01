@@ -755,6 +755,26 @@ async def test_a_gather_that_fails_in_the_system_hangs_up_and_closes(
     assert client.closed
 
 
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, AttributeError])
+@pytest.mark.parametrize("step", ["gather", "connect"])
+async def test_any_error_before_the_call_is_up_leaves_nothing_of_it(
+    monkeypatch: pytest.MonkeyPatch, step: str, error: type[Exception]
+) -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    failed: list[bool] = []
+
+    async def failing(**_kw: Any) -> list[str]:
+        raise error("from the ICE stack")
+
+    monkeypatch.setattr(client, step, failing)
+    before = asyncio.all_tasks()
+    with pytest.raises(error, match="from the ICE stack"):
+        await open_call(signaling, client, on_failed=lambda: failed.append(True))
+    assert (signaling.hangups, client.closed, failed) == (1, True, [True])
+    assert asyncio.all_tasks() == before
+
+
 async def test_ice_that_does_not_connect_is_a_timeout() -> None:
     signaling = StubSignaling(offer())
     client, _device = pair(connects=False)

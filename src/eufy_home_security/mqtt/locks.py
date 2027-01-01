@@ -48,6 +48,7 @@ from ..lock_commands.control import (
     LockAccount,
     LockControl,
     LockPath,
+    building,
     check_control,
     ends_wait,
     has_member_record,
@@ -264,14 +265,15 @@ class MqttLocks:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         now = self._clock()
-        request = cm2.build_on_off_request(
-            serial,
-            action,
-            cm2.Cm2User(user_id, self._user.display_name, device.short_user_id),
-            seq_num=self._sequences.next(serial),
-            time_value=cm2.lock_time(now, secrets.randbelow(100)),
-            timestamp=int(now),
-        )
+        with building(serial):
+            request = cm2.build_on_off_request(
+                serial,
+                action,
+                cm2.Cm2User(user_id, self._user.display_name, device.short_user_id),
+                seq_num=self._sequences.next(serial),
+                time_value=cm2.lock_time(now, secrets.randbelow(100)),
+                timestamp=int(now),
+            )
         state: asyncio.Future[LockState] = loop.create_future()
 
         def on_reading(taken: LockReading) -> None:

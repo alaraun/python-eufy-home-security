@@ -32,6 +32,7 @@ from eufy_home_security.testing.rtc_media import (
     TRAILER_TIME,
     VIDEO_SSRC,
     FakeRtcMediaSender,
+    aac_frame,
     annex_b,
     delta_frame,
     exp_golomb,
@@ -672,6 +673,29 @@ def test_the_live_audio_is_what_the_latest_opened_payload_shows() -> None:
     assert seen == [None, lc_, lc_, lc_, eld_, lc_]
 
 
+def test_the_audio_kind_is_logged_once_and_at_a_change(caplog: pytest.LogCaptureFixture) -> None:
+    """AAC-LC in another format than the one delivered is named with its format."""
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264), receiver()
+    lc, eld = aac_frame(), b"\x8c\x01" + bytes(40)
+    stereo = aac_frame(rate_index=3, channels=2)
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
+        feed(rx, [tx.audio_packet(lc, 0), tx.audio_packet(lc, 3072)])
+        assert caplog.messages == []  # no picture yet: nothing is handed on
+        feed(rx, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        for payload in (lc, eld, stereo):
+            feed(rx, [tx.audio_packet(payload, 0), tx.audio_packet(payload, 3072)])
+        feed(rx, [tx.audio_packet(b"\xff", 6144)])  # too short to tell
+    silent = "not delivered, the view stays silent while the camera sends it"
+    assert caplog.messages == [
+        "RTC live call audio is AAC-LC: delivered",
+        f"RTC live call audio is AAC-ELD: {silent}",
+        f"RTC live call audio is AAC-LC (48000 Hz x2): {silent}",
+    ]
+    assert rx.audio_log.summary() == (
+        "audio: 2 AAC-LC, 2 AAC-ELD (not delivered), 2 AAC-LC (not delivered), 3 dropped"
+    )
+
+
 def test_audio_that_does_not_open_is_counted_and_logged_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -683,6 +707,7 @@ def test_audio_that_does_not_open_is_counted_and_logged_once(
     assert [r.getMessage() for r in caplog.records] == [
         "RTC audio not opened: RTC audio failed authentication"
     ]
+    assert rx.audio_log.summary() == "audio: 3 dropped"
 
 
 def test_a_parameter_set_that_does_not_open_is_logged_with_its_type_and_size(
@@ -1706,3 +1731,10 @@ def test_a_keyframe_whose_slice_header_goes_with_the_trailer_is_dropped(sets: bo
     nals = [*(keyframe(codec)[:2] if sets else []), h264_nal(5, bytes(4))]
     assert feed(rx, tx.access_unit(nals, 3000)) == []
     assert rx.stats.keyframes_incomplete == 1
+
+
+def test_audio_refused_for_its_trailer_is_counted_as_dropped() -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264), receiver(trailer_channel=5)
+    feed(rx, [tx.audio_packet(aac_frame(), 0)])
+    assert rx.stats.audio_mismatched == 1
+    assert rx.audio_log.summary() == "audio: 1 dropped"

@@ -550,7 +550,7 @@ class KcpDataChannel:
             self._fail(exc)
 
     async def close(self) -> None:
-        """Stop the channel's tasks and close the transport."""
+        """Stop the channel's tasks and close the transport, also when cancelled meanwhile."""
         if self._closed:
             return
         self._closed = True
@@ -559,5 +559,7 @@ class KcpDataChannel:
         tasks = [*self._tasks, *([self._kicker] if self._kicker is not None else [])]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self._transport.close()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await self._transport.close()

@@ -178,6 +178,20 @@ def test_a_record_too_short_for_its_stream_type_is_no_news() -> None:
     assert media.live_audio_of(bytes([2, 0, 0, 0, 10, 0]), b"\x02\0\0", None) is None
 
 
+@pytest.mark.parametrize(
+    ("subheader", "payload", "label"),
+    [
+        (bytes([2, 0, 0, 0, 10, 0]), bytes([1, 0, 0, 0, 0, 2]) + bytes(10), "other, stream type 2"),
+        (bytes([1, 0, 0, 0, 10, 3]), bytes(5), "g711"),
+        (None, bytes(16), "aac, stream type 0"),
+    ],
+)
+def test_the_label_of_an_audio_record_holds_format_fields_only(
+    subheader: bytes | None, payload: bytes, label: str
+) -> None:
+    assert media.audio_record_label(subheader, payload) == label
+
+
 def test_a_clear_record_without_a_subheader_or_flag_is_a_keyframe_by_its_first_nal() -> None:
     def record(body: bytes) -> bytes:
         return struct.pack("<I", len(body)) + bytes(18) + body
@@ -222,6 +236,13 @@ def test_the_variant_label_names_the_media_kind() -> None:
     assert media.media_variant_label(FrameType.VIDEO_FRAME, b"", sub) == "video:rsa_prefix"
     assert media.media_variant_label(FrameType.AUDIO_FRAME, b"", sub) == "audio:aac"
     assert media.media_variant_label(FrameType.CMD_TRANSFER, b"", sub) is None
+
+
+@pytest.mark.parametrize("stream_type", [2, 7])
+def test_the_label_of_undecoded_audio_names_its_stream_type(stream_type: int) -> None:
+    payload = bytes([0] * 5 + [stream_type] + [0] * 10)
+    label = media.media_variant_label(FrameType.AUDIO_FRAME, payload, bytes([2, 0, 0, 0, 0, 0]))
+    assert label == f"audio:other:{stream_type}"
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,5 @@
 """Overlapping device lists: of two that a discovery or a cloud-state refresh obtained, the one
-obtained first is never applied over the other."""
+obtained or asked for first is never applied over the other."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from eufy_home_security import client as client_module
 from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.models import CloudDevice
-from eufy_home_security.events import DevicesChanged, Event, StationsChanged
+from eufy_home_security.events import DeviceListFetched, DevicesChanged, Event, StationsChanged
 from eufy_home_security.exceptions import CommunicationError, SessionReplacedError, StorageError
 from eufy_home_security.identity import StationClaims
 from eufy_home_security.p2p.transport import ConnectPath
@@ -181,6 +181,46 @@ async def test_a_list_obtained_earlier_is_not_applied_over_a_newer_one(
         DevicesChanged(station_sn=HOME, added=(NEW_CAMERA,), firmware=(CAMERA,))
     ]
     assert answer == (0 if older == "refresh" else [home.eufy.stations[HOME]])
+    await home.eufy.async_close()
+
+
+@pytest.mark.parametrize("newer", CALLS)
+@pytest.mark.parametrize("older", CALLS)
+async def test_a_list_asked_for_earlier_and_answered_last_changes_nothing(
+    older: str, newer: str
+) -> None:
+    home = Home()
+    await home.eufy.async_discover()
+    held = home.cloud.hold()
+    first = home.start(older)
+    await reached(held.read)
+    home.rename("Back")
+    await home.call(newer)
+    changes = home.changes()
+    assert changes == [DevicesChanged(station_sn=HOME, firmware=(CAMERA,))]
+    held.release()
+    await within(first)
+    assert home.names() == {"Back"}
+    assert home.changes() == changes
+    await home.eufy.async_close()
+
+
+@pytest.mark.parametrize("older", CALLS)
+async def test_an_overtaken_call_tells_the_scopes_the_newer_list_leaves_out(
+    older: str, waits: Waits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = Home()
+    home.cloud.region_devices["us"] = [station_device(GARAGE, name="Garage")]
+    await home.eufy.async_discover(rescan_regions=True)
+    held = waits.hold("locks" if older == "discover" else "settings")
+    first = home.start(older)
+    await reached(held.reached)
+    home.events.clear()
+    monkeypatch.setattr(home.eufy.cloud, "regions_with_session", lambda: ["eu"])
+    await home.eufy.async_refresh_cloud_state(login=False)
+    held.release()
+    await within(first)
+    assert home.events == [DeviceListFetched(left_out=("us",))] * 2
     await home.eufy.async_close()
 
 

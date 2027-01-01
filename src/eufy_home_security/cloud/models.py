@@ -422,8 +422,9 @@ class CloudDevice:
         standalone camera), as opposed to a hub.
 
         The cloud tells them apart by ``parent_sn``: a T8170 standalone camera names its
-        own serial, a HomeBase 3 leaves it empty. A standalone device labels its one
-        parameter block with its ``device_type`` instead of the station's 255.
+        own serial, a HomeBase 3 leaves it empty. A standalone device labels its
+        parameters with its ``device_type`` or other numbers, not only the station's 255
+        (:class:`~..p2p.params.OwnBlocks`).
         """
         return self.is_station and self.station_sn == self.device_sn
 
@@ -671,7 +672,62 @@ class CloudInvite:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class PendingInvites:
+class CountryTrial:
+    """What eufy lists for the login countries of
+    :meth:`~eufy_home_security.EufySecurity.async_try_countries`, against what the client
+    lists now."""
+
+    countries: tuple[str, ...]
+    """The codes to pass as ``country``, the login country first."""
+    added: tuple[CloudDevice, ...]
+    """The devices that come."""
+    removed: tuple[CloudDevice, ...]
+    """The devices that go: no country tried lists them."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ScopeCoverage:
+    """The login scopes (a region, or an extra country's ``<region>:<country>``) one read
+    covered, each in one field, in login-scope order."""
+
+    answered: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    not_asked: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+    suspended: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Whether every login scope answered except the refused and suspended ones, which
+        no login or device list asks until a rescan."""
+        return not self.failed and not self.not_asked
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceListScopes(ScopeCoverage):
+    """The login scopes a fetched device list covers
+    (:attr:`~eufy_home_security.EufySecurity.device_list_scopes`).
+
+    ``answered``: the list has the scope's answer. ``failed``: asked without a login, and the
+    cloud no longer accepts its session; also the scope of a country not asked for any more
+    whose list failed. ``not_asked``: no usable session, and the fetch was not to log in there.
+    ``refused``: the cloud refused its login
+    (:meth:`~.api.EufyCloudApi.refused_regions`). ``suspended``: its last device list was
+    empty, so it has no device in this one. A changed country that is not in use yet
+    (:attr:`~.status.CloudStatus.countries_waiting`) is in ``refused`` when eufy refused it,
+    else in ``not_asked`` (by its code while its cluster is not known): the list has none of
+    its devices.
+    """
+
+    @property
+    def left_out(self) -> tuple[str, ...]:
+        """The scopes without a new answer whose devices, if any, are in the list as the
+        scope listed them last."""
+        return (*self.failed, *self.not_asked, *self.refused)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PendingInvites(ScopeCoverage):
     """One read of the invitations the account has not accepted, and the login scopes it
     covered (:meth:`~eufy_home_security.EufySecurity.async_read_pending_invites`).
 
@@ -687,17 +743,6 @@ class PendingInvites:
     """
 
     invites: tuple[CloudInvite, ...] = ()
-    answered: tuple[str, ...] = ()
-    failed: tuple[str, ...] = ()
-    not_asked: tuple[str, ...] = ()
-    refused: tuple[str, ...] = ()
-    suspended: tuple[str, ...] = ()
-
-    @property
-    def complete(self) -> bool:
-        """Whether every login scope answered except the refused and suspended ones, which
-        no login or device list asks until a rescan."""
-        return not self.failed and not self.not_asked
 
     def covers(self, regions: Iterable[str]) -> bool:
         """Whether the read is :attr:`complete` and none of ``regions`` (an earlier read's

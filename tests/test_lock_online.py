@@ -1096,15 +1096,14 @@ def test_a_lock_behind_a_station_this_client_does_not_build(
         cloud = FakeCloud(devices=[lock, hub] if listed == "same-region" else [lock])
         if listed in ("other-region", "refused-region"):
             cloud.region_devices["us"] = [hub]
-        account = Account(monkeypatch, cloud=cloud, include={HUB_SN: Reach.REMOTE})
+        store = MemoryStore()
+        if listed == "refused-region":  # it listed the station in an earlier run
+            earlier = Account(monkeypatch, cloud=cloud, store=store)
+            await earlier.eufy.async_discover(refresh=True)
+            await earlier.eufy.async_close()
+        account = Account(monkeypatch, cloud=cloud, store=store, include={HUB_SN: Reach.REMOTE})
         if listed == "refused-region":
-            hub["params"][0]["param_value"] = ""  # said nothing while it was still listed
-            await account.eufy.async_discover(refresh=True)
             monkeypatch.setattr(account.eufy.cloud, "refused_regions", lambda: ["us"])
-            for cached in account.eufy.cache.cached_devices() or ():
-                for param in cached.get("params", ()):
-                    if cached["device_sn"] == HUB_SN:
-                        param["param_value"] = "0"
         await account.start()
         assert (HUB_SN in account.eufy.remote_stations) is (listed != "unlisted")
         await asyncio.sleep(2 * MINUTE)
@@ -1458,7 +1457,8 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         paired = entry("T8160P2000000001", None, HUB_SN, p1131="1") | {"device_type": 19}
         hub = entry(HUB_SN, "1", p1224="1") | {"parent_sn": None, "p2p_did": SYNTHETIC.did}
         safe = own_station("T7400P2000000001", "1", p1131="1")
-        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe)
+        unbundled = own_station("T8360P2000000001", "1", p1131="1", p2111="0")
+        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe, unbundled)
         await account.eufy.async_discover(refresh=True)
         account.cloud.set_online_status(LOCK_SN, hub_status="0", device_status="0")
         await account.eufy.async_refresh_cloud_state()
@@ -1479,6 +1479,8 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         found = _reported(report, "T8170P2000000001")
         assert found["online"] is None
         assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "0", 1131: "1"}
+        found = _reported(report, "T8360P2000000001")
+        assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "1", 1131: "1"}
         for serial in ("T8410P2000000001", "T8160P2000000001", HUB_SN, safe["device_sn"]):
             assert _reported(report, serial)["status_params"] == []
         assert "private" not in json.dumps(report)

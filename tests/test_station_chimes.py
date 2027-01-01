@@ -21,6 +21,7 @@ from eufy_home_security.events import ParamChanged, StationStateChanged
 from eufy_home_security.exceptions import (
     ChimeLimitError,
     CommandNotAppliedError,
+    CurrentValueUnknownError,
     UnsupportedError,
 )
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
@@ -319,7 +320,7 @@ async def test_a_write_without_the_doorbell_s_parameters_is_refused(
 ) -> None:
     """The merge must start from what the doorbell holds: no fresh block, no write."""
     del fake.params[1]
-    with pytest.raises(CommandNotAppliedError):
+    with pytest.raises(CurrentValueUnknownError):
         await hub.async_set_chime_tone(DOORBELL, MINI, 1)
     assert not _sent(fake)
 

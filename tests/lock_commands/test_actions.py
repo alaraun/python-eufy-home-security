@@ -32,5 +32,14 @@ def test_cbc_round_trip_and_errors() -> None:
 
 def test_hex_bytes_left_pads_an_odd_length() -> None:
     assert actions.hex_bytes("abc", "x") == bytes.fromhex("0abc")
-    with pytest.raises(ValueError, match="x is not hex"):
+    with pytest.raises(actions.LockDataError, match=r"the x is not hex$"):
         actions.hex_bytes("zz", "x")
+
+
+def test_a_body_entry_holds_255_bytes() -> None:
+    assert len(actions.hex_bytes("00" * 255, "x")) == 255
+    assert len(actions.utf8_entry("é" * 127 + "e", "x")) == 255
+    with pytest.raises(actions.LockDataError, match="the x is 256 bytes"):
+        actions.hex_bytes("00" * 256, "x")
+    with pytest.raises(actions.LockDataError, match="the x is 256 bytes"):
+        actions.utf8_entry("é" * 128, "x")

@@ -18,12 +18,14 @@ from ..exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     CommunicationError,
+    CurrentValueUnknownError,
     DeviceTimeoutError,
     EufySecurityError,
     HandshakeError,
     InviteCodeError,
     LoginChallengeError,
     LoginLimitedError,
+    LoginRefusedError,
     LoginVerificationError,
     ProtocolError,
     RateLimitedError,
@@ -32,22 +34,13 @@ from ..exceptions import (
     StationUnreachableError,
     UnsupportedConnInitError,
     UnsupportedError,
+    _PasswordUnsentError,
 )
+from . import render
 from .commands import COMMANDS, Context, Prompt
 from .config import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_USAGE, UsageError
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
-
-
-def _duration(seconds: float | None) -> str:
-    """``retry_after`` for a person: "40 s", "25 min", "2.0 h", or "a while"."""
-    if seconds is None:
-        return "a while"
-    if seconds < 90:
-        return f"{seconds:.0f} s"
-    if seconds < 90 * 60:
-        return f"{seconds / 60:.0f} min"
-    return f"{seconds / 3600:.1f} h"
 
 
 def _describe_handshake_error(exc: HandshakeError) -> str:
@@ -70,6 +63,19 @@ def _describe_handshake_error(exc: HandshakeError) -> str:
     )
 
 
+def _describe_not_applied(exc: CommandNotAppliedError) -> str:
+    if isinstance(exc, CurrentValueUnknownError):
+        return (
+            f"{exc}. Nothing was sent: the current value is not known. Try again once the "
+            "device reports"
+        )
+    return (
+        f"{exc}. The station silently drops commands whose account id is not the "
+        "station owner's; a shared member must send the owner's id (the library "
+        "fetches it from the cloud — try again after `eufy-security devices`)"
+    )
+
+
 def describe_error(exc: EufySecurityError) -> str:
     """A one-line, actionable message for a library error."""
     match exc:
@@ -81,13 +87,13 @@ def describe_error(exc: EufySecurityError) -> str:
         case LoginLimitedError():
             return (
                 f"the eufy cloud is not taking logins for this account ({exc}); the next login "
-                f"is allowed in {_duration(exc.retry_after)} — repeated failed logins lock the "
+                f"is allowed in {render.duration(exc.retry_after)} — repeated failed logins lock the "
                 "account for 24 h"
             )
         case RateLimitedError():
             return (
                 f"the eufy cloud is rate-limiting this account ({exc}); nothing is sent to it "
-                f"for {_duration(exc.retry_after)} — repeated failed logins lock the account "
+                f"for {render.duration(exc.retry_after)} — repeated failed logins lock the account "
                 "for 24 h"
             )
         case SessionReplacedError():
@@ -101,23 +107,26 @@ def describe_error(exc: EufySecurityError) -> str:
                 f"the eufy cloud refused the verification code ({exc}); the password is kept. "
                 "Run `eufy-security login` again for a new code"
             )
+        case LoginRefusedError():
+            return (
+                f"the eufy cloud refused the login ({exc}) without naming the e-mail or "
+                "password wrong — run `eufy-security login` later"
+            )
         case SessionRejectedError():
             return (
-                f"the eufy cloud refused the session right after a fresh login ({exc}); the "
-                "e-mail and password were accepted — retry later"
+                f"the eufy cloud refuses the session of the last login ({exc}); the e-mail "
+                "and password were accepted — retry later, or run `eufy-security login` for "
+                "a new session"
             )
         case AuthenticationError():
-            return f"the eufy cloud rejected the login ({exc}); check the e-mail and password"
+            rejected = f"the eufy cloud rejected the login ({exc}); check the e-mail and password"
+            return render.REFUSED_BEFORE if isinstance(exc, _PasswordUnsentError) else rejected
         case InviteCodeError():
             return f"{exc}: ask the inviter for the invitation's code"
         case CloudError():
             return f"eufy cloud error: {exc}"
         case CommandNotAppliedError():
-            return (
-                f"{exc}. The station silently drops commands whose account id is not the "
-                "station owner's; a shared member must send the owner's id (the library "
-                "fetches it from the cloud — try again after `eufy-security devices`)"
-            )
+            return _describe_not_applied(exc)
         case AccountRejectedError():
             return (
                 f"the station does not accept this account: {exc}. Check in the eufy app "

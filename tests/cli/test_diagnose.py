@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import os
 import stat
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -371,6 +372,15 @@ def test_a_private_file_is_not_written_through_a_symlink(tmp_path: Path) -> None
     with pytest.raises(OSError, match="symbolic link"):
         commands._write_json(link, {"secret": 1}, private=True)
     assert target.read_text() == "{}"
+
+
+def test_a_private_file_is_written_where_the_os_has_no_nofollow_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    path = tmp_path / "report.secrets.json"
+    commands._write_json(path, {"secret": 1}, private=True)
+    assert json.loads(path.read_text()) == {"secret": 1}
 
 
 DOCS = Path(__file__).resolve().parents[2] / "docs" / "how-to" / "diagnose-rtc.md"

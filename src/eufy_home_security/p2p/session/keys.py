@@ -33,6 +33,9 @@ class SessionKeys:
         """Whether the last RSA handshake left no session key: no cipher named, or no
         usable RSA key for it (none served, or one that does not parse). The session
         then runs under the static key."""
+        self.key_unasked = False
+        """Whether that key is only missing because the cloud could not be asked again: a
+        re-fetch the cooldown refused, which a failed fetch starts too."""
         self.static_key: bytes | None = None
         self.session_key: bytes | None = None
         """The GCM session key of an ECIES handshake."""
@@ -85,6 +88,13 @@ class SessionKeys:
             return not self.static_key_session
         return self.session_key is not None
 
+    @property
+    def own_key(self) -> bool | None:
+        """See :attr:`StationSession.own_key`."""
+        if self.holds_own_key:
+            return True
+        return False if self.static_key_session and not self.key_unasked else None
+
     def ecb_key(self, frame: Frame) -> bytes | None:
         """The key of an ECB-tagged station frame: the RSA session's key when its
         encryption type (subheader byte 3) is 2, else the static key."""
@@ -101,6 +111,12 @@ class SessionKeys:
             and frame.cipher == FrameCipher.ECB
             and frame_encryption(frame.subheader) == FRAME_SESSION_ECB
         )
+
+    def under_own_key(self, frame: Frame) -> bool:
+        """Whether a decoded ``frame`` names a key only the session holds: GCM, or an RSA
+        session's own key (:meth:`session_ecb_frame`). The latter has no tag: it proves the
+        origin of a body that parses as JSON, not of a binary one, which any block gives."""
+        return frame.cipher == FrameCipher.GCM or self.session_ecb_frame(frame)
 
     def session_key_frame(self, frame: Frame) -> bool:
         """Whether ``frame`` is ECB under an RSA session's key: encryption type 2, or

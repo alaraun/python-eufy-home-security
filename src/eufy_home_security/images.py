@@ -24,6 +24,7 @@ dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Final
 
@@ -129,6 +130,13 @@ class CameraImage:
     """The history record the image belongs to; None for a live image."""
     recorded_at: str | None = None
     """The record's ``start_time`` as the station wrote it (station-local time)."""
+    started_at: datetime | None = None
+    """:attr:`recorded_at` as an aware time, at a fixed UTC offset: read in the record's own
+    offset, else in the station's zone
+    (:meth:`~eufy_home_security.station.Station.async_device_zone`), else in the host's; in
+    an hour that zone repeats (a clock set back), its first pass. None where
+    :attr:`recorded_at` is None (a detection's image, whose event carries the time, and a
+    live one) or is no time."""
     preset: int | None = None
     """The preset slot a pan/tilt camera was turned to for this live image, else None."""
     width: int | None = None
@@ -148,6 +156,7 @@ class CameraImage:
         codec: VideoCodec | None = None,
         record_id: int | None = None,
         recorded_at: str | None = None,
+        started_at: datetime | None = None,
         preset: int | None = None,
         width: int | None = None,
         height: int | None = None,
@@ -162,6 +171,7 @@ class CameraImage:
             content_type=shown.content_type,
             record_id=record_id,
             recorded_at=recorded_at,
+            started_at=started_at,
             preset=preset,
             width=width,
             height=height,
