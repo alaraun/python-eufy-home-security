@@ -233,7 +233,7 @@ def grid_view(channels: Sequence[int], product_code: str | None) -> LiveView:
         audio_chn=-1,
         station_video_type=int(CameraId.FIXED),
         pip_cord=None,
-        view_mode=int(ViewMode.DEFAULT),
+        view_mode=None,
     )
 
 

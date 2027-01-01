@@ -388,8 +388,11 @@ bound of their own: the owner id's cloud read, the end of the live views a re-lo
 up, another open's data call, and a second one the open places when the first one ended
 before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
-_GRID_CHANNEL: Final = -1
-"""The key of a live grid among the opens under way, which are kept by camera channel."""
+_GRID_CHANNEL: Final = 20
+"""The channel a live grid's open names, in the command and its header: the eufy app's
+multi-camera page belongs to no camera."""
+_GRID_STOP_CHANNEL: Final = 0
+"""The channel a live grid's stop names, as the app's multi-camera page sends it."""
 RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
 opened for itself on that camera to end (library choice, above
@@ -3465,7 +3468,7 @@ class Station:
         device = self._device_on_channel(channels[0])
         if device is None:
             raise UnsupportedError(_NOT_PAIRED, device_sn=device_sns[0])
-        return await self._rtc_view(device, channels[0], view)
+        return await self._rtc_view(device, _GRID_CHANNEL, view)
 
     async def _session_live(
         self, channel: int, *, lens_view: LensView | None = None, **kwargs: Any
@@ -3742,8 +3745,7 @@ class Station:
             slot.refuse()
         opening = _ViewOpen()
         torn_down = self._rtc_teardowns()
-        opens_of = _GRID_CHANNEL if isinstance(lens_view, LiveView) else channel
-        opens = self._rtc_view_opens.setdefault(opens_of, [])
+        opens = self._rtc_view_opens.setdefault(channel, [])
         opens.append(opening)
         awaited = f"a live image's call on channel {channel}"
         try:
@@ -3777,7 +3779,7 @@ class Station:
             opening.done.set()
             opens.remove(opening)
             if not opens:
-                del self._rtc_view_opens[opens_of]
+                del self._rtc_view_opens[channel]
 
     def _rtc_teardowns(self) -> list[_ViewOpen]:
         """The live view opens that were cancelled or failed and are still torn down."""
@@ -3886,11 +3888,13 @@ class Station:
 
             encrypted = seals_frames(self.serial, firmware)
             on_slot["hold"] = hold
+        stop_channel = channel if grid is None else _GRID_STOP_CHANNEL
+        stop_command = rtc_stop_command(stop, stop_channel, account_id, route_of=route_of(marks[1]))
         order = next(self._open_order)
         stream = await opener.open(
             channel=channel,
             open_command=open_command,
-            stop_command=rtc_stop_command(stop, channel, account_id, route_of=route_of(marks[1])),
+            stop_command=replace(stop_command, channel=stop_channel),
             encrypted=encrypted,
             sealed=seals_commands(self.serial, firmware),
             **on_slot,

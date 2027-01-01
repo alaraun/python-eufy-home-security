@@ -127,7 +127,24 @@ async def test_the_open_is_the_stations_whatever_camera_comes_first(
     assert forms[0] == forms[1]
     async with asyncio.timeout(15), await station.async_open_live(CAMERAS[1]) as stream:
         assert (await anext(stream)).is_keyframe
-    assert set(opens(device)[-1]["payload"]) == forms[0]  # the multi-camera open
+    single = set(opens(device)[-1]["payload"]) - {"view_mode"}  # the app's page names none
+    assert single == forms[0]  # the multi-camera open
+
+
+@pytest.mark.parametrize("serial", [NVR, PRO], indirect=True)
+async def test_the_open_and_stop_are_those_of_the_apps_page(
+    station: Station, device: FakeLiveDevice
+) -> None:
+    """Whatever cameras it names, in the order they were asked for."""
+    payload = (await shown(station, (CAMERAS[2], CAMERAS[0]), device))["payload"]
+    opened, stopped = (json.loads(plain) for _, _, plain in device.commands[-2:])
+    assert opened["mChannel"] == 20
+    assert payload["chn_list"] == [
+        {"cameraType": 0, "chn": 2, "index": 0, "sensor": 0},
+        {"cameraType": 0, "chn": 0, "index": 1, "sensor": 0},
+    ]
+    assert "view_mode" not in payload
+    assert (stopped["cmd"], stopped["payload"]) == (1004, {"channel": 0})
 
 
 @pytest.mark.parametrize("serial", [PRO], indirect=True)
