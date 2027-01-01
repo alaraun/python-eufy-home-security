@@ -3404,8 +3404,9 @@ directions** (measured):
 
 Each step lands on a keyframe with fresh parameter sets, and the broadcast follows a
 size change (below), so **by default the stream starts at the first keyframe** and the
-ramp plays out in the viewer: a T8170 shows 1280×720 first and sharpens twice. HA's
-stream worker carries both recorded ramps with every segment decoding.
+ramp plays out in the viewer: a T8170 shows 1280×720 first and sharpens twice. In HA's
+HLS player an H.265 picture is scrambled from the first step on (HA 2026.10 and later,
+below).
 
 With `on_resize="end"` a ramp step would end the stream, so that policy waits for the
 size to hold for a settle window first (`SETTLE_STATION` = 2.5 s, `SETTLE_STANDALONE` =
@@ -3419,17 +3420,35 @@ picture size mid-stream. MPEG-TS carries no picture size, so the broadcast keeps
 same muxer and resumes the video at the first keyframe of the new size, behind fresh
 tables; that keyframe becomes the `header` for later subscribers. At most one frame
 (67 ms at 15 fps) is dropped; audio keeps flowing. Measured against the consumers with
-recorded T8170 zoom streams:
+recorded T8170 zoom streams (the first row with a T8170 opening ramp):
 
 | consumer | result |
 |---|---|
-| HA `stream` worker (PyAV → fMP4 → HLS) | carries on: one discontinuity sequence, no `StreamEndedError`, every segment decodes |
-| HLS in Chrome (MSE, init from the first segment) | plays through both changes, 0 dropped, 0 corrupted frames |
+| HA `stream` worker (PyAV → fMP4 → HLS), H.265, HA 2026.10 and later | carries on with no error, but **the picture is scrambled after the change** |
+| the same with HA 2026.9 | every segment decodes; Chrome (MSE) plays through both changes, 0 dropped, 0 corrupted frames |
 | go2rtc 1.9.14 → WebRTC H.265 in Chrome | follows both changes in the same session, 0 dropped frames, no reconnect |
 | go2rtc 1.9.14 → fMP4 (`stream.mp4`) | carries on, decodes at both sizes |
 
-HA's fMP4 init keeps the size of the first segment; players take the size from the
-in-band parameter sets, which is what the table above measures.
+HA's HLS has one fMP4 init, made from the first segment. HA 2025.12 to 2026.9 tagged H.265
+as `hev1`, which keeps the parameter sets in the samples, so a player took the new size
+from them. HA 2026.10 and later tag it `hvc1`, as Apple devices require: the muxer then
+takes the parameter sets out of the samples, and every frame after a change is decoded with
+those of the first size, also for a viewer who opens HLS later in the same stream. A
+recorded T8170 ramp remuxed this way kept none of them, and all its frames decoded at
+1280×720. HA's own recordings (`camera.record`) are made from the same segments and are
+scrambled the same way; its snapshots decode the camera's keyframe and are not affected.
+H.264 keeps its parameter sets in the samples. A viewer on go2rtc's WebRTC is not affected;
+HA shows HLS until WebRTC plays and wherever it does not (Firefox has no H.265 over
+WebRTC). The fix belongs in HA's `stream` component ([core PR
+186371](https://github.com/home-assistant/core/pull/186371), not merged).
+
+Until then an explicit `settle=` longer than the camera holds any one size of its ramp
+(about 4.3 s on a T8170, so `SETTLE_STANDALONE`; `SETTLE_STATION` is too short for a T8170
+behind a HomeBase) keeps the opening steps out of the stream. The broadcast is shared, so
+go2rtc's WebRTC viewers start later too. A zoom or a go-to that changes the picture size
+still scrambles the picture. `on_resize="end"` is not known to help an open HLS player: HA
+reconnects after 10 s and marks a discontinuity, but the playlist names the same init URL,
+which serves the old init until the segments from before the change are gone.
 
 With `on_resize="end"` the subscribers' stream ends at the change
 and `ended_by_resize` says so (`error` stays `None`). Add `resize_grace=` seconds to keep
