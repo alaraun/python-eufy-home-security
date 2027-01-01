@@ -2961,14 +2961,14 @@ class Station:
     async def _split_number(
         self, setting: Setting, param: int, ctx: WriteContext
     ) -> tuple[str | None, bool]:
-        """The number ``setting`` shares with another one, and whether the device's dump
-        carries it, from a fresh read.
+        """The number or bit mask ``setting`` shares with others, and whether the device's
+        dump carries it, from a fresh read.
 
         Where no dump ever carried it, it is the last known value (:meth:`_param_report`:
-        the cloud's copy, a notify, this library's own write), or None when there is none,
-        which counts as 0 as in the eufy app. A read without the device, or without a number
-        an earlier dump carried, is incomplete: it is repeated, then
-        :class:`CurrentValueUnknownError`."""
+        the cloud's copy, a notify, this library's own write), or None when there is none:
+        a shared number then counts as 0 as in the eufy app, a mask is refused. A read without
+        the device, or without a number an earlier dump carried, is incomplete: it is repeated,
+        then :class:`CurrentValueUnknownError`."""
         carried = self.session.dump_has_carried(ctx.channel, param)
         for attempt in range(READBACK_ATTEMPTS):
             if attempt:
