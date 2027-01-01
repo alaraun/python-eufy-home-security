@@ -63,7 +63,8 @@ class FakeLock:
     An accepted command moves the lock to the asked state, or to ``move_to`` (a lock-state
     code: 5 stops between positions), and the lock reports it unless ``report`` is False:
     a 1940 lock in its status report, the others in a parameter dump, or a 1961 lock with
-    ``status_1955`` in its 1955 notify (:meth:`send_status`). ``mismatch_first``
+    ``status_1955`` in its 1955 notify (:meth:`send_status`) and a 1911 lock with
+    ``status_1911`` in its 1911 notify (:meth:`send_status_1911`). ``mismatch_first``
     sends an answer to another request before the real one; ``seq_report`` answers the
     next command with a sequence report of that number while the station refuses it (-151);
     a 1940 client resends, a 1961 one fails.
@@ -71,7 +72,7 @@ class FakeLock:
     the station sends no result for a 1961 command (only its acknowledgement).
     ``seq_after_answer`` sends a sequence report of that number naming the on/off command
     right after a 1940 answer.
-    ``status_code`` is the code of a 1940 lock's status report (0: a state).
+    ``status_code`` is the code of a 1940 or 1911 lock's status report (0: a state).
     ``station_sn`` and ``admin_user_id`` key a 1911 blob (the station's serial and the owner's
     user id); the station takes a blob that does not open under them and the lock stays silent.
     ``pass_error`` makes the station report that the frame did not reach the lock.
@@ -100,6 +101,7 @@ class FakeLock:
     admin_user_id: str = ""
     pass_error: bool = False
     status_1955: bool = False
+    status_1911: bool = False
     ecc_key: ec.EllipticCurvePrivateKey = field(
         default_factory=lambda: ec.generate_private_key(ec.SECP256R1())
     )
@@ -187,6 +189,26 @@ class FakeLock:
             device_channel=self.channel,
         )
 
+    def send_status_1911(self, station: FakeStation, *, body: bytes | None = None) -> None:
+        """The status notify (1911, ``lock_cmd`` 18) a Bluetooth lock sends by itself: its
+        ``status_code``, a battery level and its ``state_code``, or ``body`` in their place,
+        sealed under the station lock key. Only the frame names the lock, by its channel."""
+        station.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": ble.COMMAND_1911, "payload": self.status_1911_payload(body)},
+            device_channel=self.channel,
+        )
+
+    def status_1911_payload(self, body: bytes | None = None) -> dict[str, Any]:
+        """The ``payload`` object of :meth:`send_status_1911`."""
+        key = ble.station_lock_key(self.admin_user_id, self.station_sn)
+        plain = self._status_body() if body is None else body
+        sealed = cbc_encrypt(plain, key, serial_iv(self.station_sn))
+        return {"lock_cmd": 18, "lock_payload": base64.b64encode(sealed).decode()}
+
+    def _status_body(self) -> bytes:
+        return bytes([self.status_code, 0xA1, 1, 90, 0xA2, 1, self.state_code])
+
     def _on_1940(self, station: FakeStation, payload: Mapping[str, Any]) -> None:
         time_field = payload["time"]
         if "version" in payload:
@@ -243,9 +265,7 @@ class FakeLock:
         state = self._moved(action)
         station.params.setdefault(self.channel, {})[self.state_param] = str(state)
         if self.report:
-            status = sealed(
-                cm2.STATUS_COMMAND, bytes([self.status_code, 0xA1, 1, 90, 0xA2, 1, state])
-            )
+            status = sealed(cm2.STATUS_COMMAND, self._status_body())
             self._through(station, cm2.P2P_COMMAND, {"lock_payload": status, "time": time_text})
 
     def _on_1961(self, station: FakeStation, obj: Mapping[str, Any]) -> None:
@@ -309,7 +329,10 @@ class FakeLock:
         )
         if self.answer_code == 0:
             self._moved(action)
-            self._report_param(station)
+            if not self.status_1911:
+                self._report_param(station)
+            elif self.report:
+                self.send_status_1911(station)
 
     def _on_1930(self, station: FakeStation, payload: Mapping[str, Any]) -> None:
         raw = bytes.fromhex(payload["lock_payload"])

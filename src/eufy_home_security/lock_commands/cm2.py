@@ -68,8 +68,8 @@ _TIME_FIELD_IV: Final = b"OCK_WORLD'S_NO.1"
 _TIME_FIELD_USER_LEN: Final = 40
 _MAX_NOISE: Final = 99
 _SIGNED_HEX: Final = re.compile(r"[+-]?[0-9a-fA-F]+")
-_TAG_BATTERY: Final = 0xA1
-_TAG_STATE: Final = 0xA2
+TAG_BATTERY: Final = 0xA1
+TAG_STATE: Final = 0xA2
 _INT32: Final = range(-(2**31), 2**31)
 
 _RESULTS: Final = {
@@ -351,7 +351,12 @@ def parse_status_report(
     frame = _frame(answer)
     if (frame.function_type, frame.command) != (FUNCTION_TYPE, STATUS_COMMAND):
         return None
-    body = _open_body(frame, answer, serial=serial, user_id=user_id, hkdf=hkdf)
+    return read_status_body(_open_body(frame, answer, serial=serial, user_id=user_id, hkdf=hkdf))
+
+
+def read_status_body(body: bytes) -> LockStatusReport:
+    """The status report in an opened, non-empty body: a code byte, then the battery level
+    (:data:`TAG_BATTERY`) and lock-state (:data:`TAG_STATE`) entries."""
     return LockStatusReport(
-        code=body[0], state_code=_entry(body, _TAG_STATE), battery=_entry(body, _TAG_BATTERY)
+        code=body[0], state_code=_entry(body, TAG_STATE), battery=_entry(body, TAG_BATTERY)
     )

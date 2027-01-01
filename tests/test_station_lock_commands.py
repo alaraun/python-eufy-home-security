@@ -38,7 +38,7 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     UnsupportedError,
 )
-from eufy_home_security.lock_commands import cm2, control
+from eufy_home_security.lock_commands import ble, cm2, control
 from eufy_home_security.lock_commands.actions import LockAction, LockReply, LockResult
 from eufy_home_security.lock_commands.control import LockPath
 from eufy_home_security.models import FrameCipher
@@ -3583,5 +3583,514 @@ async def test_only_the_1955_notify_is_read_as_a_status_report(fake: FakeStation
         assert _reading(station) == (LockState.LOCKING, LockStateSource.COMMAND)
         lock.send_status(fake, trigger=2)
         assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+# ── the 1911 locks' own status report (lock_cmd 18) ──────────────────────────
+
+
+def _status_1911(**changes: Any) -> FakeLock:
+    return _fake_1911(status_1911=True, **changes)
+
+
+async def _by_report(command: asyncio.Task[LockState]) -> LockState:
+    """The command's state, given by a report: long before the wait for one runs out."""
+    async with asyncio.timeout(1.5):
+        return await command
+
+
+def _status_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    lines = [r.getMessage() for r in caplog.records]
+    return [line.partition(": ")[2] for line in lines if "the lock reported state" in line]
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_lock_is_confirmed_by_its_own_status_report(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No push and no parameter report: the lock's word alone."""
+    station = await _hub(fake, _ble_lock(), _status_1911())
+    events = _events(station)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        assert await _by_report(locking) is LockState.LOCKED
+        unlocking = asyncio.create_task(station.async_unlock(LOCK_1911))
+        assert await _by_report(unlocking) is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+    reports = [c for c in _lock_changes(events) if c[1] is not LockStateSource.COMMAND]
+    assert reports == [
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+        (LockState.UNLOCKED, LockStateSource.LOCK, True),
+    ]
+    assert "answer to another request" not in caplog.text
+
+
+@pytest.mark.parametrize(("code", "state"), [(4, LockState.LOCKED), (3, LockState.UNLOCKED)])
+async def test_a_1911_lock_moved_without_a_command_reports_its_state(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, code: int, state: LockState
+) -> None:
+    """Every report is taken and logged, a repeated one too."""
+    lock = _status_1911(state_code=7 - code)
+    station = await _hub(fake, _ble_lock(), lock)
+    events = _events(station)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    lock.state_code = code
+    try:
+        for _ in range(2):
+            lock.send_status_1911(fake)
+        await _until(lambda: len(_lock_changes(events)) == 2)
+        reading = station.lock_state(LOCK_1911)
+    finally:
+        await station.async_close()
+    assert reading is not None
+    assert (reading.state, reading.source, reading.raw) == (state, LockStateSource.LOCK, str(code))
+    assert _lock_changes(events) == [
+        (state, LockStateSource.LOCK, True),
+        (state, LockStateSource.LOCK, False),
+    ]
+    assert _status_lines(caplog) == [f"the lock reported state {code} (code 0) on channel 1"] * 2
+    for private in (LOCK_1911, SYNTHETIC.station_sn, OWNER):
+        assert private not in caplog.text
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("status_code", [0, 1], ids=["state", "refusal"])
+async def test_a_1911_status_before_the_locks_answer_decides_no_command(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, status_code: int
+) -> None:
+    """It can be a late one, from before the command: the lock then reports it is unlocked,
+    answers, and only its next report confirms."""
+    lock = _status_1911(answer=False, status_code=status_code)
+    station = await _hub(fake, _ble_lock(), lock)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: bool(lock.received))
+        for lock.state_code in (4, 3):
+            lock.send_status_1911(fake)
+        await _until(lambda: len(_status_lines(caplog)) == 2)
+        assert not locking.done()
+        answer = lock.status_1911_payload(b"\0") | {"lock_cmd": ble.LOCK_CMD_ON_OFF}
+        fake.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": ble.COMMAND_1911, "payload": answer},
+            device_channel=lock.channel,
+        )
+        await _until(lambda: "the lock answered" in caplog.text)
+        assert not locking.done()
+        lock.status_code, lock.state_code = 0, 4
+        lock.send_status_1911(fake)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    early = ", before it accepted the command that waits"
+    assert [line.endswith(early) for line in _status_lines(caplog)] == [True, True, False]
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("status_code", [0, 1], ids=["state", "refusal"])
+async def test_a_1911_status_that_comes_in_before_the_send_decides_no_command(
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+) -> None:
+    lock = _status_1911(status_code=status_code)
+    station = await _hub(fake, _ble_lock(), lock)
+    lock.report, lock.state_code = False, 4
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    send = station.session.async_send_command
+    waiting, go, seen = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held(*args: Any, **kw: Any) -> Any:
+        waiting.set()
+        await go.wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", held)
+    station.session.add_notify_listener(lambda _obj, _cipher: seen.set())
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await waiting.wait()
+        seen.clear()
+        lock.send_status_1911(fake)
+        await seen.wait()
+        line = f"the lock reported state 4 (code {status_code}) on channel 1"
+        assert _status_lines(caplog) == [line]
+        go.set()
+        await _until(
+            lambda: _reading(station, LOCK_1911) == (LockState.LOCKING, LockStateSource.COMMAND)
+        )
+        assert not locking.done()
+        lock.status_code = 0
+        lock.send_status_1911(fake)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_status_of_the_other_state_keeps_the_command_waiting(
+    fake: FakeStation,
+) -> None:
+    lock = _status_1911()
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.state_code = 3
+        lock.send_status_1911(fake)
+        await _until(lambda: station._locks.taken(LOCK_1911).source is LockStateSource.LOCK)  # type: ignore[union-attr]
+        assert station._locks.taken(LOCK_1911).state is LockState.UNLOCKED  # type: ignore[union-attr]
+        assert not locking.done()
+        lock.state_code = 4
+        lock.send_status_1911(fake)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_status_with_a_code_refuses_the_command(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whatever state it names, which is not taken; a second one changes nothing more."""
+    lock = _status_1911()
+    station = await _hub(fake, _ble_lock(), lock)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.status_code = 9
+        for _ in range(2):
+            lock.send_status_1911(fake)
+        with pytest.raises(CommandRejectedError, match="status report") as raised:
+            await locking
+        await _until(lambda: len(_status_lines(caplog)) == 2)
+        assert (raised.value.command, raised.value.code) == (1911, 9)
+        assert raised.value.device_sn == LOCK_1911
+        assert _reading(station, LOCK_1911) == (LockState.UNLOCKED, LockStateSource.P2P)
+        lock.send_status_1911(fake)  # no command waits
+        await _until(lambda: len(_status_lines(caplog)) == 3)
+        assert _reading(station, LOCK_1911) == (LockState.UNLOCKED, LockStateSource.P2P)
+    finally:
+        await station.async_close()
+    assert _status_lines(caplog) == ["the lock reported state 4 (code 9) on channel 1"] * 3
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize("moving", [2, 6, 7])
+async def test_a_1911_status_of_a_moving_lock_gives_no_state(
+    fake: FakeStation, moving: int
+) -> None:
+    lock = _status_1911()
+    station = await _hub(fake, _ble_lock(), lock)
+    events = _events(station)
+    try:
+        locking = await _taken_command(station, lock)
+        lock.state_code = moving
+        lock.send_status_1911(fake)
+        await _until(lambda: station._locks.unsettled(LOCK_1911))
+        assert not locking.done()
+        lock.state_code = 4
+        lock.send_status_1911(fake)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _lock_changes(events) == [
+        (LockState.LOCKING, LockStateSource.COMMAND, True),
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+    ]
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_status_of_a_stuck_bolt_fails_the_command(fake: FakeStation) -> None:
+    station = await _hub(fake, _ble_lock(), _status_1911(move_to=5))
+    try:
+        with pytest.raises(LockNotMovedError) as raised:
+            await station.async_lock(LOCK_1911)
+    finally:
+        await station.async_close()
+    assert raised.value.state is LockState.INTERMEDIATE
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    ("changes", "body"),
+    [
+        ({"admin_user_id": "e" * 40}, None),
+        ({"station_sn": "T8021P2000000009"}, None),
+        ({}, "00a1015aa201"),
+        ({}, "00a1015aa2010400"),
+        ({}, "00a2015aa10104"),
+        ({"state_code": 77}, None),
+    ],
+    ids=["owner", "station", "short", "long", "tags", "unknown-state"],
+)
+async def test_an_unreadable_1911_status_settles_nothing(
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    changes: dict[str, Any],
+    body: str | None,
+) -> None:
+    lock = _status_1911()
+    station = await _hub(fake, _ble_lock(), lock)
+    events = _events(station)
+    caplog.set_level("DEBUG")
+    fields: dict[str, Any] = {"state_code": 4} | changes
+    other = dataclasses.replace(lock, **fields)
+    try:
+        locking = await _taken_command(station, lock)
+        for _ in range(3):
+            other.send_status_1911(fake, body=None if body is None else bytes.fromhex(body))
+        await _until(lambda: caplog.text.count("notify 1911, lock_cmd 18") == 3)
+        assert not locking.done()
+        assert station._locks.taken(LOCK_1911).source is LockStateSource.P2P  # type: ignore[union-attr]
+        lock.send_status_1911(fake)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert [state for state, *_ in _lock_changes(events)] == [LockState.LOCKING, LockState.LOCKED]
+    assert caplog.text.count("dropping a lock status report") == 1
+    assert len(_status_lines(caplog)) == 1
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert LOCK_1911 not in caplog.text
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_status_moves_only_the_lock_on_its_channel(fake: FakeStation) -> None:
+    """Two locks of one owner share the key; the command of the other one waits on."""
+    first = _status_1911()
+    second = _status_1911(serial=SECOND_1911, channel=2)
+    fake.locks |= {1: first, 2: second}
+    fake.params |= {1: {1912: "3"}, 2: {1912: "3"}}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_ble_lock(), _ble_lock(device_sn=SECOND_1911, channel=2)],
+        lock_cloud=_Cloud(),
+    )
+    await station.async_update()
+    try:
+        one = await _taken_command(station, first)
+        second.state_code = 4
+        second.send_status_1911(fake)
+        await _until(
+            lambda: _reading(station, SECOND_1911) == (LockState.LOCKED, LockStateSource.LOCK)
+        )
+        assert not one.done()
+        assert station._locks.taken(LOCK_1911).state is LockState.UNLOCKED  # type: ignore[union-attr]
+        first.send_status_1911(fake)
+        assert await _by_report(one) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    ("listed", "others", "channel"),
+    [
+        (1, [], 2),
+        (0, [], 2),
+        (1, [], 0),
+        (1, [], 255),
+        (255, [], 255),
+        (None, [], 1),
+        (-1, [], 255),
+        (1, [(SYNTHETIC.camera_sn, 1)], 1),
+        (1, [(SECOND_1911, 1)], 1),
+        (1, [(SECOND_1911, 2)], 3),
+        (1, [(SYNTHETIC.camera_sn, 3)], 3),
+        (1, [(LOCK_1940, 3)], 3),
+        (1, [(LOCK_1961, 3)], 3),
+    ],
+    ids=[
+        "unlisted-neighbour",
+        "unlisted-neighbour-of-channel-0",
+        "unlisted-channel-0",
+        "station",
+        "listed-on-the-stations",
+        "no-channel",
+        "bad-channel",
+        "shared-with-a-camera",
+        "shared-by-two-locks",
+        "two-locks-neither",
+        "camera",
+        "1940-lock",
+        "1961-lock",
+    ],
+)
+async def test_a_1911_status_on_a_channel_that_names_no_such_lock_is_dropped(
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    listed: int | None,
+    others: list[tuple[str, int]],
+    channel: int,
+) -> None:
+    """It opens under the same key and says locked: no listed lock may read locked by it, and
+    the only command waiting does not take it."""
+    devices = [_ble_lock(channel=listed), *(_lock(sn, ch) for sn, ch in others)]
+    station = Station(STATION, _session(fake), sub_devices=devices, lock_cloud=_Cloud())
+    await station.async_update()
+    loop = asyncio.get_running_loop()
+    sent = lock_control_module._Sent(1911, {}, read=lambda _answer: pytest.fail("read as answer"))
+    pending = lock_control_module._Pending(
+        LOCK_1911,
+        LockForm.P2P_1911,
+        LockAction.LOCK,
+        sent,
+        answer=loop.create_future(),
+        state=loop.create_future(),
+        sent_out=True,
+    )
+    station._lock_control._pending[LOCK_1911] = pending
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    sender = _status_1911(channel=channel, state_code=4)
+    try:
+        for status_code in (0, 1):
+            sender.status_code = status_code
+            sender.send_status_1911(fake)
+        await _until(lambda: caplog.text.count("notify 1911, lock_cmd 18") == 2)
+        readings = [_reading(station, d.device_sn) for d in devices]
+    finally:
+        await station.async_close()
+    assert all(r is None or r[1] is not LockStateSource.LOCK for r in readings)
+    assert not pending.state.done()
+    assert not pending.answer.done()
+    assert caplog.text.count(f"channel {channel} names no lock that sends it") == 1
+    assert _status_lines(caplog) == []
+    assert SYNTHETIC.station_sn not in caplog.text
+
+
+@pytest.mark.parametrize("serial", ["T8500P2000000001", LOCK_1911])
+async def test_a_1911_status_is_taken_on_channel_0_too(fake: FakeStation, serial: str) -> None:
+    lock = _status_1911(serial=serial, channel=0)
+    station = await _hub(fake, _ble_lock(device_sn=serial, channel=0), lock)
+    lock.state_code = 4
+    try:
+        lock.send_status_1911(fake)
+        await _until(lambda: _reading(station, serial) == (LockState.LOCKED, LockStateSource.LOCK))
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"payload": None},
+        {"payload": "no json"},
+        {"payload": [18]},
+        {"payload": {}},
+        {"payload": {"lock_cmd": 17}},
+        {"payload": {"lock_cmd": 8}},
+        {"payload": {"lock_cmd": 18}},
+        {"payload": {"lock_cmd": 18, "lock_payload": 4}},
+        {"payload": {"lock_cmd": 18, "lock_payload": "ä"}},
+    ],
+)
+async def test_a_1911_notify_without_a_status_gives_no_state(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, body: dict[str, Any]
+) -> None:
+    """One of another ``lock_cmd`` is no status report, also with a status in it."""
+    station = await _hub(fake, _ble_lock(), _status_1911())
+    seen: list[object] = []
+    station.session.add_notify_listener(lambda obj, _cipher: seen.append(obj))
+    caplog.set_level("DEBUG")
+    payload = body.get("payload")
+    if isinstance(payload, dict) and payload.get("lock_cmd") != 18:
+        body = {"payload": _status_1911(state_code=4).status_1911_payload() | payload}
+        if "lock_cmd" not in payload:
+            del body["payload"]["lock_cmd"]
+    try:
+        seen.clear()
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1911} | body, device_channel=1)
+        await _until(lambda: bool(seen))
+        assert _reading(station, LOCK_1911) == (LockState.UNLOCKED, LockStateSource.P2P)
+    finally:
+        await station.async_close()
+    dropped = isinstance(payload, dict) and payload.get("lock_cmd") == 18
+    assert ("dropping a lock status report" in caplog.text) is dropped
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
+async def test_a_1911_status_is_taken_from_json_text(fake: FakeStation) -> None:
+    """As every other notify's payload, and with its ``lock_cmd`` as text."""
+    station = await _hub(fake, _ble_lock(), _status_1911())
+    status = _status_1911(state_code=4).status_1911_payload()
+    text = json.dumps(status | {"lock_cmd": "18"})
+    try:
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1911, "payload": text}, device_channel=1)
+        await _until(
+            lambda: _reading(station, LOCK_1911) == (LockState.LOCKED, LockStateSource.LOCK)
+        )
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+@pytest.mark.parametrize(
+    ("command", "code", "error", "match"),
+    [
+        (1911, 1, CommandRejectedError, "refused"),
+        (1911, 0x50, CommandRejectedError, "already_unlocked"),
+        (1918, 0, DeviceTimeoutError, "no answer from the lock"),
+    ],
+    ids=["refused", "already-unlocked", "not-reached"],
+)
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "refusal"])
+async def test_a_1911_status_after_an_answer_that_took_no_command_does_not_decide_it(
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    command: int,
+    code: int,
+    error: type[Exception],
+    match: str,
+    status_code: int,
+) -> None:
+    """The lock refused, or was not reached; a late status says locked right behind it."""
+    lock = _status_1911(answer=False)
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: bool(lock.received))
+        answer = lock.status_1911_payload(bytes([code])) | {"lock_cmd": ble.LOCK_CMD_ON_OFF}
+        fake.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": command, "payload": answer | {"err": 1}},
+            device_channel=lock.channel,
+        )
+        lock.state_code, lock.status_code = 4, status_code
+        lock.send_status_1911(fake)
+        with pytest.raises(error, match=match):
+            await locking
+    finally:
+        await station.async_close()
+    assert not [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_lock_that_moved_before_its_answer_and_then_is_silent_is_in_doubt(
+    fake: FakeStation,
+) -> None:
+    """Read as locked, it reports that it unlocks; its silence after the answer is no lock."""
+    lock = _status_1911(answer=False, state_code=4)
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: bool(lock.received))
+        lock.state_code = 6
+        lock.send_status_1911(fake)
+        answer = lock.status_1911_payload(b"\0") | {"lock_cmd": ble.LOCK_CMD_ON_OFF}
+        fake.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": ble.COMMAND_1911, "payload": answer},
+            device_channel=lock.channel,
+        )
+        with pytest.raises(DeviceTimeoutError, match="no locked state"):
+            await locking
     finally:
         await station.async_close()

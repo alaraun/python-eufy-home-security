@@ -225,6 +225,28 @@ answer from the lock. None of them has to name the lock's serial: `dev_sn`, else
 says which lock it is about. One that names neither a paired device by `dev_sn` nor a
 Bluetooth lock by `mChannel` is taken for the only command waiting.
 
+**Status report** (declared, eufy app; that the message comes after a command was reported for
+a T8510, its reading is not tested on hardware). The lock reports its state in a 1911 notify of
+its own, `{"cmd": 1911, "payload": {"lock_cmd": 18, "lock_payload": "<base64>"}}`, sealed as the
+answer is. It is taken with and without a command waiting; whether a lock turned by hand or by
+its automatic lock sends one is not known. Its body is the code byte and entries of the 1940
+status report in exactly 7 bytes: `code | A1 01 <battery level> | A2 01 <lock-state code>`. It
+names neither the lock nor its time or cause, and two locks of one
+owner on one station share the key. So only the frame's channel says which lock it is: the one
+T8500 or T8510 listed on exactly that channel. One on the station's channel (255), or on a
+channel that two devices, no listed device or another device has, is dropped; the command that
+waits does not take it either (the library's rule).
+
+Code 0 sets the lock's state (`source` `lock`) and counts towards a command as in step 4 below,
+except states 2, 6 and 7 (calibrating, unlocking, locking), which give no state: the next
+report does (the library's rule, as for 1955). Another code gives no state and refuses the
+command that waits, as on the 1940 form. Since the report has no time, one that comes after the
+command was sent and before the lock accepted it may be from before the command: it does not end
+the wait (the library's rule; the app counts it). It is still the lock's last report, which
+step 5 below may use. A report that does not open under the station lock key, has another layout
+or names an unknown state is dropped with a debug line. The battery level is not used. The lock
+can also be asked for its state (`lock_cmd` 17); the library never does.
+
 **Sequence number**: one per station, not per lock. A report `R` (notify 1916) puts `R + 1`
 on the wire and resends the waiting command; with nothing stored the current Unix time + 1
 is sent. A -151 result waits for that report.
@@ -295,10 +317,12 @@ acknowledgement alone never counts. In order:
    `CommandRejectedError(-151)`.
 4. **The state**: the asked state from any source (the lock's status report: `0x4A` in the
    1940 through data, a code byte, then `A1` the battery level and `A2` the lock-state
-   code, a missing entry read as 0 as the app reads it, or a 1961 lock's
-   [1955 notify](#1961-json); a parameter dump or notify; a push)
-   taken after the send returns it, also when it comes before the lock's answer, or when
-   the station's result never comes (the connection lost, the wait for it run out);
+   code, a missing entry read as 0 as the app reads it, a 1961 lock's
+   [1955 notify](#1961-json) or a 1911 lock's
+   [`lock_cmd` 18](#1911-a-ble-frame-through-the-station); a parameter dump or notify; a push)
+   taken after the send returns it, also when it comes before the lock's answer (a 1911
+   lock's own report only once the lock accepted the command), or when the station's result
+   never comes (the connection lost, the wait for it run out);
    `jammed` or `intermediate` raises `LockNotMovedError` (`err.state`); a status report
    with a non-zero code raises `CommandRejectedError`; another state keeps the wait, so a
    stale dump does not end it. Nor does an unsettled push: one of another state than the
@@ -327,8 +351,8 @@ acknowledgement alone never counts. In order:
    device list's copy older than the command; the last report is a push of unknown order
    (step 4), or was kept over a lock push or device list's copy of unknown order
    ([events.md](events.md#lock-pushes-declared-app)), or dates from before a command for
-   another state that ended unconfirmed or from
-   before a 1961 lock said that it is moving or calibrating (state 2, 6 or 7); the
+   another state that ended unconfirmed or from before a 1961 or 1911 lock said that it
+   is moving or calibrating (state 2, 6 or 7); the
    call's `timeout` cut the 30 s; or the connection to the station or the broker was
    lost meanwhile, so a report could have been missed. A lock that never answers
    and reports nothing is always a `DeviceTimeoutError`, whatever its reading. This rule is
@@ -413,8 +437,8 @@ answered, whatever used it) each say that it is online. The push that calls a lo
 ## Not covered
 
 - The app's status query over MQTT: the library sends none.
-- The 1911 form's other `lock_cmd` values (status query, status report, settings): only
-  lock and unlock and their answer are read.
+- The 1911 form's other `lock_cmd` values (status query, settings): only lock and unlock,
+  their answer and the status report are read.
 - The status report a lock of the 1930 form sends by itself (command 18 in the 1930
   through data): its state comes from the lock-state parameter and pushes.
 - Multi-packet frames: a lock command and its answer fit one packet; a multi-packet answer
