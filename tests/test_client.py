@@ -4593,6 +4593,7 @@ async def test_a_close_logs_the_error_that_ended_the_refresh_and_stops_the_rest(
     async def broken() -> None:
         raise RuntimeError("a bug in the refresh")
 
+    refresh = eufy._cloud_state_task
     eufy._cloud_state_task = asyncio.create_task(broken())
     await asyncio.sleep(0)
     await eufy.async_close()
@@ -4601,6 +4602,8 @@ async def test_a_close_logs_the_error_that_ended_the_refresh_and_stops_the_rest(
     assert record.levelno == logging.WARNING
     assert record.exc_info
     assert str(record.exc_info[1]) == "a bug in the refresh"
+    assert refresh is not None
+    await cancel_and_wait(refresh)  # replaced above
 
 
 @pytest.mark.parametrize("held", ["refresh", "push", "station A", "save"])
