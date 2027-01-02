@@ -33,6 +33,7 @@ from .cloud.models import (
     KeyCase,
     KeyState,
 )
+from .devices.lock_settings import read_lock_settings, reported_fields
 from .devices.model_settings import product_code_of, reached_on_demand
 from .devices.recipes import connect_type
 from .devices.types import DeviceKind
@@ -179,7 +180,9 @@ class DeviceEntryReport:
     discovery). ``status_params`` are the values of :data:`LOCK_STATUS_PARAMS` for a lock
     ``EufySecurity.device_online`` answers for and of :data:`OWN_STATUS_PARAMS` for a battery
     camera or doorbell that is its own station, by id; empty for every other device.
-    ``online`` is that lock's reading, None without one.
+    ``online`` is that lock's reading, None without one. ``lock_settings`` names the
+    :class:`~.devices.lock_settings.LockSettings` fields the snapshot of a lock has a readable
+    value for (values left out: they say when a door locks itself).
     """
 
     device_sn: str
@@ -210,6 +213,7 @@ class DeviceEntryReport:
     override_cipher_id: int | None = None
     status_params: tuple[StatusParamReport, ...] = ()
     online: OnlineReading | None = None
+    lock_settings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -358,6 +362,7 @@ async def async_account_report(
             cipher_reports.append(await builder.ask_ciphers(owner_id, labels[owner_id], station))
     readings = {} if lock_online is None else lock_online.readings()
     battery = await asyncio.to_thread(_battery_cameras, list(builder.seen.values()))
+    lock_settings = await asyncio.to_thread(_lock_settings, builder.seen)
     devices = tuple(
         dataclasses.replace(
             _device_report(entry, cloud.user_id, labels, cache, served_stations),
@@ -370,6 +375,7 @@ async def async_account_report(
                 else (),
             ),
             online=readings.get(serial),
+            lock_settings=lock_settings.get(serial, ()),
         )
         for serial, entry in builder.seen.items()
     )
@@ -599,6 +605,17 @@ def _battery_cameras(seen: Iterable[_Seen]) -> frozenset[str]:
             device.device_sn, device.product_code, (p.param_id for p in device.cloud_params)
         )
     )
+
+
+def _lock_settings(seen: Mapping[str, _Seen]) -> dict[str, tuple[str, ...]]:
+    """The settings each lock's snapshot names, without values. Blocking: package data."""
+    from .station.locks import is_graded_lock  # noqa: PLC0415 - loads the lock ciphers
+
+    return {
+        serial: reported_fields(read_lock_settings(_params_of(entry.devices)))
+        for serial, entry in seen.items()
+        if any(is_graded_lock(d) for d in entry.devices)
+    }
 
 
 def _params_of(devices: Iterable[CloudDevice]) -> tuple[CloudParam, ...]:

@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Never, assert_never, cast
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Never, assert_never, cast
 from .._logging import redact, redact_serial
 from ..devices.capabilities import profile_for_serial
 from ..devices.command_types import command_name
+from ..devices.lock_settings import reported_fields
 from ..devices.model_settings import SettingKind
 from ..devices.types import model_for_serial, product_name
 from ..events import (
@@ -35,6 +36,7 @@ from ..events import (
     GarageDoorChanged,
     GuardModeChanged,
     LockBatteryChanged,
+    LockSettingsChanged,
     LockStateChanged,
     ManagedAlarmChanged,
     MotionActivity,
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from ..client import ModelStatus
     from ..cloud.models import CloudDevice, CloudInvite
     from ..devices.device_alarm import DeviceAlarm
+    from ..devices.lock_settings import LockSettings
     from ..devices.model_settings import Setting, Value
     from ..devices.quick_response import QuickResponse
     from ..p2p.discovery import DiscoveredStation
@@ -184,6 +187,29 @@ def render_devices(
         rows.extend(row(child, "└ ") for child in children.get(station.device_sn, []))
     rows.extend(row(device, "") for device in orphans)
     return "\n".join(_table(rows, indent=""))
+
+
+def _lock_settings(settings: LockSettings) -> list[tuple[str, str]]:
+    """Each setting's name and its value as text, ``-`` for one that is not listed."""
+
+    def text(name: str, value: object) -> str:
+        if value is None:
+            return "-"
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, time):
+            return f"{value:%H:%M}"
+        return f"{value} s" if name.endswith("_seconds") else str(value)
+
+    return [
+        (f.name, text(f.name, getattr(settings, f.name))) for f in fields(settings) if f.compare
+    ]
+
+
+def render_lock_settings(settings: LockSettings) -> str:
+    """A lock's settings, one row each, and when the cloud last got one of them."""
+    uploaded = "-" if settings.observed_at is None else _when(settings.observed_at)
+    return "\n".join(_table([*_lock_settings(settings), ("last upload", uploaded)], indent=""))
 
 
 def render_mqtt_devices(
@@ -1331,6 +1357,13 @@ def _lock_battery_line(event: LockBatteryChanged, show: bool) -> str:
     return _on_serial(event.device_sn, show, text)
 
 
+@_renders(LockSettingsChanged)
+def _lock_settings_line(event: LockSettingsChanged, show: bool) -> str:
+    """The names only: the values say when a door locks itself (``lock-settings`` prints them)."""
+    named = ", ".join(reported_fields(event.settings))
+    return _on_serial(event.device_sn, show, f"lock settings listed: {named or 'none read'}")
+
+
 @_renders(DeviceOnlineChanged)
 def _device_online_line(event: DeviceOnlineChanged, show: bool) -> str:
     if event.online is None or event.source is None:
@@ -1362,6 +1395,8 @@ def _jsonable(value: Any) -> Any:
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
+    if isinstance(value, time):
+        return f"{value:%H:%M}"
     if isinstance(value, frozenset):
         return sorted(_jsonable(v) for v in value)
     return value

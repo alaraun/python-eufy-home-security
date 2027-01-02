@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from .devices.lights import Light, LightBrightness, LightColorTemperature
     from .devices.live_open import LiveRoute
     from .devices.live_view import Lens, LensReport, LensSource, LensView
+    from .devices.lock_settings import LockSettings, LockVolume
     from .devices.locks import LockBattery, LockMethod, LockReading, LockState, LockStateSource
     from .devices.model_settings import (
         Setting,
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
         GuardModeOrigin,
         HistoryRecord,
         LockBatteryChanged,
+        LockSettingsChanged,
         LockStateChanged,
         ManagedAlarmChanged,
         ManagedAlarmEnd,
@@ -380,6 +382,7 @@ _EXPORTS: dict[str, str] = {
     ),
     **dict.fromkeys(("Light", "LightBrightness", "LightColorTemperature"), "devices.lights"),
     "MiniBaseChime": "devices.chimes",
+    **dict.fromkeys(("LockSettings", "LockVolume"), "devices.lock_settings"),
     **dict.fromkeys(
         ("LockBattery", "LockMethod", "LockReading", "LockState", "LockStateSource"),
         "devices.locks",
@@ -489,6 +492,7 @@ _EXPORTS: dict[str, str] = {
             "GuardModeOrigin",
             "HistoryRecord",
             "LockBatteryChanged",
+            "LockSettingsChanged",
             "LockStateChanged",
             "ManagedAlarmChanged",
             "ManagedAlarmEnd",
@@ -841,9 +845,12 @@ __all__ = [
     "LockNotMovedError",
     "LockReading",
     "LockReplyMismatchError",
+    "LockSettings",
+    "LockSettingsChanged",
     "LockState",
     "LockStateChanged",
     "LockStateSource",
+    "LockVolume",
     "LoginCaptcha",
     "LoginChallengeError",
     "LoginLimitedError",

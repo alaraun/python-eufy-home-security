@@ -602,7 +602,8 @@ them", including devices the library does not serve:
   a discovery). A lock `eufy.device_online` answers for has its reading (`online`) and, in
   `status_params`, the value and update time of its online statuses (1140, 1131) and
   battery levels (6001, 1101); a battery camera or doorbell that is its own station has
-  1140 and 1131 there.
+  1140 and 1131 there. `lock_settings` names the settings a lock's snapshot has a readable
+  value for, without the values.
   A device listed by the security realm but not by `house` is one the library does not
   serve.
 - `login_country`, `country_source` (`option`, `ip`), `home_region`: the country the
@@ -2733,6 +2734,39 @@ Build a battery sensor for each `mqtt` row of `eufy.unserved_devices` (below) wh
 listed device, whichever station serves it. `lock_battery` is None for a lock a built station
 serves (read `SubDeviceState.battery` there) and for one another account serves;
 `UnsupportedError` for a device not listed.
+
+**Settings of a lock** (reported by a user on a T8520; no other lock's values were seen).
+`eufy.lock_settings(device_sn)` gives the settings the device list names for a lock, whichever
+station serves it, or none: a `LockSettings` with `auto_lock`, `auto_lock_seconds`,
+`auto_lock_schedule`, `auto_lock_schedule_start` and `auto_lock_schedule_end` (`datetime.time`),
+`one_touch_locking`, `wrong_try_protection`, `wrong_try_attempts`, `wrong_try_lockdown_seconds`,
+`scramble_passcode`, `volume` (`LockVolume`: `off`, `low`, `medium`, `high`),
+`notification_locked`, `notification_unlocked` and `observed_at` (the newest upload time the cloud
+gives for them, or None). A field is None when the list does not name it or its value cannot be
+read: build an entity only for a field that has a value, and show it as a read-only diagnostic.
+Which ones were seen to follow a change is in
+[protocol/locks.md](../protocol/locks.md#settings-in-the-device-list). Two to know: the locked and
+unlocked notification were told apart in one run only, and both can be on while the lock's main
+notification switch, which is not read, is off.
+
+Nothing is asked of the lock, so nothing wakes it, and a change made in the eufy app shows only
+after the next device list: the regular one (`cloud_state_refresh`, an hour by default) or one the
+user asks for, `await eufy.async_refresh_cloud_state()`, which had a change within about two
+minutes. Each list that names other settings emits `LockSettingsChanged(device_sn, settings,
+station_sn)` with all of them, the first reading included, also one from the cached list at start;
+`station_sn` is None for a lock no station of this client serves. A list that names none of a lock's
+settings leaves the last ones.
+
+`lock_settings` is None for a device that is no lock, a lock that lists no such number, a lock
+another account serves or the inclusion leaves out (as `lock_state`), and for a guest of the lock,
+whom the eufy app shows none of them. After a warm start it is also None, until the first fetched
+list, for a lock whose parameters the cache does not keep: one that is neither its own station nor
+on the eufy app's on-demand list (a T85L1 behind a HomeBase; a T8520 or T8506 reads at once).
+For one behind a station the start fetches no list of its own, so that can take a whole
+`cloud_state_refresh`: add its entities when `LockSettingsChanged` comes, or call
+`async_refresh_cloud_state()`. For one no station of this client serves the start fetches a list.
+`UnsupportedError` for a device not listed. The values say when a door locks itself, so leave them
+out of diagnostics: the account report names the fields only (`lock_settings`).
 
 **Whether a lock is online** (declared, eufy app; the value an offline lock gets has not been
 seen from a device). `eufy.device_online(device_sn)` says whether eufy lists the lock as

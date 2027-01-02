@@ -192,6 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="for accept: the code the inviter shared, when the list says one is needed "
         "(default: prompt)",
     )
+    lock = command("lock-settings", "the settings the device list names for a lock (read-only)")
+    lock.add_argument("serial", metavar="SN", help="the lock's serial")
     command("network", "each station's LAN path and what a firewall must allow")
     mqtt = command("mqtt", "the account's MQTT devices (Wi-Fi locks); --connect checks the broker")
     mqtt.add_argument("action", nargs="?", choices=("check",), default="check")

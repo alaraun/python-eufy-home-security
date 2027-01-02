@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import struct
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Any, get_args
 
 import pytest
@@ -13,6 +13,7 @@ from eufy_home_security.cli.render import render_network
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.devices.device_alarm import DeviceAlarm
 from eufy_home_security.devices.garage import GarageDoorSource, GarageDoorState
+from eufy_home_security.devices.lock_settings import LockSettings
 from eufy_home_security.devices.locks import LockState, LockStateSource
 from eufy_home_security.devices.online import OnlineSource
 from eufy_home_security.devices.recipes import PresetPosition
@@ -35,6 +36,7 @@ from eufy_home_security.events import (
     GarageDoorChanged,
     GuardModeChanged,
     LockBatteryChanged,
+    LockSettingsChanged,
     LockStateChanged,
     ManagedAlarmChanged,
     ManagedAlarmEnd,
@@ -1015,6 +1017,29 @@ def test_a_lock_battery_change_renders_and_serialises() -> None:
     assert line.endswith("lock battery: 62% (lock)")
     data = json.loads(json.dumps(render.event_json(event)))
     assert (data["type"], data["level"], data["source"]) == ("LockBatteryChanged", 62, "lock")
+
+
+def test_a_lock_settings_change_renders_and_serialises() -> None:
+    settings = LockSettings(
+        auto_lock=False, auto_lock_seconds=30, auto_lock_schedule_end=time(6, 5)
+    )
+    event = LockSettingsChanged(device_sn=SYNTHETIC.camera_sn, settings=settings)
+    line = render.render_event(event, now=NOW, show_serials=False)
+    # Names only: the values say when a door locks itself.
+    assert line.endswith("listed: auto_lock, auto_lock_seconds, auto_lock_schedule_end")
+    data = json.loads(json.dumps(render.event_json(event)))
+    assert data["type"] == "LockSettingsChanged"
+    assert data["settings"]["auto_lock_schedule_end"] == "06:05"
+    assert data["settings"]["volume"] is None
+    unread = LockSettingsChanged(device_sn=SYNTHETIC.camera_sn, settings=LockSettings())
+    line = render.render_event(unread, now=NOW, show_serials=False)
+    assert line.endswith("lock settings listed: none read")
+
+
+def test_lock_settings_without_an_upload_time_show_none() -> None:
+    rows = render.render_lock_settings(LockSettings(auto_lock=True)).splitlines()
+    assert rows[0].split() == ["auto_lock", "on"]
+    assert rows[-1].split() == ["last", "upload", "-"]
 
 
 @pytest.mark.parametrize(

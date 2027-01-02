@@ -540,6 +540,25 @@ def _locks_online(devices: Sequence[CloudDevice]) -> dict[str, str]:
     return found
 
 
+async def cmd_lock_settings(ctx: Context) -> int:
+    """What a fresh device list names for one lock; asks the lock nothing."""
+    serial = ctx.args.serial.strip().upper()
+    async with await open_account(ctx) as eufy:
+        await eufy.async_login()
+        await eufy.async_discover(refresh=True)
+        settings = eufy.lock_settings(serial)
+        fetched = eufy.device_list_source == "fetched"
+    if settings is None:
+        raise UsageError(
+            "the device list names no lock settings for that device (or this account is the "
+            "lock's guest, whom the eufy app shows none)"
+        )
+    print(render.render_lock_settings(settings))
+    if not fetched:
+        print("From the cached device list: the cloud did not answer.")
+    return 0
+
+
 def mqtt_account(cloud: EufyCloudApi) -> EufyMqttAccount:
     """The account's MQTT connections (a seam for tests against a local broker)."""
     from ..mqtt.account import EufyMqttAccount  # noqa: PLC0415 - the optional extra
@@ -1237,6 +1256,7 @@ COMMANDS: dict[str, Callable[[Context], Coroutine[Any, Any, int]]] = {
     "login": cmd_login,
     "devices": cmd_devices,
     "invites": cmd_invites,
+    "lock-settings": cmd_lock_settings,
     "mqtt": cmd_mqtt,
     "network": cmd_network,
     "status": cmd_status,
