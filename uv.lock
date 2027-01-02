@@ -505,7 +505,7 @@ wheels = [
 
 [[package]]
 name = "eufy-home-security"
-version = "0.4.32"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
