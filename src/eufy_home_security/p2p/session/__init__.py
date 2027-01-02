@@ -1102,6 +1102,11 @@ class StationSession:
         None when the key is not held."""
         return self._param_state.param_time(key)
 
+    def has_dump(self) -> bool:
+        """Whether a parameter dump of this session, over all its links, has come; a notify,
+        a mode report, a push and a cloud snapshot are none."""
+        return self._param_state.has_dump()
+
     def dump_has_carried(self, channel: int, param_id: int) -> bool:
         """Whether a parameter dump of this session, over all its links, has carried
         ``param_id`` for ``channel``, whatever replaced the value since; forgotten when a

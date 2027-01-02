@@ -604,7 +604,11 @@ them", including devices the library does not serve:
   battery levels (6001, 1101); a battery camera or doorbell that is its own station has
   1140 and 1131 there. Every lock has the update time of its state (1912, 6000) there,
   with the value left out (`value` None). `lock_settings` names the settings a lock's
-  snapshot has a readable value for, without the values.
+  snapshot has a readable value for, without the values. `station_dump_params` names, for a
+  lock paired to a station this client built, which of 1131 (online) and its state (1912)
+  that station's own dumps have carried since its session was built, without the values (a
+  notify does not count, and a full dump without the lock starts it again); None for every
+  other device and before the first dump.
   A device listed by the security realm but not by `house` is one the library does not
   serve.
 - `login_country`, `country_source` (`option`, `ip`), `home_region`: the country the
@@ -2607,11 +2611,12 @@ comes before its answer: the lock has to accept the command, and its refusal is 
 whatever it reported (a lock of the 1961 form answers through its station). After that timeout on the station path, the
 client reads the device list once if the caller's `timeout` still has time. The asked
 state is returned when that copy is dated after the command began and shows it; otherwise
-the timeout stands. A failed read raises the timeout. On a lock that stays silent and
-whose cloud copy is still the old state, each such command ends in `DeviceTimeoutError`,
-repeated ones too, until the lock is heard again. A caller's
-`timeout` that leaves less than 30 s for the state wait turns the second case into the
-third, so give it at least 75 s (95 s with room for a connect). A T8510 behind a T8021 was
+the timeout stands. It always does behind a station that reports the lock's state (1912)
+itself ([protocol/locks.md](../protocol/locks.md#commands)). A failed read raises the
+timeout. On a lock that stays silent and whose cloud copy is still the old state, each such
+command ends in `DeviceTimeoutError`, repeated ones too, until the lock is heard again. A
+caller's `timeout` that leaves less than 30 s for the state wait turns the second case into
+the third, so give it at least 75 s (95 s with room for a connect). A T8510 behind a T8021 was
 reported to answer "already locked"; which of these another lock takes is not known.
 
 Each wait is the app's: on the station path the connect, the lock's public key (a cloud
@@ -2754,9 +2759,9 @@ station serves it, or none: a `LockSettings` with `auto_lock`, `auto_lock_second
 gives for them, or None). A field is None when the list does not name it or its value cannot be
 read: build an entity only for a field that has a value, and show it as a read-only diagnostic.
 Which ones were seen to follow a change is in
-[protocol/locks.md](../protocol/locks.md#settings-in-the-device-list). Two to know: the locked and
-unlocked notification were told apart in one run only, and both can be on while the lock's main
-notification switch, which is not read, is off.
+[protocol/locks.md](../protocol/locks.md#settings-in-the-device-list). One to know: the locked and
+unlocked notification can both be on while the lock's main notification switch, which is not read,
+is off.
 
 Nothing is asked of the lock, so nothing wakes it, and a change made in the eufy app shows only
 after the next device list: the regular one (`cloud_state_refresh`, an hour by default) or one the

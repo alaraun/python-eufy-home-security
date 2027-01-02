@@ -38,7 +38,7 @@ from ..events import (
 from ..lock_commands import control
 from ..lock_commands.actions import LockAction
 from ..lock_commands.control import TARGET_STATES, ends_wait
-from ..models import ValueSource
+from ..models import PARAM_DEV_STATUS, ValueSource
 from .base import ParamReport
 
 if TYPE_CHECKING:
@@ -792,6 +792,22 @@ class StationLocks(LockStates):
 
     def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:
         return self._station._param_report(device, param_id)
+
+    def dumped_params(self) -> dict[str, tuple[int, ...]]:
+        """Per paired lock, which of its online status (1131) and its lock-state parameter the
+        station's dumps have carried in this session; no lock before the first dump."""
+        station = self._station
+        if not station.session.has_dump():
+            return {}
+        return {
+            device.device_sn: tuple(
+                p
+                for p in (PARAM_DEV_STATUS, param)
+                if station.session.dump_has_carried(device.channel, p)
+            )
+            for device in station.sub_devices
+            if device.channel is not None and (param := self.param_of(device)) is not None
+        }
 
     def _listed_offline(self, device: CloudDevice) -> bool:
         if device is self._station.device:  # its own dump shows that it is reached
