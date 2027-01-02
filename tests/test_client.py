@@ -3606,6 +3606,37 @@ async def test_a_rejected_key_names_the_cached_cipher_that_opens_the_reply(
         await eufy.async_close()
 
 
+async def test_the_account_report_says_what_a_station_dumps_for_its_lock() -> None:
+    """Before the first dump and for every other device it has no answer."""
+    fake = FakeStation()
+    fake.params[7] = {1912: "4", 1131: "1"}
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    lock = wifi_lock(STATION_LOCK_SN, station_sn=fake.serial) | {"device_channel": 7}
+    cloud.devices.append(lock)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        stations={fake.serial: fake},
+    )
+
+    async def reported() -> dict[str, tuple[int, ...] | None]:
+        report = await eufy.async_account_report(ciphers=False)
+        return {d.device_sn: d.station_dump_params for d in report.devices}
+
+    try:
+        await eufy.async_discover()
+        before = await reported()
+        assert redact_serial(STATION_LOCK_SN) in before
+        assert set(before.values()) == {None}
+        await eufy.stations[fake.serial].async_update()
+        assert await reported() == before | {redact_serial(STATION_LOCK_SN): (1131, 1912)}
+    finally:
+        await eufy.async_close()
+        fake.stop()
+
+
 async def test_the_account_report_gets_every_stations_rejected_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

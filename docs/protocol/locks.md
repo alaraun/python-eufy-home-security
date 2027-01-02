@@ -380,6 +380,13 @@ acknowledgement alone never counts. In order:
    that only repeats the value the lock's reading already has from the device list is no
    news, whatever its date, and confirms nothing.
 
+   Behind a station whose own dump or notify has named the lock's state (1912) the copy is
+   not looked at, so the timeout stands for a lock and an unlock: there the station's value
+   counts whatever the dates. The cloud dates the copy and this host the command, so by
+   clocks that differ a locked copy from before the command could confirm it, with the door
+   opened by hand since. Whether a HomeBase names 1912 for a lock has not been seen; the
+   account report's `station_dump_params` says whether its dump does (not a notify).
+
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost
 connection) or is cancelled leaves it so until the lock's next report taken, at most
@@ -454,13 +461,13 @@ minutes.
 | 6601, 6602 | start and end of the schedule | two hex digits of hour, two of minute: `172d` = 23:45 | followed a change |
 | 6603 | wrong tries before the lockdown | count | followed a change |
 | 6604 | length of the lockdown | seconds | followed a change |
-| 6605 | notification about locking | 0 / 1 | one run with the two apart; the eufy app's names of the numbers are the other way round |
-| 6606 | notification about unlocking | 0 / 1 | the same run |
+| 6605 | notification about locking | 0 / 1 | two runs with the two apart, one each way; the eufy app's names of the numbers are the other way round |
+| 6606 | notification about unlocking | 0 / 1 | the same two runs |
 
 A value outside its range (an hour above 23, `ffff`, text) leaves that one field None. Not read:
 
-- 6506: not the main notification switch. It was 1 with that switch off and the two others on, and
-  0 with all three off.
+- 6506: not the main notification switch. It was 1 with that switch off and the two others on, 1
+  with that switch and only the one about locking on, and 0 with all three off.
 - 6607, 6608: listed, meaning unknown.
 - 1919: the notification switches as bits, which other locks list. Which bit means locking depends
   on the lock and its station, and the eufy app does not read the number for every lock.

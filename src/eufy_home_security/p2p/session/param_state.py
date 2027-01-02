@@ -137,6 +137,11 @@ class ParamState:
     def param_time(self, key: tuple[int, int]) -> float | None:
         return self._param_at.get(key)
 
+    def has_dump(self) -> bool:
+        """Whether a dump has come. The modes alone are none: a push files them too
+        (:meth:`file_modes`)."""
+        return any(p not in (GUARD_MODE_PARAM, ACTIVE_MODE_PARAM) for _, p in self._dumped)
+
     def dump_has_carried(self, key: tuple[int, int]) -> bool:
         return key in self._dumped
 

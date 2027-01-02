@@ -37,6 +37,7 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     UnsupportedError,
 )
+from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.param_notify import UPDATE_CAMERA_INFO
@@ -299,6 +300,55 @@ async def test_an_offline_status_of_the_device_list_does_not_hold_back_a_dump(
         await _offline(hub, fake, None)
         await hub.async_update()
         assert _state(hub) is LockState.LOCKED
+    finally:
+        await hub.async_close()
+
+
+@pytest.mark.parametrize(
+    ("block", "carried"),
+    [
+        ({1912: "4", 1131: "1"}, (1131, 1912)),
+        ({1912: "4"}, (1912,)),
+        ({1131: "0"}, (1131,)),
+        ({1101: "80"}, ()),
+    ],
+    ids=["both", "state", "online", "neither"],
+)
+async def test_a_station_says_which_lock_parameters_its_dump_carries(
+    fake: FakeStation, block: dict[int, str], carried: tuple[int, ...]
+) -> None:
+    """Of its locks only, and not what just the device list names."""
+    fake.params[1] = dict(block)
+    fake.params[2] = {7500: CLOSED_BOTH, 1131: "1"}
+    listed = dataclasses.replace(
+        LOCK, raw={"params": [{"param_type": p, "param_value": "1"} for p in (1131, 1912)]}
+    )
+    hub = Station(
+        STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[listed, PAIRED_GARAGE]
+    )
+    try:
+        assert hub._locks.dumped_params() == {}
+        await hub.async_update()
+        assert hub._locks.dumped_params() == {LOCK_SN: carried}
+    finally:
+        await hub.async_close()
+
+
+@pytest.mark.parametrize("on_demand", [False, True], ids=["notify", "push"])
+async def test_a_station_state_without_a_dump_says_nothing_about_its_lock(
+    fake: FakeStation, on_demand: bool
+) -> None:
+    """A notify or a pushed mode gives the station a state before any dump came."""
+    session = _session(fake, SYNTHETIC.station_sn)
+    session.on_demand = on_demand
+    hub = Station(STATION, session, sub_devices=[LOCK])
+    try:
+        if on_demand:
+            session.note_guard_mode(GuardMode.HOME)
+        else:
+            session._param_state.apply_notify(255, {1224: "1"})
+        assert hub.state is not None
+        assert hub._locks.dumped_params() == {}
     finally:
         await hub.async_close()
 

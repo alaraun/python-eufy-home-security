@@ -921,6 +921,11 @@ class EufySecurity:
             served_stations=served,
             rejected_replies=rejected,
             lock_online=self._lock_online,
+            lock_dump_params={
+                serial: params
+                for station in self.stations.values()
+                for serial, params in station._locks.dumped_params().items()
+            },
         )
 
     async def async_pending_invites(self) -> list[CloudInvite]:
@@ -2508,7 +2513,8 @@ class EufySecurity:
         no login and without waking the lock, if the caller's ``timeout`` still has time and
         the client is open. The asked state is returned when that copy is dated after the
         command began and shows it; otherwise the timeout is raised. A failed read raises
-        the timeout, not the read's error."""
+        the timeout, not the read's error. Behind a station whose dump or notify has named
+        the lock's state the copy is not looked at, so the timeout stands."""
         return await self._lock_command(device_sn, LockAction.LOCK, timeout)
 
     async def async_unlock(self, device_sn: str, *, timeout: float | None = None) -> LockState:

@@ -184,7 +184,10 @@ class DeviceEntryReport:
     its lock-state parameters without their value; empty for every other device.
     ``online`` is that lock's reading, None without one. ``lock_settings`` names the
     :class:`~.devices.lock_settings.LockSettings` fields the snapshot of a lock has a readable
-    value for (values left out: they say when a door locks itself).
+    value for (values left out: they say when a door locks itself). ``station_dump_params``
+    names, for a lock paired to a station this client built, which of its online status
+    (1131) and its lock-state parameter that station's own dumps have carried since
+    its session was built (no notify); None for every other device and before the first dump.
     """
 
     device_sn: str
@@ -216,6 +219,7 @@ class DeviceEntryReport:
     status_params: tuple[StatusParamReport, ...] = ()
     online: OnlineReading | None = None
     lock_settings: tuple[str, ...] = ()
+    station_dump_params: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -333,6 +337,7 @@ async def async_account_report(
     served_stations: Collection[str] | None = None,
     rejected_replies: Mapping[str, ConnInit] | None = None,
     lock_online: LockOnline | None = None,
+    lock_dump_params: Mapping[str, tuple[int, ...]] | None = None,
 ) -> AccountReport:
     """Ask every list and cipher table the account reaches without a login.
 
@@ -348,7 +353,8 @@ async def async_account_report(
     failed the tag check of (kept after a later successful handshake, until the session is
     rebuilt), which every swept ECC key of the station's owner is checked against
     (:attr:`CipherReport.opens_rejected_reply_of`; no request beyond the sweep);
-    ``lock_online`` the client's online readings (:attr:`DeviceEntryReport.online`).
+    ``lock_online`` the client's online readings (:attr:`DeviceEntryReport.online`);
+    ``lock_dump_params`` per lock its :attr:`DeviceEntryReport.station_dump_params`.
     """
     builder = _ReportBuilder(cloud, cache, rejected_replies or {})
     regions = cloud.regions_with_session()
@@ -380,6 +386,7 @@ async def async_account_report(
             ),
             online=readings.get(serial),
             lock_settings=lock_settings.get(serial, ()),
+            station_dump_params=(lock_dump_params or {}).get(serial),
         )
         for serial, entry in builder.seen.items()
     )
