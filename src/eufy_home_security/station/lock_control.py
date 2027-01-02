@@ -15,6 +15,9 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
    returns the asked state where the last report from before still stands
    (:meth:`~.locks.LockStates.stands`), else raises :class:`DeviceTimeoutError`.
 
+A 1940 or 1911 status report from between the send and the lock's acceptance ends no wait: it
+may be from before the command. That of a 1940 lock counts once the lock accepts.
+
 A lock of the 1961 forms reports its state in a notify of its own (1955), one of the 1911 form
 in a 1911 notify with ``lock_cmd`` 18. Each is taken with and without a command waiting
 (:meth:`StationLockControl.on_status_notify`).
@@ -55,6 +58,7 @@ from ..lock_commands import anker, ble, cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
     ALREADY_STATES,
+    EARLY_REPORT,
     FAULT_STATES,
     LOCK_ANSWER_TIMEOUT,
     LOCK_CONFIRM_TIMEOUT,
@@ -63,6 +67,7 @@ from ..lock_commands.control import (
     LockAccount,
     LockControl,
     LockPath,
+    StateWait,
     building,
     check_control,
     ends_wait,
@@ -159,13 +164,11 @@ def _nothing() -> None:
 
 
 @dataclass(slots=True)
-class _Pending:
-    device_sn: str
+class _Pending(StateWait):
     form: LockForm
     action: LockAction
     sent: _Sent
     answer: asyncio.Future[LockReply]
-    state: asyncio.Future[LockState]
     resend: Callable[[], None] | None = None
     resends: list[asyncio.Task[Any]] = field(default_factory=list)
     refused: bool = False
@@ -326,7 +329,7 @@ class StationLockControl:
             return True
         if command == PASS_ERROR_COMMAND:
             failed = json_int(payload.get("err")) == 1 and on_off
-            if pending is not None and failed and not pending.answer.done():
+            if pending is not None and pending.sent_out and failed and not pending.answer.done():
                 pending.answer.set_exception(
                     DeviceTimeoutError(
                         f"{redact_serial(pending.device_sn)}: the station got no answer from the lock",
@@ -362,8 +365,8 @@ class StationLockControl:
 
     def _on_answer(self, pending: _Pending, payload: Mapping[str, Any]) -> None:
         read = pending.sent.read
-        if read is None or pending.answer.done():
-            return
+        if read is None or pending.answer.done() or not pending.sent_out:
+            return  # an answer from before the send is to an earlier command
         try:
             reply = read(payload)
         except LockReplyMismatchError as err:
@@ -381,8 +384,16 @@ class StationLockControl:
             reply.code,
         )
         pending.answer.set_result(reply)
+        target = TARGET_STATES[pending.action]
+        if ALREADY_STATES.get(reply.result) is target:  # its report of now: a later one wins
+            self._locks.on_already(pending.device_sn, target)
+        elif pending.accepted():
+            pending.on_accepted(self._locks)
 
     def _on_status(self, serial: str, payload: Mapping[str, Any]) -> None:
+        """Take a 1940 lock's status report. One that comes after the send and before the lock
+        accepted the command that waits may be from before it: it sets the state, and decides
+        the command only once the lock accepts it (:meth:`_on_answer`)."""
         device = next((d for d in self._station.devices if d.device_sn == serial), None)
         if device is None:
             return
@@ -402,22 +413,20 @@ class StationLockControl:
         if report is None:
             return
         pending = self._pending.get(serial)
-        if report.code != 0:
-            if pending is not None:
-                self._refuse(pending, cm2.P2P_COMMAND, report.code)
-            return
-        self._locks.on_report(serial, report.state_code)
-
-    @staticmethod
-    def _refuse(pending: _Pending, command: int, code: int) -> None:
-        """End the command that waits by a status report whose ``code`` is not 0."""
-        if not pending.state.done():
-            serial = pending.device_sn
-            pending.state.set_exception(
-                CommandRejectedError(
-                    command, code, f"{redact_serial(serial)}: status report", device_sn=serial
-                )
-            )
+        early = (
+            pending is not None
+            and pending.sent_out
+            and pending.on_status(report.code, accepted=pending.accepted())
+        )
+        _LOGGER.debug(
+            "%s: the lock reported state %d (code %d)%s",
+            redact_serial(serial),
+            report.state_code,
+            report.code,
+            EARLY_REPORT if early else "",
+        )
+        if report.code == 0:
+            self._locks.on_report(serial, report.state_code, confirms=not early)
 
     def on_status_notify(self, obj: Mapping[str, Any], _cipher: FrameCipher, channel: int) -> None:
         """Take a status report whose JSON names no lock, from a notify whose frame names
@@ -467,11 +476,11 @@ class StationLockControl:
             report.state_code,
             report.code,
             channel,
-            ", before it accepted the command that waits" if early else "",
+            EARLY_REPORT if early else "",
         )
         if report.code != 0:
             if pending is not None and pending.accepted():
-                self._refuse(pending, ble.COMMAND_1911, report.code)
+                pending.refuse(ble.COMMAND_1911, report.code)
         elif CODE_STATES[report.state_code] in _MOVING_STATES:
             self._locks.on_moving(serial)
         else:
@@ -733,7 +742,7 @@ class StationLockControl:
                     device_sn=serial,
                 ) from None
             if done is pending.answer:
-                self._take_answer(pending.answer.result(), sent, serial, target)
+                self._take_answer(pending.answer.result(), sent, serial)
                 if not pending.state.done():
                     taken_at = self._locks.begin_move(serial, action)
                     budget = phase_wait(LOCK_CONFIRM_TIMEOUT, deadline, loop.time())
@@ -794,6 +803,7 @@ class StationLockControl:
         ``pending.refused`` records it, ``pending.sent_out`` that the frame went out)."""
 
         def going_out() -> asyncio.Future[Any]:
+            pending.early = None  # a status from before this frame is not about it
             if not pending.sent_out:
                 pending.sent_out = True
                 pending.going_out()
@@ -818,12 +828,11 @@ class StationLockControl:
         pending.refused = False
         return outcome is CommandOutcome.APPLIED
 
-    def _take_answer(self, reply: LockReply, sent: _Sent, serial: str, target: LockState) -> None:
-        """Take the lock's answer: "already there" as its report of ``target`` (which ends
-        the state wait), a refusal as :class:`CommandRejectedError`."""
-        if ALREADY_STATES.get(reply.result) is target:
-            self._locks.on_already(serial, target)
-        elif reply.result is not LockResult.ACCEPTED:
+    @staticmethod
+    def _take_answer(reply: LockReply, sent: _Sent, serial: str) -> None:
+        """Raise a refusal as :class:`CommandRejectedError` ("already there" ended the wait as it
+        arrived, :meth:`_on_answer`)."""
+        if reply.result is not LockResult.ACCEPTED:
             raise CommandRejectedError(
                 sent.command,
                 reply.code,

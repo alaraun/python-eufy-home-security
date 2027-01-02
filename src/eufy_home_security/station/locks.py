@@ -512,6 +512,12 @@ class LockStates:
         last = self._last_report.get(device_sn)
         return default if last is None else last.at
 
+    def known_before(self, device_sn: str) -> float:
+        """The epoch time in seconds before which the lock's reading knows every dated report:
+        just after its latest report or push. One of them may date from after the reading."""
+        last = max(self._report_at(device_sn, 0), self._pushed_ms.get(device_sn, 0))
+        return (last + 1) / 1000
+
     def _predates_report(self, device_sn: str, at: int, state: LockState) -> bool:
         """Whether a push of ``state`` dated ``at`` may be older than the lock's last dated
         report: another state than that report's, dated no later (on another clock)."""
@@ -559,6 +565,14 @@ class LockStates:
             early=not confirms,
         )
 
+    def on_accepted(self, device_sn: str) -> None:
+        """The lock accepted the command that waits, after a status report that could not end
+        its wait yet (:meth:`on_report`, ``confirms`` False): the lock's last report taken
+        counts for it now, unless it is in doubt."""
+        reading = self.taken(device_sn)
+        if reading is not None and not self.unsettled(device_sn):
+            self._set(device_sn, reading)
+
     def on_moving(self, device_sn: str) -> None:
         """The lock reported that it moves or calibrates, in a message that gives no reading:
         its last report is in doubt (:meth:`unsettled`) until the next."""
@@ -598,11 +612,12 @@ class LockStates:
         move = self._moving.get(device_sn)
         # A command's own wait goes on past a report that does not end it (a stale dump, a
         # push that may predate the last report); a failed or cancelled command's hold ends
-        # at the lock's next report. An early report ends no wait, and no hold but a push's.
+        # at the lock's next report. An early report ends no wait, and a hold only when it is a
+        # push or the lock's own.
         if move is not None and (
             (not unsettled and not early and ends_wait(reading.state, move.target))
             if move.waiting
-            else (not early or reading.source is LockStateSource.PUSH)
+            else (not early or reading.source in _DATED_BY_ARRIVAL)
         ):
             del self._moving[device_sn]
             self._end_hold(device_sn)

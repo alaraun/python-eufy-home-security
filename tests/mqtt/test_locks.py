@@ -49,13 +49,13 @@ from eufy_home_security.exceptions import (
     UnsupportedError,
 )
 from eufy_home_security.lock_commands import cm2, control, frames
-from eufy_home_security.lock_commands.actions import LockAction
+from eufy_home_security.lock_commands.actions import LockAction, serial_iv
 from eufy_home_security.lock_commands.control import NOT_SELECTED_FOR_MQTT, LockPath
 from eufy_home_security.lock_commands.mqtt_trans import encode_trans
 from eufy_home_security.models import ValueSource
 from eufy_home_security.mqtt import locks as mqtt_locks_module
 from eufy_home_security.mqtt.account import EufyMqttAccount
-from eufy_home_security.mqtt.envelope import MqttMessage, parse_message
+from eufy_home_security.mqtt.envelope import MqttMessage, parse_message, response_topic
 from eufy_home_security.mqtt.locks import MqttLocks, mqtt_lock_control
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
@@ -462,16 +462,274 @@ async def test_a_status_report_with_an_error_code_fails_the_mqtt_command(
     )
 
 
-async def test_a_status_report_before_the_answer_confirms_the_mqtt_command(
-    rig: Rig, wifi_lock: FakeMqttLock
+EARLIER = 0x6553F100
+"""The time value of a command before the test's own."""
+
+
+class _ToldLock:
+    """The Wi-Fi lock's words as the test sends them: it only records a command. Before the
+    first one they are about an earlier command."""
+
+    def __init__(self, fake: FakeMqttLock, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._fake = fake
+        self.asked: list[tuple[dict[str, Any], bytes, bytes, int]] = []
+
+        async def record(_self: FakeMqttLock, *command: Any) -> None:
+            self.asked.append(command[:4])
+
+        monkeypatch.setattr(FakeMqttLock, "_answer", record)
+
+    async def _say(self, command: int, plain: bytes) -> None:
+        earlier = ({"msg_seq": 0}, cm2.time_key(OWNER, EARLIER), serial_iv(LOCK_SN), EARLIER)
+        head, key, iv, time_value = self.asked[-1] if self.asked else earlier
+        message = self._fake._message(
+            head,
+            sealed_key=key,
+            iv=iv,
+            command=command,
+            plain=plain,
+            time_text=f"{time_value:08x}",
+        )
+        await self._fake.broker.send(response_topic("T85D0", LOCK_SN), message)
+
+    async def status(self, state: int, code: int = 0) -> None:
+        await self._say(cm2.STATUS_COMMAND, bytes([code, 0xA1, 1, 90, 0xA2, 1, state]))
+
+    async def answer(self, code: int = 0) -> None:
+        await self._say(cm2.COMMAND_ON_OFF, bytes([code, 0]))
+
+
+@pytest.fixture
+def told(wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch) -> _ToldLock:
+    return _ToldLock(wifi_lock, monkeypatch)
+
+
+async def _sent(rig: Rig, told: _ToldLock, timeout: float | None = 5) -> asyncio.Task[LockState]:
+    """A lock command that went out to the lock, which said nothing about it yet."""
+    task = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=timeout))
+    await until(lambda: bool(told.asked))
+    return task
+
+
+def _shows(rig: Rig, state: LockState) -> bool:
+    reading = rig.eufy.lock_state(LOCK_SN)
+    return reading is not None and reading.state is state
+
+
+def _status_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    lines = [r.getMessage() for r in caplog.records if r.name == mqtt_locks_module.__name__]
+    return [line.partition(": ")[2] for line in lines if "the lock reported state" in line]
+
+
+@pytest.mark.parametrize("first", ["status", "answer"])
+@pytest.mark.parametrize("answer_code", [1, 48], ids=["refused", "already-unlocked"])
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "code"])
+async def test_an_mqtt_command_the_lock_refused_is_refused_whatever_it_reported(
+    rig: Rig, told: _ToldLock, status_code: int, answer_code: int, first: str
 ) -> None:
-    """The asked state reported before any answer ends the command at once: the state
-    counts, the missing answer does not."""
-    wifi_lock.report_first, wifi_lock.answer = True, False
+    """The door is open and a late status report says locked, or names a code: the lock's own
+    answer is the command's error, in either order, also while the broker's acknowledgement
+    is still out."""
+    rig.broker.puback_delay = 0.2
     account = await _served(rig)
     try:
-        async with asyncio.timeout(3):  # not after the 20 s answer wait
-            assert await rig.eufy.async_lock(LOCK_SN) is LockState.LOCKED
+        locking = await _sent(rig, told)
+        if first == "status":
+            await told.status(4, status_code)
+            await told.answer(answer_code)
+        else:
+            await told.answer(answer_code)
+            await told.status(4, status_code)
+        with pytest.raises(CommandRejectedError) as raised:
+            await locking
+    finally:
+        await account.async_stop()
+    assert raised.value.code == answer_code
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_a_status_report_before_the_answer_confirms_once_the_mqtt_lock_accepts(
+    rig: Rig, told: _ToldLock, caplog: pytest.LogCaptureFixture, acknowledged: bool
+) -> None:
+    """Reported, then accepted: confirmed at the answer, without the state wait, also when the
+    broker acknowledges nothing. The report sets the reading at once."""
+    caplog.set_level(logging.DEBUG, logger=mqtt_locks_module.__name__)
+    rig.broker.publish_acks = acknowledged
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told, timeout=None)
+        await told.status(4)
+        await until(lambda: _shows(rig, LockState.LOCKED))
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        await told.answer()
+        async with asyncio.timeout(3):
+            assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+    assert _status_lines(caplog) == [
+        "the lock reported state 4 (code 0), before it accepted the command that waits"
+    ]
+
+
+async def test_a_status_report_after_the_mqtt_answer_counts_without_an_acknowledgement(
+    rig: Rig, told: _ToldLock
+) -> None:
+    """The lock accepted as its answer came in, whatever the broker still owes."""
+    rig.broker.publish_acks = False
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told, timeout=None)
+        await told.answer()
+        await told.status(4)
+        async with asyncio.timeout(3):
+            assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize(
+    ("reports", "code"), [([(4, 0), (4, 9)], 9), ([(4, 9), (4, 0)], None)], ids=["code", "state"]
+)
+async def test_the_last_status_report_before_the_mqtt_answer_counts(
+    rig: Rig, told: _ToldLock, reports: list[tuple[int, int]], code: int | None
+) -> None:
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told)
+        for report in reports:
+            await told.status(*report)
+        await told.answer()
+        if code is None:
+            assert await locking is LockState.LOCKED
+        else:
+            with pytest.raises(CommandRejectedError) as raised:
+                await locking
+            assert raised.value.code == code
+    finally:
+        await account.async_stop()
+
+
+async def test_an_mqtt_status_report_the_lock_has_since_contradicted_confirms_nothing(
+    rig: Rig, told: _ToldLock
+) -> None:
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told)
+        await told.status(4)
+        await told.status(3)
+        await told.answer()
+        await until(lambda: _shows(rig, LockState.LOCKING))
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        await told.status(4)
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+async def test_a_reported_state_and_no_mqtt_answer_is_a_timeout(
+    rig: Rig,
+    told: _ToldLock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A locked report the lock may have sent before the command: without its answer neither
+    the report nor the silence after it confirms. A later report is about no command."""
+    caplog.set_level(logging.DEBUG, logger=mqtt_locks_module.__name__)
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_ANSWER_TIMEOUT", 0.5)
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.1)
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told, timeout=None)
+        await told.status(4)
+        with pytest.raises(DeviceTimeoutError, match="no MQTT answer"):
+            await locking
+        assert _shows(rig, LockState.LOCKED)
+        await told.status(3)
+        await until(lambda: _shows(rig, LockState.UNLOCKED))
+        assert _status_lines(caplog)[1:] == ["the lock reported state 3 (code 0)"]
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "code"])
+async def test_a_status_report_before_the_publish_decides_no_mqtt_command(
+    rig: Rig,
+    told: _ToldLock,
+    wifi_lock: FakeMqttLock,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+) -> None:
+    """It comes while the command waits for the broker connection: the command still goes out
+    and the lock's own words after it count."""
+    caplog.set_level(logging.DEBUG, logger=mqtt_locks_module.__name__)
+    account = await _served(rig)
+    connected = account.client_for(LOCK_SN)._connected
+    try:
+        connected.clear()
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=5))
+        await asyncio.sleep(0.01)
+        await told.status(4, status_code)
+        await until(lambda: bool(_status_lines(caplog)))
+        assert _status_lines(caplog) == [f"the lock reported state 4 (code {status_code})"]
+        assert not locking.done()
+        assert wifi_lock.received == []
+        connected.set()
+        await until(lambda: bool(told.asked))
+        await told.answer()
+        await until(lambda: _shows(rig, LockState.LOCKING))
+        await told.status(4)
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize("code", [49, 0, 1], ids=["already-locked", "accepted", "refused"])
+async def test_an_answer_from_before_the_publish_decides_no_mqtt_command(
+    rig: Rig, told: _ToldLock, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """A late answer to an earlier command that had the same time value, then the lock reports
+    that it opened, then the command goes out."""
+    monkeypatch.setattr(cm2, "lock_time", lambda _now, _low: EARLIER)
+    account = await _served(rig)
+    connected = account.client_for(LOCK_SN)._connected
+    try:
+        connected.clear()
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=5))
+        await asyncio.sleep(0.01)
+        await told.answer(code)
+        await told.status(3)
+        await until(lambda: _shows(rig, LockState.UNLOCKED))
+        connected.set()
+        await until(lambda: bool(told.asked))
+        await asyncio.sleep(0.05)
+        assert _shows(rig, LockState.UNLOCKED)
+        assert not locking.done()
+        await told.answer()
+        await told.status(4)
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize("early", [None, (4, 9)], ids=["answer-first", "code-before"])
+async def test_an_mqtt_lock_opened_right_after_its_already_locked_answer_reads_open(
+    rig: Rig, told: _ToldLock, early: tuple[int, int] | None
+) -> None:
+    """The answer confirms the command; the status report right behind it is the newer word."""
+    rig.broker.puback_delay = 0.2
+    account = await _served(rig)
+    try:
+        locking = await _sent(rig, told)
+        if early is not None:
+            await told.status(*early)
+        await told.answer(49)
+        await told.status(3)
+        assert await locking is LockState.LOCKED
+        await until(lambda: _shows(rig, LockState.UNLOCKED))
+        await asyncio.sleep(0.3)
+        assert _shows(rig, LockState.UNLOCKED)
     finally:
         await account.async_stop()
 
@@ -489,9 +747,12 @@ class _StateThenFailure:
     def add_listener(self, _callback: object) -> Callable[[], None]:
         return lambda: None
 
-    async def async_request(self, device_sn: str, *_: object, **__: object) -> None:
+    async def async_request(
+        self, device_sn: str, *_: object, on_send: Callable[[], None], **__: object
+    ) -> None:
         assert self.locks is not None
-        self.locks._states[device_sn].set_result(LockState.LOCKED)
+        on_send()
+        self.locks._waiting[device_sn].state.set_result(LockState.LOCKED)
         raise DeviceTimeoutError("no MQTT answer", device_sn=device_sn)
 
 
@@ -2312,3 +2573,61 @@ def test_a_push_taken_ends_the_mark_of_a_value_kept_out(
     monkeypatch.setattr(listed.states, "_report", lambda _device, _param: notify)
     listed.states.refresh()
     assert listed.read == (LockState.UNLOCKED, LockStateSource.PUSH)
+
+
+async def test_two_mqtt_locks_commanded_at_once_each_wait_for_their_own_words(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One lock refuses by its status report while the other has not answered yet: the
+    refusal is the first one's alone, and the other's later answer still counts."""
+    other = FakeMqttLock(
+        broker=rig.broker, serial=LOCK2_SN, product_code="T85L0", owner_user_id=OWNER
+    )
+    other.attach()
+    other.status_code = 9
+    wifi_lock.answer_code, wifi_lock.report = 49, False  # its answer is its only word
+    devices = [lock(), lock(LOCK2_SN, "T85L0")]
+    rig.eufy.listed_devices = MappingProxyType({d.device_sn: d for d in devices})
+    account = EufyMqttAccount(rig.eufy.cloud, port=rig.broker.port, server_ca_pem=rig.pki.ca_pem)
+    await account.async_start(devices)
+    await account.async_wait_connected(5)
+    await rig.broker.wait_for(
+        lambda: (
+            {t for _, t, _ in rig.broker.subscriptions}
+            >= {response_topic("T85D0", LOCK_SN), response_topic("T85L0", LOCK2_SN)}
+        )
+    )
+    rig.eufy.use_mqtt(account)
+    answer_now = FakeMqttLock._answer
+    held: list[tuple[Any, ...]] = []
+
+    async def hold(self: FakeMqttLock, *command: Any) -> None:
+        if self is wifi_lock:
+            held.append(command)
+        else:
+            await answer_now(self, *command)
+
+    monkeypatch.setattr(FakeMqttLock, "_answer", hold)
+    try:
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=3))
+        await until(lambda: bool(held))
+        with pytest.raises(CommandRejectedError) as raised:
+            await rig.eufy.async_lock(LOCK2_SN, timeout=2)
+        assert raised.value.code == 9
+        assert not locking.done()
+        await answer_now(wifi_lock, *held[0])
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+    assert other.refused == []
+
+
+async def test_the_first_refusing_status_report_is_the_commands_error() -> None:
+    """A second one before the command's task resumes changes nothing and raises nothing."""
+    state: asyncio.Future[LockState] = asyncio.get_running_loop().create_future()
+    waiting = control.StateWait(LOCK_SN, state=state)
+    waiting.on_status(9, accepted=True)
+    waiting.on_status(8, accepted=True)
+    with pytest.raises(CommandRejectedError) as raised:
+        await state
+    assert raised.value.code == 9

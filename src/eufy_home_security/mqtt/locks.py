@@ -21,6 +21,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from .._logging import redact_serial
@@ -40,6 +41,7 @@ from ..lock_commands import cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
     ALREADY_STATES,
+    EARLY_REPORT,
     FAULT_STATES,
     LOCK_ANSWER_TIMEOUT,
     LOCK_CONFIRM_TIMEOUT,
@@ -48,6 +50,7 @@ from ..lock_commands.control import (
     LockAccount,
     LockControl,
     LockPath,
+    StateWait,
     building,
     check_control,
     ends_wait,
@@ -107,6 +110,14 @@ def _through_data(message: MqttMessage) -> Mapping[str, Any] | None:
     return data[1] if data is not None and data[0] == cm2.P2P_COMMAND else None
 
 
+@dataclass(slots=True)
+class _Waiting(StateWait):
+    """A published command."""
+
+    accepted: bool = False
+    """The lock's answer is in and took the command."""
+
+
 class MqttLocks:
     """Lock commands of the account's MQTT locks over ``account``, and the locks' status
     reports from it.
@@ -138,8 +149,8 @@ class MqttLocks:
         self._heard = heard
         self._clock = clock
         self._sequences = LockSequences(clock=clock)
-        self._states: dict[str, asyncio.Future[LockState]] = {}
-        """Per lock, the state a command waits for (a refusing status report fails it)."""
+        self._waiting: dict[str, _Waiting] = {}
+        """Per lock, the command that went out and waits for it."""
         self._busy: set[str] = set()
         self._remove = account.add_listener(self._on_message)
 
@@ -181,20 +192,18 @@ class MqttLocks:
             return
         if report is None:
             return
-        if report.code != 0:
-            state = self._states.get(serial)
-            if state is not None and not state.done():
-                state.set_exception(
-                    CommandRejectedError(
-                        cm2.P2P_COMMAND,
-                        report.code,
-                        f"{redact_serial(serial)}: status report",
-                        device_sn=serial,
-                    )
-                )
-            return
-        states.on_battery(serial, report.battery)
-        states.on_report(serial, report.state_code, broker=True)
+        waiting = self._waiting.get(serial)
+        early = waiting is not None and waiting.on_status(report.code, accepted=waiting.accepted)
+        _LOGGER.debug(
+            "%s: the lock reported state %d (code %d)%s",
+            redact_serial(serial),
+            report.state_code,
+            report.code,
+            EARLY_REPORT if early else "",
+        )
+        if report.code == 0:
+            states.on_battery(serial, report.battery)
+            states.on_report(serial, report.state_code, broker=True, confirms=not early)
 
     async def async_command(
         self,
@@ -249,7 +258,7 @@ class MqttLocks:
             )
         finally:
             self._busy.discard(serial)
-            self._states.pop(serial, None)
+            self._waiting.pop(serial, None)
 
     async def _run(
         self,
@@ -275,6 +284,7 @@ class MqttLocks:
                 timestamp=int(now),
             )
         state: asyncio.Future[LockState] = loop.create_future()
+        waiting = _Waiting(serial, state=state)
 
         def on_reading(taken: LockReading) -> None:
             # A push that may predate the lock's last report does not confirm the command.
@@ -286,8 +296,8 @@ class MqttLocks:
         def going_out() -> None:
             nonlocal unwatch
             unwatch = states.watch(serial, on_reading)
+            self._waiting[serial] = waiting
 
-        self._states[serial] = state
         taken_at: float | None = None
         keep = True  # no word on the state: a taken command holds its move
         try:
@@ -295,8 +305,8 @@ class MqttLocks:
 
             def match(message: MqttMessage) -> bool:
                 answer = _through_data(message)
-                if answer is None:
-                    return False
+                if answer is None or serial not in self._waiting:
+                    return False  # one from before the send is to an earlier command
                 try:
                     replies.append(cm2.parse_on_off_reply(answer, request))
                 except LockReplyMismatchError:
@@ -304,6 +314,12 @@ class MqttLocks:
                 except ProtocolError as err:
                     _LOGGER.debug("%s: unreadable answer: %s", redact_serial(serial), err)
                     return False
+                # Taken as it comes: a status report behind it is the newer word.
+                if ALREADY_STATES.get(replies[-1].result) is target:
+                    states.on_already(serial, target, broker=True)  # ends the state wait
+                elif replies[-1].result is LockResult.ACCEPTED:
+                    waiting.accepted = True
+                    waiting.on_accepted(states)
                 return True
 
             # The app's waits, the publish then the answer from its ack, each cut to the
@@ -340,9 +356,7 @@ class MqttLocks:
                     )
                 asking.result()
                 reply = replies[-1]
-                if ALREADY_STATES.get(reply.result) is target:
-                    states.on_already(serial, target, broker=True)  # ends the state wait
-                elif reply.result is not LockResult.ACCEPTED:
+                if reply.result is not LockResult.ACCEPTED:
                     raise CommandRejectedError(
                         cm2.P2P_COMMAND,
                         reply.code,

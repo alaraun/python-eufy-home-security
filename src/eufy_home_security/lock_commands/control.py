@@ -6,21 +6,24 @@ loads at discovery.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, NoReturn, Protocol
 
 from .._logging import redact_serial
 from ..devices.lock_routes import LockForm
 from ..devices.locks import LockState
-from ..exceptions import GuestAccessError, UnsupportedError
+from ..exceptions import CommandRejectedError, GuestAccessError, UnsupportedError
 from ..mqtt.selection import is_mqtt_device
+from . import cm2
 from .actions import LockAction, LockDataError, LockResult
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
+    from ..station.locks import LockStates
 
 LOCK_PUBLISH_TIMEOUT: Final = 15.0
 """Seconds an MQTT lock command waits for the broker to take it, as the eufy app waits; its
@@ -63,6 +66,8 @@ ALREADY_STATES: Final[Mapping[LockResult, LockState]] = {
 """The state a lock names by answering that it already is there."""
 FAULT_STATES: Final = frozenset({LockState.JAMMED, LockState.INTERMEDIATE})
 """States that end a command's wait as not applied: the bolt is stuck."""
+EARLY_REPORT: Final = ", before it accepted the command that waits"
+"""What the debug line of a 1940 or 1911 status report adds for one that came so early."""
 
 
 class LockPath(StrEnum):
@@ -199,3 +204,42 @@ def ends_wait(reading_state: LockState, target: LockState) -> bool:
     """Whether a reading taken while a command waits ends the wait: the asked state, or a
     fault state (the command did not move the bolt)."""
     return reading_state is target or reading_state in FAULT_STATES
+
+
+@dataclass(slots=True)
+class StateWait:
+    """A command's wait for the state of its lock. A 1940 status report that comes after the
+    send and before the lock accepted the command may be from before it: it counts once the
+    lock accepts."""
+
+    device_sn: str
+    state: asyncio.Future[LockState] = field(kw_only=True)
+    early: int | None = field(default=None, kw_only=True)
+    """The code of the last 1940 status report that came since the command last went out and
+    before the lock accepted it; None without one."""
+
+    def refuse(self, command: int, code: int) -> None:
+        """End the wait by a status report whose ``code`` is not 0."""
+        if not self.state.done():
+            serial = self.device_sn
+            self.state.set_exception(
+                CommandRejectedError(
+                    command, code, f"{redact_serial(serial)}: status report", device_sn=serial
+                )
+            )
+
+    def on_status(self, code: int, *, accepted: bool) -> bool:
+        """Take the ``code`` of a 1940 status report that came after the send; whether it
+        came before the lock ``accepted`` the command."""
+        if not accepted:
+            self.early = code
+        elif code != 0:
+            self.refuse(cm2.P2P_COMMAND, code)
+        return not accepted
+
+    def on_accepted(self, states: LockStates) -> None:
+        """The lock accepted the command: its early status report counts from now."""
+        if self.early:
+            self.refuse(cm2.P2P_COMMAND, self.early)
+        elif self.early is not None:
+            states.on_accepted(self.device_sn)

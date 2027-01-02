@@ -1279,6 +1279,72 @@ def test_a_storage_error_always_names_a_reason(err: OSError, reason: str) -> Non
 
 
 @pytest.mark.parametrize("carrier", ["listed", "kept"])
+@pytest.mark.parametrize(
+    ("value", "at", "known_before", "copied", "written"),
+    [
+        ("3", 90.0, 100.5, False, True),
+        ("3", 90.0, 100.5, True, True),
+        ("3", 90.0, 100.0, False, False),
+        ("3", 90.0, 0.0, False, False),
+        ("4", 90.0, 100.5, False, False),
+        ("4", 110.0, 110.5, False, True),
+        ("4", 110.0, 110.5, True, False),
+        ("3", 110.0, 110.5, True, True),
+    ],
+    ids=[
+        "known",
+        "known-copy",
+        "not-known",
+        "says-nothing-known",
+        "same-value-older",
+        "same-value-newer",
+        "same-value-copy",
+        "newer-copy",
+    ],
+)
+async def test_a_reading_replaces_a_later_dated_value_it_was_taken_knowing(
+    *, carrier: str, value: str, at: float, known_before: float, copied: bool, written: bool
+) -> None:
+    """The entry carries "4" dated 100 s."""
+    solo = "T8170P2000012346"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    listed = [lock_param(6000, "4", 100.0)] if carrier == "listed" else []
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": listed}])
+    if carrier == "kept":
+        assert cache.set_device_param(solo, 6000, "4", 100.0)
+    done = cache.set_device_param(solo, 6000, value, at, known_before=known_before, copied=copied)
+    assert done is written
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [lock_param(6000, *((value, at) if written else ("4", 100.0)))]
+
+
+async def test_a_value_the_list_gives_as_a_number_is_the_same_value() -> None:
+    """An older time of the same state does not replace the later one."""
+    solo = "T8170P2000012346"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    listed = [{"param_type": 6000, "param_value": 4, "update_time": 100}]
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": listed}])
+    assert not cache.set_device_param(solo, 6000, "4", 90.0, known_before=100.5)
+    (entry,) = cache.cached_devices() or []
+    assert [p["update_time"] for p in entry["params"]] == [100]
+
+
+@pytest.mark.parametrize("carried", [None, [{"param_type": 6000, "param_value": "4"}]])
+async def test_a_copy_of_the_list_is_not_kept_over_an_undated_or_a_missing_value(
+    carried: list[dict[str, Any]] | None,
+) -> None:
+    solo = "T8170P2000012346"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": carried or []}])
+    assert not cache.set_device_param(solo, 6000, "3", 90.0, known_before=100.0, copied=True)
+    (entry,) = cache.cached_devices() or []
+    assert entry.get("params", []) == (carried or [])
+
+
+@pytest.mark.parametrize("carrier", ["listed", "kept"])
 @pytest.mark.parametrize(("ahead", "refused"), [(-1.0, True), (0.0, True), (1.0, False)])
 async def test_a_carried_time_ahead_of_the_clock_keeps_no_reading_out(
     monkeypatch: pytest.MonkeyPatch, carrier: str, ahead: float, refused: bool

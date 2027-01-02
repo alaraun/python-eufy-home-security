@@ -200,6 +200,24 @@ class LockReading:
     observed_at: float | None = field(default=None, compare=False)
 
 
+_PUSH_ONLY: Final[Mapping[LockState, LockState]] = {
+    LockState.JAMMED: LockState.INTERMEDIATE,
+    LockState.UNKNOWN: LockState.INITIAL,
+}
+
+
+def kept_state_value(reading: LockReading) -> str | None:
+    """The lock-state value the cached device list keeps for ``reading``: its state's code, a
+    value that is no code as it came, and the eufy app's code for a push state without one
+    (jammed: :attr:`LockState.INTERMEDIATE`, offline: :attr:`LockState.INITIAL`). None where
+    nothing was reported."""
+    state = reading.state
+    if reading.source is LockStateSource.PUSH:
+        state = _PUSH_ONLY.get(state, state)
+    code = STATE_CODES.get(state)
+    return reading.raw if code is None else str(code)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LockBattery:
     """The battery level of a lock no station of the client serves
