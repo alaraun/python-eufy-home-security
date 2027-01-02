@@ -1273,11 +1273,56 @@ def test_guard_pushes_are_ordered_in_whole_seconds() -> None:
 
 def test_a_report_orders_the_pushes_after_it() -> None:
     tracker = _tracker()
-    tracker.note_report(SYNTHETIC.station_sn)
+    tracker.note_report(SYNTHETIC.station_sn, EventSource.P2P, GuardMode.HOME)
     slack_ms = GUARD_REPORT_SLACK_SECONDS * 1000
     assert tracker.stamps == {SYNTHETIC.station_sn: _NOW_MS - slack_ms}
     assert not tracker.admit_push(_guard_push(_NOW_MS - slack_ms - 1000))  # an earlier change
     assert tracker.admit_push(_guard_push(_NOW_MS - 1000))  # the push for the reported change
+
+
+@pytest.mark.parametrize("source", [EventSource.P2P, EventSource.CLOUD])
+def test_a_push_dated_before_the_stations_own_report_contradicts_it(source: EventSource) -> None:
+    """Only the station's own report counts: the device list's copy can be older than it."""
+    tracker = _tracker()
+    tracker.note_report(SYNTHETIC.station_sn, source, GuardMode.AWAY)
+    for station in (SYNTHETIC.station_sn, _OTHER_STATION_SN):
+        tracker.changed(station, GuardMode.AWAY, GuardMode.AWAY)
+    own = source is EventSource.P2P
+    push = _guard_push(_NOW_MS - 1)  # HOME
+    assert tracker.contradicts_report(push) is own
+    assert not tracker.contradicts_report(dataclasses.replace(push, event_time_ms=_NOW_MS))
+    assert not tracker.contradicts_report(dataclasses.replace(push, event_time_ms=None))
+    assert not tracker.contradicts_report(dataclasses.replace(push, guard_mode=None))
+    assert not tracker.contradicts_report(dataclasses.replace(push, station_sn=None))
+    assert not tracker.contradicts_report(dataclasses.replace(push, station_sn=_OTHER_STATION_SN))
+
+
+@pytest.mark.parametrize(
+    ("held", "selected", "in_force", "contradicts"),
+    [
+        ((GuardMode.HOME, GuardMode.HOME), GuardMode.AWAY, None, True),
+        ((GuardMode.HOME, GuardMode.HOME), GuardMode.HOME, GuardMode.HOME, False),
+        # the report named only the mode in force: the push completes the selection
+        ((GuardMode.SCHEDULE, GuardMode.AWAY), GuardMode.AWAY, GuardMode.AWAY, False),
+        ((GuardMode.HOME, GuardMode.HOME), GuardMode.SCHEDULE, GuardMode.HOME, False),
+        ((GuardMode.HOME, GuardMode.HOME), GuardMode.SCHEDULE, None, False),
+        # another slot's mode
+        ((GuardMode.SCHEDULE, GuardMode.AWAY), GuardMode.SCHEDULE, GuardMode.HOME, True),
+        # the mode in force is not known
+        ((GuardMode.SCHEDULE, None), GuardMode.SCHEDULE, GuardMode.HOME, False),
+    ],
+)
+def test_a_push_contradicts_a_report_by_the_mode_in_force(
+    held: tuple[GuardMode, GuardMode | None],
+    selected: GuardMode,
+    in_force: GuardMode | None,
+    contradicts: bool,
+) -> None:
+    tracker = _tracker()
+    tracker.note_report(SYNTHETIC.station_sn, EventSource.P2P, GuardMode.HOME)
+    tracker.changed(SYNTHETIC.station_sn, *held)
+    push = dataclasses.replace(_guard_push(_NOW_MS - 5000), guard_mode=selected, mode=in_force)
+    assert tracker.contradicts_report(push) is contradicts
 
 
 def test_a_guard_push_without_a_time_is_admitted_and_stamps_nothing() -> None:

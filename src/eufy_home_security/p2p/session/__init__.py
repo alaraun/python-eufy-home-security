@@ -732,6 +732,8 @@ class StationSession:
         self._wake_backoff = WakeBackoff()
         """Per camera channel: the wake failures that refuse live opens for a while."""
         self._reprobe_at: float | None = None
+        self._held = False
+        """Whether :meth:`async_start` holds the session up and reads on a cue."""
         self._probing = False
         self._probe_ended_at: float | None = None
         """When this session's own parameter read last finished; stragglers right after
@@ -1025,6 +1027,18 @@ class StationSession:
         # A station reached on demand has no dump to follow the push: file the modes as
         # parameters, so its state (and a later, older cloud snapshot) sees them.
         self._param_state.file_modes("push")
+
+    def cue_mode_read(self) -> bool:
+        """Have the station asked for its guard mode within a few seconds; whether it is.
+
+        False when nothing would ask it or the answer would not name the mode: no held
+        session (a station reached on demand), one that is down, or a station whose dump
+        lacks the mode."""
+        if not (self._held and self.connected and self._param_state.dump_has_carried_mode()):
+            return False
+        if self._reprobe_at is None:
+            self._reprobe_at = time.monotonic() + UNSOLICITED_REPROBE_DELAY
+        return True
 
     def ingest_cloud_params(
         self,
@@ -1388,6 +1402,7 @@ class StationSession:
                     self._close_when_idle(), name=f"eufy-p2p-idle-{self._log_name}"
                 )
             return
+        self._held = True
         try:
             with self._recorder.purpose(Purpose.START):
                 await self.async_connect()

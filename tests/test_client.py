@@ -56,6 +56,7 @@ from eufy_home_security.events import (
     DETECTION_KINDS,
     PUSH_KIND_EVIDENCE,
     AlarmChanged,
+    ArmingSource,
     CloudProblem,
     ConnectionChanged,
     CredentialsRefreshed,
@@ -2825,6 +2826,238 @@ async def test_a_report_moving_back_after_a_pushed_change_is_delivered() -> None
         (GuardMode.HOME, EventSource.CLOUD, GuardModeOrigin.PUSH),
         (GuardMode.AWAY, EventSource.P2P, GuardModeOrigin.REPORT),
     ]
+
+
+@contextlib.asynccontextmanager
+async def _held_station(
+    monkeypatch: pytest.MonkeyPatch, **fields: Any
+) -> AsyncIterator[tuple[EufySecurity, FakeStation, list[Event]]]:
+    """A client holding a session to a fake HomeBase (Home in force), and its events."""
+    monkeypatch.setattr(session_module, "UNSOLICITED_REPROBE_DELAY", 0.1)
+    fake = FakeStation(**fields)
+    _set_mode(fake, GuardMode.HOME)
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        stations={fake.serial: fake},
+    )
+    events: list[Event] = []
+    eufy.subscribe(events.append)
+    try:
+        await eufy.async_discover()
+        yield eufy, fake, events
+    finally:
+        await eufy.async_close()
+        fake.stop()
+
+
+def _set_mode(fake: FakeStation, mode: GuardMode, active: GuardMode | None = None) -> None:
+    """The modes the fake's next dump names."""
+    fake.params[255] |= {1224: str(int(mode)), 1151: str(int(active or mode))}
+
+
+def _guard_events(events: list[Event]) -> list[Event]:
+    kinds = (SecurityEvent, GuardModeChanged, AlarmChanged)
+    return [event for event in events if isinstance(event, kinds)]
+
+
+@pytest.mark.parametrize(
+    ("reported", "pushed"),
+    [(GuardMode.DISARMED, GuardMode.AWAY), (GuardMode.AWAY, GuardMode.DISARMED)],
+)
+async def test_an_older_push_does_not_replace_the_stations_own_report(
+    monkeypatch: pytest.MonkeyPatch, reported: GuardMode, pushed: GuardMode
+) -> None:
+    """A late push of another mode changes nothing and ends no alarm; the station is asked
+    once, and its answer, the same mode, is no news."""
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        station = eufy.stations[fake.serial]
+        _set_mode(fake, reported)
+        fake.send_alarm_mode(reported)
+        await wait_for(lambda: station.session.guard_mode == reported)
+        station.session._bus.emit(
+            AlarmChanged(station_sn=fake.serial, alarming=True, source=EventSource.P2P)
+        )
+        events.clear()
+        reads = fake.param_queries
+        eufy._on_push(_arming(EventSource.CLOUD, pushed, int(time.time() * 1000) - 5_000))
+        assert station.session.guard_mode == reported
+        await wait_for(lambda: fake.param_queries == reads + 1)
+        await wait_for(lambda: not station.session._probing)
+        assert station.state is not None
+        assert station.state.guard_mode == reported
+        assert station.alarming
+    assert _guard_events(events) == []
+
+
+async def test_a_change_only_an_early_dated_push_announced_shows_with_the_cued_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The station's clock runs behind and it did not report the change itself."""
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        events.clear()
+        _set_mode(fake, GuardMode.DISARMED)
+        now_ms = int(time.time() * 1000)
+        eufy._on_push(_arming(EventSource.CLOUD, GuardMode.DISARMED, now_ms - 5_000))
+        assert _guard_events(events) == []
+        await wait_for(lambda: bool(_guard_events(events)))
+    changes = [(e.mode, e.origin) for e in events if isinstance(e, GuardModeChanged)]
+    assert changes == [(GuardMode.DISARMED, GuardModeOrigin.REPORT)]
+
+
+async def test_the_station_is_asked_about_a_stale_push_of_another_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dated before the slack: dropped as ever, but its clock may be that far behind."""
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        events.clear()
+        reads = fake.param_queries
+        now_ms = int(time.time() * 1000)
+        eufy._on_push(_arming(EventSource.CLOUD, GuardMode.AWAY, now_ms - 60_000))
+        await wait_for(lambda: fake.param_queries == reads + 1)
+    assert _guard_events(events) == []
+
+
+async def test_a_push_redelivered_while_the_station_starts_is_held_against_its_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+
+        def redeliver(event: Event) -> None:
+            if isinstance(event, GuardModeChanged) and event.origin is GuardModeOrigin.REPORT:
+                now_ms = int(time.time() * 1000)
+                eufy._on_push(_arming(EventSource.CLOUD, GuardMode.AWAY, now_ms - 5_000))
+
+        eufy.subscribe(redeliver)
+        await eufy.async_start(push=False)
+        changes = [(e.mode, e.origin) for e in events if isinstance(e, GuardModeChanged)]
+        assert changes == [(GuardMode.HOME, GuardModeOrigin.REPORT)]
+        await wait_for(lambda: fake.param_queries == 2)  # the supervisor serves the cue
+
+
+async def test_an_early_dated_push_is_taken_while_the_station_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The push may be the only word of the change."""
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        eufy.stations[fake.serial].session._teardown("test", cause=DisconnectCause.LINK_SILENT)
+        events.clear()
+        now_ms = int(time.time() * 1000)
+        eufy._on_push(_arming(EventSource.CLOUD, GuardMode.DISARMED, now_ms - 5_000))
+        changes = [(e.mode, e.origin) for e in events if isinstance(e, GuardModeChanged)]
+    assert changes == [(GuardMode.DISARMED, GuardModeOrigin.PUSH)]
+
+
+async def test_an_early_dated_push_of_a_station_no_longer_built_is_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        events.clear()
+        station = eufy.stations.pop(fake.serial)
+        now_ms = int(time.time() * 1000)
+        eufy._on_push(_arming(EventSource.CLOUD, GuardMode.AWAY, now_ms - 5_000))
+        eufy.stations[fake.serial] = station  # closed with the client
+        delivered = _guard_events(events)
+    assert [type(event) for event in delivered] == [SecurityEvent, GuardModeChanged]
+
+
+async def test_a_push_dated_before_the_device_list_copy_was_read_is_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The copy can be older than the push, unlike the station's own report."""
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        await eufy.async_start(push=False)
+        await asyncio.sleep(0.01)
+        pushed_ms = int(time.time() * 1000)
+        await asyncio.sleep(0.01)
+        copy = GuardModeChanged(
+            station_sn=fake.serial,
+            mode=GuardMode.AWAY,
+            active_mode=GuardMode.AWAY,
+            source=EventSource.CLOUD,
+        )
+        eufy.stations[fake.serial].session._bus.emit(copy)
+        events.clear()
+        eufy._on_push(_arming(EventSource.CLOUD, GuardMode.DISARMED, pushed_ms))
+        assert eufy.stations[fake.serial].session._reprobe_at is None  # nothing to ask
+        changes = [(e.mode, e.origin) for e in events if isinstance(e, GuardModeChanged)]
+    assert changes == [(GuardMode.DISARMED, GuardModeOrigin.PUSH)]
+
+
+@pytest.mark.parametrize(
+    ("before", "report", "push", "after"),
+    [
+        (  # leaving the schedule for a mode
+            (GuardMode.SCHEDULE, GuardMode.HOME),
+            GuardMode.AWAY,
+            (GuardMode.AWAY, GuardMode.AWAY),
+            (GuardMode.AWAY, GuardMode.AWAY),
+        ),
+        (  # selecting the schedule in a slot of another mode
+            (GuardMode.HOME, GuardMode.HOME),
+            GuardMode.AWAY,
+            (GuardMode.SCHEDULE, GuardMode.AWAY),
+            (GuardMode.SCHEDULE, GuardMode.AWAY),
+        ),
+        (  # the same pair: who changed it, and no second change
+            (GuardMode.HOME, GuardMode.HOME),
+            GuardMode.AWAY,
+            (GuardMode.AWAY, GuardMode.AWAY),
+            None,
+        ),
+    ],
+)
+async def test_the_push_of_the_reported_change_still_names_the_selection_and_who(
+    monkeypatch: pytest.MonkeyPatch,
+    before: tuple[GuardMode, GuardMode],
+    report: GuardMode,
+    push: tuple[GuardMode, GuardMode],
+    after: tuple[GuardMode, GuardMode] | None,
+) -> None:
+    async with _held_station(monkeypatch) as (eufy, fake, events):
+        _set_mode(fake, *before)
+        await eufy.async_start(push=False)
+        fake.send_alarm_mode(report)
+        session = eufy.stations[fake.serial].session
+        await wait_for(lambda: session.active_mode == report)
+        events.clear()
+        event = _arming(EventSource.CLOUD, push[0], int(time.time() * 1000) - 1_000)
+        eufy._on_push(replace(event, mode=push[1], arming_user=1))
+        delivered = _guard_events(events)
+    assert [e.arming_source for e in delivered if isinstance(e, SecurityEvent)] == [
+        ArmingSource.KEYPAD
+    ]
+    changes = [(e.mode, e.active_mode) for e in delivered if isinstance(e, GuardModeChanged)]
+    assert changes == ([] if after is None else [after])
+
+
+async def test_an_own_arm_to_schedule_does_not_keep_out_the_slots_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its result names only the selection: the push of that arm, dated in the second before
+    the result, is the first word of the mode in force."""
+    async with _held_station(monkeypatch, mode_reports=False, schedule_mode=0) as held:
+        eufy, fake, events = held
+        fake.guard_mode = int(GuardMode.HOME)
+        await eufy.async_start(push=False)
+        sent_ms = int(time.time() * 1000)
+        await asyncio.sleep(0.01)
+        await eufy.stations[fake.serial].session.async_set_guard_mode(GuardMode.SCHEDULE)
+        events.clear()
+        event = _arming(EventSource.CLOUD, GuardMode.SCHEDULE, sent_ms)
+        eufy._on_push(replace(event, mode=int(GuardMode.AWAY)))
+        delivered = _guard_events(events)
+    assert [type(event) for event in delivered] == [SecurityEvent, GuardModeChanged]
+    changes = [(e.mode, e.active_mode) for e in delivered if isinstance(e, GuardModeChanged)]
+    assert changes == [(GuardMode.SCHEDULE, GuardMode.AWAY)]
 
 
 async def test_a_schedule_boundary_on_both_channels_is_one_change() -> None:

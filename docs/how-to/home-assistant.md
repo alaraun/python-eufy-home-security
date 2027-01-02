@@ -1179,9 +1179,11 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   after the local one wins again.
 - A change can arrive on both channels (the `0x047f` report, then the cloud push). The
   library emits one `GuardModeChanged` per change, from the channel that delivered it
-  first, and drops a guard-mode push older than the last mode applied for that station,
-  so a late or redelivered push never moves the panel back. The integration does no
-  ordering of its own.
+  first, and drops a guard-mode push older than the last mode applied for that station.
+  While it holds a session to the station, it also drops a push of another mode dated before
+  the station's own last report and asks the station (2 to 3 s, or once it is connected again),
+  so a late or redelivered push does not move the panel back or end an alarm. The integration
+  does no ordering of its own.
 - **`origin` tells a report from a push.** `GuardModeChanged.origin` is
   `GuardModeOrigin.REPORT` for the station's own state (the `0x047f` report, a parameter
   dump or notify, an arm's result or read-back; with `source` CLOUD the device list's

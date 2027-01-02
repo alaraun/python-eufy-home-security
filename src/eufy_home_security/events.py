@@ -2009,19 +2009,22 @@ class GuardModeTracker:
     * a **report** (the station's own state over P2P: a ``0x047F`` report, a
       parameter dump, an arm's result or read-back) is never stale. :meth:`note_report` moves the
       stamp to its receipt minus :data:`GUARD_REPORT_SLACK_SECONDS`, so a late push
-      about an earlier change cannot move the mode back;
+      about an earlier change cannot move the mode back. Inside that bound
+      :meth:`contradicts_report` names the pushes that only the station can settle;
     * :meth:`changed` says whether the pair of selected and effective mode differs
       from the last pair passed for the station, so the same change arriving on both
       channels is one change.
 
     Stamps only ever move forward. :attr:`stamps` is what to persist and :meth:`load`
-    merges it back; the last modes live only as long as this object.
+    merges it back; the last modes and report times live only as long as this object.
     """
 
     def __init__(self, *, now_ms: Callable[[], int] = wall_ms) -> None:
         self._now_ms = now_ms
         self._stamps: dict[str, int] = {}
         self._modes: dict[str, tuple[GuardMode | int, GuardMode | int | None]] = {}
+        self._reported_ms: dict[str, int] = {}
+        """Station serial → when its own last report was received (epoch ms)."""
 
     @property
     def stamps(self) -> dict[str, int]:
@@ -2055,9 +2058,34 @@ class GuardModeTracker:
         self._advance(event.station_sn, event.event_time_ms)
         return True
 
-    def note_report(self, station_sn: str) -> None:
-        """The station reported its guard mode just now: order later pushes after it."""
-        self._advance(station_sn, self._now_ms() - GUARD_REPORT_SLACK_SECONDS * 1000)
+    def note_report(
+        self, station_sn: str, source: EventSource, active_mode: GuardMode | int | None
+    ) -> None:
+        """The station's guard mode was reported just now: order later pushes after it.
+
+        Only a report over P2P is the station's own word of this moment; the device list's
+        copy (CLOUD) can be older than a push dated before its receipt. One that leaves the
+        mode in force as held is no word on it: an arm to Schedule names only the selection."""
+        now = self._now_ms()
+        _, held = self._modes.get(station_sn, (None, None))
+        if source is EventSource.P2P and active_mode != held:
+            self._reported_ms[station_sn] = now
+        self._advance(station_sn, now - GUARD_REPORT_SLACK_SECONDS * 1000)
+
+    def contradicts_report(self, event: SecurityEvent) -> bool:
+        """Whether an admitted push is dated before the station's own last report and names
+        another mode in force than the one held.
+
+        The clocks differ, so it is either a late push about an earlier change or a change
+        the station did not report. The selected mode does not count: a ``0x047F`` report
+        names only the mode in force, and the push of the same change completes it."""
+        if event.station_sn is None or event.guard_mode is None or event.event_time_ms is None:
+            return False
+        if event.event_time_ms >= self._reported_ms.get(event.station_sn, 0):
+            return False
+        mode = as_guard_mode(event.guard_mode)
+        _, held = self._modes.get(event.station_sn, (mode, None))
+        return held is not None and held != self.active_mode(event.station_sn, mode, event.mode)
 
     def changed(
         self, station_sn: str, mode: GuardMode | int, active_mode: GuardMode | int | None

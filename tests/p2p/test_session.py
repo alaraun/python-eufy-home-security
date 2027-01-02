@@ -421,6 +421,79 @@ async def test_a_report_under_schedule_moves_only_the_effective_mode(
     ]
 
 
+async def test_a_mode_read_is_cued_only_where_the_station_will_answer_it(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "UNSOLICITED_REPROBE_DELAY", 0.1)
+    station.params[255] |= {1224: "1", 1151: "1"}
+    held = make_session(station, Provider(station))
+    try:
+        for on_demand in (False, True):
+            unheld = make_session(station, Provider(station), on_demand=on_demand)
+            if on_demand:
+                await unheld.async_start()
+            await unheld.async_get_params()
+            assert unheld.connected
+            assert not unheld.cue_mode_read()  # nothing reads on a cue
+            await unheld.async_close()
+        assert not held.cue_mode_read()
+        await held.async_start(probe_every=600.0)
+        reads = station.param_queries
+        assert held.cue_mode_read()
+        due = held._reprobe_at
+        assert held.cue_mode_read()
+        assert held._reprobe_at == due  # a second cue does not put the read off
+        await wait_until(lambda: station.param_queries == reads + 1)
+        await held.async_set_guard_mode(GuardMode.DISARMED)
+        assert held.cue_mode_read()  # also once the held mode is this client's own write
+        held._teardown("test", cause=DisconnectCause.IDLE)
+        assert not held.cue_mode_read()
+    finally:
+        await held.async_close()
+
+
+@pytest.mark.parametrize("absent", [1224, 1151])
+async def test_no_mode_read_is_cued_where_the_dump_lacks_the_mode(
+    station: FakeStation, absent: int
+) -> None:
+    station.params[255] |= {1224: "1", 1151: "1"}
+    del station.params[255][absent]
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_start(probe_every=600.0)
+        station.send_alarm_mode(GuardMode.AWAY)
+        await wait_until(lambda: session.guard_mode == GuardMode.AWAY)
+        assert not session.cue_mode_read()
+    finally:
+        await session.async_close()
+
+
+async def test_a_station_picked_up_after_a_failed_start_is_asked_for_its_mode(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "RECONNECT_BACKOFF", (0.05,))
+    station.params[255] |= {1224: "1", 1151: "1"}
+    credentials = Provider(station)
+    failures = [RateLimitedError()]
+
+    async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        if failures:
+            raise failures.pop()
+        return await credentials(refresh=refresh, cipher_id=cipher_id)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, provider, host="127.0.0.1", port=station.discovery_port
+    )
+    try:
+        with pytest.raises(RateLimitedError):
+            await session.async_start(probe_every=600.0)
+        assert not session.cue_mode_read()
+        await wait_until(lambda: session.guard_mode == GuardMode.HOME)
+        assert session.cue_mode_read()
+    finally:
+        await session.async_close()
+
+
 @pytest.mark.usefixtures("short_result_wait")
 async def test_an_unanswered_arm_to_the_current_mode_is_confirmed_by_read_back(
     station: FakeStation,

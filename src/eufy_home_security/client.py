@@ -514,11 +514,12 @@ class EufySecurity:
 
         Guard mode, whatever ``deduplicate`` says, passes one account-wide
         :class:`~.events.GuardModeTracker` for both channels: a guard-mode push (cloud,
-        or P2P) that is stale for its station is dropped, event and all; a P2P report
-        of the station's state is never dropped but orders the pushes after it; and a
-        :class:`~.events.GuardModeChanged` is emitted only when the mode differs from
-        the last one emitted for that station, so a change reported on both channels
-        is emitted once, by the channel that delivered it first.
+        or P2P) that is stale for its station is dropped, event and all, as is one dated
+        before the station's own last report of another mode, while a held session can ask
+        the station; a P2P report of the station's state is never dropped but orders the
+        pushes after it; and a :class:`~.events.GuardModeChanged` is emitted only when the
+        mode differs from the last one emitted for that station, so a change reported on
+        both channels is emitted once, by the channel that delivered it first.
 
         The alarm lifecycle likewise passes one account-wide
         :class:`~.events.AlarmTracker`: a station's alarm tone frames over P2P and the
@@ -3037,7 +3038,7 @@ class EufySecurity:
             # The station's own state (0x047F, a parameter dump, an arm's result or read-back):
             # never stale, and later pushes are ordered after it.
             tracker = self._guard_tracker()
-            tracker.note_report(event.station_sn)
+            tracker.note_report(event.station_sn, event.source, event.active_mode)
             self._store_guard_stamps()
             if not tracker.changed(event.station_sn, event.mode, event.active_mode):
                 _LOGGER.debug(
@@ -3099,7 +3100,7 @@ class EufySecurity:
         if event.guard_mode is not None:
             fresh = tracker.admit_push(event)
             self._store_guard_stamps()
-            if not fresh:
+            if self._report_stands(event) or not fresh:  # a stale one is asked about too
                 return
         admitted = self._admit(event)
         if admitted is None:
@@ -3134,6 +3135,25 @@ class EufySecurity:
                     and (admitted.mode is not None or mode != GuardMode.SCHEDULE),
                 )
             )
+
+    def _report_stands(self, push: SecurityEvent) -> bool:
+        """Whether the station's own report stays over ``push``, dated before it with another
+        mode in force. Only when the station can be asked, which is then cued: a change it
+        did not report shows with that read. Else the push may be the only word of it."""
+        station = self.stations.get(push.station_sn or "")
+        if (
+            station is None
+            or not self._guard_tracker().contradicts_report(push)
+            or not station.session.cue_mode_read()
+        ):
+            return False
+        _LOGGER.debug(
+            "%s: dropping a %s guard-mode push dated before the station's own report of "
+            "another mode; asking the station",
+            redact_serial(station.serial),
+            push.source,
+        )
+        return True
 
     def _emit_guard_mode(self, event: GuardModeChanged) -> None:
         """Emit a guard-mode change, then the end of an alarm that a disarm stops."""

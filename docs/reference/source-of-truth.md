@@ -164,7 +164,7 @@ value listed before the send never does.
 
 | value | how it becomes current |
 |---|---|
-| guard mode | a `0x047f` report (the mode in force) about 1 s before the cloud push (`arming` selected, `mode` in force); both are ordered by `GuardModeTracker`, which emits one `GuardModeChanged` per change of either mode |
+| guard mode | a `0x047f` report (the mode in force) about 1 s before the cloud push (`arming` selected, `mode` in force); both are ordered by `GuardModeTracker`, which emits one `GuardModeChanged` per change of either mode; a push dated before the station's own last report of another mode in force is dropped and the station asked, while a session to it is held ([events.md](../protocol/events.md#guard-mode-ordering)) |
 | alarm | P2P tone frames (`0x04b1`) and cloud alarm pushes, merged by `AlarmTracker` into one `AlarmChanged` per start and end |
 | a device's own alarm | P2P siren frames (`0x04b2`) on the device's channel (a camera's counted down by their time left, a sensor-category model's read by type for at most `ACCESSORY_ALARM_WINDOW_S`), or the station's alarm for a device whose alarm is the station tone (1201); for an accessory's alarm test also the receipts of this library's start and stop (`alarm_test`); one `DeviceAlarmChanged` per change of `Station.device_alarm_on`, and one (still on, `alarm_test` False) when a siren frame takes over a running alarm test |
 | a managed alarm (an accessory's alarm test repeated) | this library's own run (`Station.async_start_managed_alarm`): `Station.managed_alarm`, and one `ManagedAlarmChanged` on and one off, with the reason; no frame reports it |

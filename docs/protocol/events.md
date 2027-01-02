@@ -568,6 +568,17 @@ them per station:
 - **A report** is never dropped. It moves the stamp to 30 s before it was received:
   the push for the same change (about 1 s later, in whole seconds, from another clock)
   still passes, while a push about an earlier change cannot move the mode back.
+- **Inside those 30 s the station's own report stays.** A push dated before the last report
+  over P2P (not the device list's copy) that changed the mode in force, and that names another
+  one, is dropped too, and the session reads the station's parameters 2 to 3 s later, or when
+  the station is connected again if the link is down: a change the station did not report
+  itself then arrives as a report, without the push's `SecurityEvent`. A push dropped as older
+  than that is asked about the same way. Without a held session that is up and whose dump
+  carries both modes (a station reached on demand, one that is down), the push may be the only
+  word of a change, so it is taken. The selected mode does not count: `0x047F` names only the
+  mode in force, an arm to Schedule only the selection, and the push of the same change
+  completes it. The eufy app shows the mode the station reports and takes a push as a cue to
+  read again.
 - **`GuardModeChanged`** is emitted only when the pair (`mode`, `active_mode`) differs
   from the last one emitted for that station. A change seen on both channels is emitted once, with the
   source of the channel that delivered it first; the `SecurityEvent` of each arming
