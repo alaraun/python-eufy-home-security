@@ -254,6 +254,10 @@ Hardware grades (*verified*) are not generated: they live in
 [hardware-verification.md](../reference/hardware-verification.md). Regenerate the
 support matrix afterwards (`scripts/gen_device_matrix.py`).
 
+Run it after `gen_live_open.py` and the model list: it grades each camera and doorbell, and
+a product under no app category is a camera when the live-open table has it
+([add-a-device.md](add-a-device.md) § The model).
+
 ## Check
 
 ```

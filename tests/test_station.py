@@ -6931,7 +6931,7 @@ def test_local_detections_of_another_camera_behind_a_homebase_3_extend_the_stati
     station = hub.local_events
     assert hub.local_detections_for(serial) == Evidence(
         Support.VERIFIED,
-        f"{station.source}; extended to {code}, which the eufy app shows as a camera",
+        f"{station.source}; extended to {code}, a model with a camera",
         station.note,
     )
 

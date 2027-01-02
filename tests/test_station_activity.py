@@ -167,7 +167,7 @@ def test_disappearing_and_unidentified_devices_do_not_create_events() -> None:
 
 @pytest.mark.parametrize(
     ("prefix", "camera_capable"),
-    [("T8160", True), ("T8113", True), ("T8210", True), ("T8910", False)],
+    [("T8160", True), ("T8113", True), ("T8210", True), ("T6310", True), ("T8910", False)],
 )
 def test_only_camera_capable_devices_produce_counted_activity(
     prefix: str, camera_capable: bool
