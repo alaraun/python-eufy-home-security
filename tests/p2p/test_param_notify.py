@@ -5,7 +5,11 @@ from typing import Any
 
 import pytest
 
-from eufy_home_security.p2p.param_notify import ParamNotify, decode_param_notify
+from eufy_home_security.p2p.param_notify import (
+    ParamNotify,
+    decode_param_notify,
+    notify_commands,
+)
 
 
 def test_a_sensor_status_list_sets_each_listed_parameter() -> None:
@@ -165,3 +169,22 @@ def test_motion_sensor_work_mode_json_string() -> None:
     assert decode_param_notify(
         {"cmd": "1612", "payload": json.dumps({"workmode": "1"})}
     ) == ParamNotify(values={1612: "1"})
+
+
+@pytest.mark.parametrize(
+    ("obj", "numbers"),
+    [
+        ({"cmd": 1350, "payload": {"cmd": 6250}}, (1350, 6250)),
+        ({"cmd": "1350", "payload": '{"cmd": "6250"}'}, (1350, 6250)),
+        ({"cmd": 0, "payload": {"cmd": 65535}}, (0, 65535)),
+        ({"cmd": 65536, "payload": {"cmd": -1}}, (None, None)),
+        ({"cmd": "front door", "payload": {"cmd": True}}, (None, None)),
+        ({"cmd": 1350, "payload": "no object"}, (1350, None)),
+        ({"payload": [1]}, (None, None)),
+    ],
+)
+def test_the_command_numbers_a_notify_names(
+    obj: dict[str, Any], numbers: tuple[int | None, int | None]
+) -> None:
+    """Its own and its payload's; a value that is no command number is left out."""
+    assert notify_commands(obj) == numbers

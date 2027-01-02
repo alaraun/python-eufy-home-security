@@ -171,7 +171,7 @@ from ..messages import (
 )
 from ..mode_actions import CMD_SET_ALL_ACTION, ModeTable, table_param_value
 from ..notify import decode_camera_push, stamped_accounts
-from ..param_notify import ParamNotify, decode_param_notify
+from ..param_notify import ParamNotify, decode_param_notify, notify_commands
 from ..params import ParamDump
 from ..pppp import DISCOVERY_PORT
 from ..storage_info import (
@@ -4254,6 +4254,10 @@ class StationSession:
                 self._bus.emit(event)
                 if event.authenticated:
                     self._check_stamped_account(event.raw)
+            elif not matched and _LOGGER.isEnabledFor(logging.DEBUG):
+                _log_other_notify(self._log_name, inbound.frame.subheader[2], obj)
+        elif inbound.type == FrameType.NOTIFY_PAYLOAD:
+            _LOGGER.debug("%s: notify that cannot be read", self._log_name)
 
     def _on_device_ping(self) -> None:
         """The station's device ping (1152 on the notify channel): owe it the client's
@@ -5036,6 +5040,20 @@ def _log_camera_push(log_name: str, event: SecurityEvent, cipher: FrameCipher) -
         event.video_path is not None,
         event.crop_path is not None,
         ", ".join(sorted(event.rejected_fields)) or "none",
+    )
+
+
+def _log_other_notify(log_name: str, channel: int, obj: Mapping[str, Any]) -> None:
+    """A DEBUG line for a notify that no request of the session took and that holds no
+    parameter, storage record or push it reads: its command numbers, nothing else of its
+    content. A lock, garage door or zoom control may have read it."""
+    own, inner = notify_commands(obj)
+    _LOGGER.debug(
+        "%s: notify %s (payload cmd %s) ch%d: not used by the session itself",
+        log_name,
+        _or_unknown(own),
+        _or_unknown(inner),
+        channel,
     )
 
 
