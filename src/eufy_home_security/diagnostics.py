@@ -7,9 +7,9 @@ code, the host's IP country and each owner's whole cipher table, and returns an
 :class:`AccountReport`: JSON-safe and secret-free, so a consumer can put it in a
 diagnostics download as it is. Serials go through :func:`~._logging.redact_serial`;
 no user id, house id, DID, IP, name, key or parameter value (but the camera-info
-parameter's and :data:`LOCK_STATUS_PARAMS`') leaves it. Each swept ECC key is also checked
-against the CONN_INIT reply a served station's re-fetched key failed
-(:attr:`CipherReport.opens_rejected_reply_of`), by cipher id only.
+parameter's and :data:`LOCK_STATUS_PARAMS`') leaves it; of a lock's state only its time.
+Each swept ECC key is also checked against the CONN_INIT reply a served station's re-fetched
+key failed (:attr:`CipherReport.opens_rejected_reply_of`), by cipher id only.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from .cloud.models import (
     KeyState,
 )
 from .devices.lock_settings import read_lock_settings, reported_fields
-from .devices.model_settings import product_code_of, reached_on_demand
+from .devices.model_settings import lock_state_read, product_code_of, reached_on_demand
 from .devices.recipes import connect_type
 from .devices.types import DeviceKind
 from .exceptions import (
@@ -154,10 +154,11 @@ class InviteReport:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class StatusParamReport:
     """One status parameter of the cloud's snapshot: its value as listed (cut to 16
-    characters) and its update time in epoch seconds, None without one."""
+    characters; None for a lock's state, which the report leaves out) and its update time in
+    epoch seconds, None without one."""
 
     param_id: int
-    value: str
+    value: str | None
     updated_at: float | None
 
 
@@ -179,7 +180,8 @@ class DeviceEntryReport:
     without one). ``served`` tells whether this client built a station for it (None before a
     discovery). ``status_params`` are the values of :data:`LOCK_STATUS_PARAMS` for a lock
     ``EufySecurity.device_online`` answers for and of :data:`OWN_STATUS_PARAMS` for a battery
-    camera or doorbell that is its own station, by id; empty for every other device.
+    camera or doorbell that is its own station, by id, and for every lock the update time of
+    its lock-state parameters without their value; empty for every other device.
     ``online`` is that lock's reading, None without one. ``lock_settings`` names the
     :class:`~.devices.lock_settings.LockSettings` fields the snapshot of a lock has a readable
     value for (values left out: they say when a door locks itself).
@@ -363,6 +365,7 @@ async def async_account_report(
     readings = {} if lock_online is None else lock_online.readings()
     battery = await asyncio.to_thread(_battery_cameras, list(builder.seen.values()))
     lock_settings = await asyncio.to_thread(_lock_settings, builder.seen)
+    lock_states = await asyncio.to_thread(_lock_state_params, builder.seen)
     devices = tuple(
         dataclasses.replace(
             _device_report(entry, cloud.user_id, labels, cache, served_stations),
@@ -373,6 +376,7 @@ async def async_account_report(
                 else OWN_STATUS_PARAMS
                 if serial in battery
                 else (),
+                lock_states.get(serial, frozenset()),
             ),
             online=readings.get(serial),
             lock_settings=lock_settings.get(serial, ()),
@@ -618,16 +622,35 @@ def _lock_settings(seen: Mapping[str, _Seen]) -> dict[str, tuple[str, ...]]:
     }
 
 
+def _lock_state_params(seen: Mapping[str, _Seen]) -> dict[str, frozenset[int]]:
+    """The parameters each lock's model reports its state in. Blocking: package data."""
+    from .station.locks import is_graded_lock  # noqa: PLC0415 - loads the lock ciphers
+
+    return {
+        serial: frozenset({read.param, *read.contexts.values()})
+        for serial, entry in seen.items()
+        for device in entry.devices
+        if is_graded_lock(device) and (read := lock_state_read(device.product_code)) is not None
+    }
+
+
 def _params_of(devices: Iterable[CloudDevice]) -> tuple[CloudParam, ...]:
     """The first parameter snapshot any list gave."""
     return next((d.cloud_params for d in devices if d.cloud_params), ())
 
 
-def _status_params(entry: _Seen, param_ids: Collection[int]) -> tuple[StatusParamReport, ...]:
+def _status_params(
+    entry: _Seen, param_ids: Collection[int], time_only: Collection[int]
+) -> tuple[StatusParamReport, ...]:
+    """The snapshot's ``param_ids``, and ``time_only`` without their values."""
     return tuple(
-        StatusParamReport(param_id=p.param_id, value=p.value[:_STATUS_LEN], updated_at=p.updated_at)
+        StatusParamReport(
+            param_id=p.param_id,
+            value=None if p.param_id in time_only else p.value[:_STATUS_LEN],
+            updated_at=p.updated_at,
+        )
         for p in sorted(_params_of(entry.devices), key=lambda p: p.param_id)
-        if p.param_id in param_ids
+        if p.param_id in param_ids or p.param_id in time_only
     )
 
 

@@ -1456,13 +1456,14 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
     async def main() -> None:
         lock = entry(p1131="0", p6001="62", p1101="61", p1176="private-1", p6000="private-2")
         lock["params"][0] |= {"update_time": 1_700_000_100}
+        behind = entry(LOCK2_SN, None, HUB_SN, p1131="1", p1912="private-4")
         camera = own_station("T8170P2000000001", "0", p1131="1", p1176="private-3")
         wired = own_station("T8410P2000000001", "1", p1131="1")
         paired = entry("T8160P2000000001", None, HUB_SN, p1131="1") | {"device_type": 19}
         hub = entry(HUB_SN, "1", p1224="1") | {"parent_sn": None, "p2p_did": SYNTHETIC.did}
         safe = own_station("T7400P2000000001", "1", p1131="1")
         unbundled = own_station("T8360P2000000001", "1", p1131="1", p2111="0")
-        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe, unbundled)
+        account = Account(monkeypatch, lock, behind, camera, wired, paired, hub, safe, unbundled)
         await account.eufy.async_discover(refresh=True)
         account.cloud.set_online_status(LOCK_SN, hub_status="0", device_status="0")
         await account.eufy.async_refresh_cloud_state()
@@ -1479,7 +1480,9 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
             "code": None,
         }
         listed = {p["param_id"]: p["value"] for p in found["status_params"]}
-        assert listed == {1140: "0", 1131: "0", 6001: "62", 1101: "61"}
+        assert listed == {1140: "0", 1131: "0", 6001: "62", 1101: "61", 6000: None}
+        (state,) = _reported(report, LOCK2_SN)["status_params"]
+        assert (state["param_id"], state["value"]) == (1912, None)
         found = _reported(report, "T8170P2000000001")
         assert found["online"] is None
         assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "0", 1131: "1"}
@@ -1498,16 +1501,19 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
 
 
 async def test_the_account_report_dates_each_status_value() -> None:
-    lock = entry(p6001="62" + "9" * 40)
-    lock["params"][0] |= {"update_time": 1_700_000_100}
+    lock = entry(p6001="62" + "9" * 40, p6000="4")
+    for param in lock["params"]:
+        if param["param_type"] != 1140:
+            param["update_time"] = 1_700_000_000 + param["param_type"]
     eufy = build_eufy_security(
         email=SYNTHETIC.email, store=MemoryStore(), cloud=FakeCloud(devices=[lock])
     )
     await eufy.async_discover(refresh=True)
     report = (await eufy.async_account_report(ciphers=False)).as_dict()
-    status, level = _reported(report, LOCK_SN)["status_params"]
+    status, state, level = _reported(report, LOCK_SN)["status_params"]
     assert status == {"param_id": 1140, "value": "1", "updated_at": 0}
-    assert level == {"param_id": 6001, "value": "62" + "9" * 14, "updated_at": 1_700_000_100}
+    assert level == {"param_id": 6001, "value": "62" + "9" * 14, "updated_at": 1_700_006_001}
+    assert state == {"param_id": 6000, "value": None, "updated_at": 1_700_006_000}
     await eufy.async_close()
 
 

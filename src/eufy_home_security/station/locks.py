@@ -14,6 +14,7 @@ from .._logging import LogThrottle, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.capabilities import Capability, profile_for_serial
 from ..devices.locks import (
+    LOCK_OFFLINE_EVENT,
     PUSH_STATES,
     STATE_CODES,
     LockBattery,
@@ -162,6 +163,8 @@ class LockStates:
       link by then.
       The copy and the dump do not end the hold either, and leave the reading unsettled when
       they name another state than the one standing;
+    * after a push that calls the lock offline, a closed state in a dump that lists the lock
+      as offline too is not taken: the value may date from before. It counts as seen;
     * the lock's own status report is always taken.
 
     No reading keeps a command from being sent: any of them can be old. What a lock that
@@ -324,6 +327,10 @@ class LockStates:
 
     def refresh(self) -> None:
         """Take each lock's state parameter where it is news (see the class docstring)."""
+        self._read_params()
+
+    def _read_params(self, *, partial: bool = False) -> None:
+        """:meth:`refresh`; ``partial``: in the middle of a dump, whose other values can follow."""
         for device in self._lock_devices():
             param = self.param_of(device)
             if param is None:
@@ -332,6 +339,9 @@ class LockStates:
             if report is None:
                 continue
             device_sn = device.device_sn
+            if self._from_before_outage(device, report, partial=partial):
+                self._raw[device_sn] = report.value  # seen: no news after a later push
+                continue
             at = _ms(report.at)
             if at is not None:
                 source = _SOURCES.get(report.source, LockStateSource.P2P)
@@ -367,6 +377,29 @@ class LockStates:
                 unsettled=early,
                 early=early,
             )
+
+    def _from_before_outage(
+        self, device: CloudDevice, report: ParamReport, *, partial: bool
+    ) -> bool:
+        """Whether ``report`` is a dump's closed state of a lock that a push called offline and
+        its station still lists so: it may date from before, while the bolt can have been turned
+        by hand. A notify is the lock's own word, and an open state is the safe one. In a
+        ``partial`` dump the lock's status can still follow: such a state waits for the end."""
+        return (
+            self._called_offline(device.device_sn)
+            and report.source is ValueSource.P2P
+            and state_of_code(report.value) in _CLOSED
+            and (partial or self._listed_offline(device))
+        )
+
+    def _called_offline(self, device_sn: str) -> bool:
+        """Whether the lock's reading is the push that calls it offline."""
+        reading = self._readings.get(device_sn)
+        return reading is not None and reading.event_type == LOCK_OFFLINE_EVENT
+
+    def _listed_offline(self, device: CloudDevice) -> bool:
+        """Whether the lock's station says it does not reach the lock."""
+        return False
 
     def _dated(self, device_sn: str, report: _Report) -> None:
         """Keep ``report`` as the lock's last dated report unless one dates from later."""
@@ -467,8 +500,10 @@ class LockStates:
         return self._sent.get(device_sn, None if move is None else move.sent)
 
     def on_param(self, event: ParamChanged) -> None:
+        """Take a changed lock-state parameter at once; a closed state in a dump only when the
+        whole dump is in (:meth:`refresh`) while a push calls that lock offline."""
         if any(self.param_of(d) == event.param_id for d in self._lock_devices()):
-            self.refresh()
+            self._read_params(partial=event.source is ValueSource.P2P)
 
     def on_push(self, event: SecurityEvent) -> bool:
         """Take a cloud push about one of these locks; whether it set a state."""
@@ -757,6 +792,15 @@ class StationLocks(LockStates):
 
     def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:
         return self._station._param_report(device, param_id)
+
+    def _listed_offline(self, device: CloudDevice) -> bool:
+        if device is self._station.device:  # its own dump shows that it is reached
+            return False
+        state = self._station.state
+        if state is None or device.channel is None:
+            return False
+        block = state.devices.get(device.channel)
+        return block is not None and block.online is False
 
 
 class ListedLocks(LockStates):

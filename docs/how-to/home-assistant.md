@@ -602,8 +602,9 @@ them", including devices the library does not serve:
   a discovery). A lock `eufy.device_online` answers for has its reading (`online`) and, in
   `status_params`, the value and update time of its online statuses (1140, 1131) and
   battery levels (6001, 1101); a battery camera or doorbell that is its own station has
-  1140 and 1131 there. `lock_settings` names the settings a lock's snapshot has a readable
-  value for, without the values.
+  1140 and 1131 there. Every lock has the update time of its state (1912, 6000) there,
+  with the value left out (`value` None). `lock_settings` names the settings a lock's
+  snapshot has a readable value for, without the values.
   A device listed by the security realm but not by `house` is one the library does not
   serve.
 - `login_country`, `country_source` (`option`, `ip`), `home_region`: the country the
@@ -2691,8 +2692,10 @@ send the message); a parameter value is taken when it
 differs from the lock's last value (the last status report's code included), and also when
 it repeats but dates from after the push the state came from, or comes from the station
 while the state is the device list's copy or the last value is a copy that was kept out
-(until the next push or report taken). So the next dump after a push replaces it, and
-`jammed`, which only a push reports, lasts until the lock's next report
+(until the next push or report taken). So the next dump after a push replaces it, but
+never with a locked state after the push that calls a lock offline, as long as its station
+lists it as offline too: the door can have been opened by hand since. `jammed`, which only
+a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is not taken when the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading. One dated less than that before it
@@ -2774,9 +2777,9 @@ For one behind a station the start fetches no list of its own, so that can take 
 `UnsupportedError` for a device not listed. The values say when a door locks itself, so leave them
 out of diagnostics: the account report names the fields only (`lock_settings`).
 
-**Whether a lock is online** (declared, eufy app; the value an offline lock gets has not been
-seen from a device). `eufy.device_online(device_sn)` says whether eufy lists the lock as
-online, by the eufy app's rule ([protocol/cloud.md](../protocol/cloud.md#online-status)), for
+**Whether a lock is online** (declared, eufy app; one user's T85F1 was listed with
+1140 `0`). `eufy.device_online(device_sn)` says whether eufy lists the lock as online,
+by the eufy app's rule ([protocol/cloud.md](../protocol/cloud.md#online-status)), for
 a lock this client holds no session to: an `mqtt` row of `eufy.unserved_devices` (below), a
 lock paired to a station this client does not build, and a lock that is its own station
 reached on demand. It gives an `OnlineReading(online, source, observed_at, code)` or None:
