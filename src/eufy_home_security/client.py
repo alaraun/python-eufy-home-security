@@ -41,6 +41,7 @@ from .cloud.models import (
 )
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.lock_routes import LockForm, lock_route
+from .devices.lock_settings import ListedLockSettings, LockSettings
 from .devices.locks import (
     PUSH_STATES,
     STATE_CODES,
@@ -83,6 +84,7 @@ from .events import (
     GuardModeOrigin,
     GuardModeTracker,
     LockBatteryChanged,
+    LockSettingsChanged,
     LockStateChanged,
     MqttConnectionChanged,
     PushChanged,
@@ -118,7 +120,7 @@ from .identity import StationClaims, is_device_serial
 from .images import PushImage, picture_content_type
 from .inclusion import Reach, StationChoice
 from .lock_commands.actions import LockAction
-from .lock_commands.control import TARGET_STATES, LockControl, LockPath, refuse
+from .lock_commands.control import TARGET_STATES, LockControl, LockPath, is_guest, refuse
 from .lock_online import LockOnline
 from .models import GuardMode
 from .mqtt.selection import mqtt_devices
@@ -651,6 +653,7 @@ class EufySecurity:
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
         self._bus.subscribe(self._on_kept_lock_state)
+        self._lock_settings = ListedLockSettings()
         # Whether each lock without a held session is online, and the fetches that takes.
         self._cloud_state_wake = asyncio.Event()
         self._lock_online = LockOnline(
@@ -2153,13 +2156,33 @@ class EufySecurity:
         devices no built station serves: the locks among them read their state from the new
         copy, and each of :meth:`_listed_lock_devices` whose record lists another firmware
         than in ``before`` emits :class:`~.events.DevicesChanged` keyed by its own serial
-        (a device a built station serves reports through that station)."""
+        (a device a built station serves reports through that station). Then take the settings
+        the copy names for every lock, a station's too."""
         self._listed_locks.refresh()
         for device in self._listed_lock_devices():
             old = before.get(device.device_sn)
             if old is not None and old.firmware_versions != device.firmware_versions:
                 serial = device.device_sn
                 self._bus.emit(DevicesChanged(station_sn=serial, firmware=(serial,)))
+        self._take_lock_settings()
+
+    def _take_lock_settings(self) -> None:
+        """Read the settings of each lock :meth:`lock_settings` answers for from
+        :attr:`listed_devices`, and emit the changed ones."""
+        locks = [
+            d
+            for d in self.listed_devices.values()
+            if is_graded_lock(d) and not is_guest(d) and self._lock_states(d.device_sn) is not None
+        ]
+        for serial, settings in self._lock_settings.take(locks):
+            station = self.station_for(serial)
+            self._bus.emit(
+                LockSettingsChanged(
+                    device_sn=serial,
+                    settings=settings,
+                    station_sn=None if station is None else station.serial,
+                )
+            )
 
     def _apply_online(
         self, devices: Iterable[CloudDevice], asked: float, left_out: Collection[str]
@@ -2381,6 +2404,25 @@ class EufySecurity:
         """
         if self._listed_locks.serves(device_sn):
             return self._listed_locks.battery(device_sn)
+        self._require_listed(device_sn)
+        return None
+
+    def lock_settings(self, device_sn: str) -> LockSettings | None:
+        """The settings of the lock ``device_sn`` (auto-lock, wrong-try protection, sound, ...)
+        as the last device list named them, whichever station serves it, or none. Read-only, and
+        nothing is asked of the lock: a change shows after the next list
+        (:meth:`async_refresh_cloud_state`, every ``cloud_state_refresh`` seconds by itself).
+        Each changed reading emits :class:`~.events.LockSettingsChanged`.
+
+        None for a lock no list named a setting for yet. The cached list at start names them for a
+        lock that is its own station or on the eufy app's on-demand list
+        (:func:`~.devices.connects_on_demand`); any other lock has them from the first fetched one.
+        None also for a device that is no lock, for a guest of the lock (the eufy app shows a guest
+        none of them) and where :meth:`lock_state` has no reading to give: a lock another account
+        serves or one the inclusion leaves out. Sync; raises ``UnsupportedError`` for a device not
+        listed."""
+        if self._lock_states(device_sn) is not None:
+            return self._lock_settings.reading(device_sn)
         self._require_listed(device_sn)
         return None
 

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from .cloud.status import DeviceListSource
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import GarageDoorSource, GarageDoorState
+    from .devices.lock_settings import LockSettings
     from .devices.locks import LockMethod, LockState, LockStateSource
     from .devices.online import OnlineSource
     from .p2p.storage_info import StorageInfo
@@ -1915,6 +1916,24 @@ class LockBatteryChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class LockSettingsChanged:
+    """The device list names other settings for a lock than the client last knew, the first ones
+    included (``EufySecurity.lock_settings``).
+
+    Emitted by :class:`~.client.EufySecurity` when it takes a device list, the cached one at
+    start included; the reading is already set when a subscriber receives it. ``settings`` are
+    all of them (:class:`~.devices.lock_settings.LockSettings`), not only the changed ones. A
+    list with the same settings emits nothing, though the reading takes its time.
+    ``station_sn`` is the station the lock is paired to, or its own serial; None for a lock no
+    station of the client serves.
+    """
+
+    device_sn: str
+    settings: LockSettings
+    station_sn: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DeviceOnlineChanged:
     """Whether a lock the client holds no session to is online differs from the last reading
     (``EufySecurity.device_online``), the first one included.
@@ -2359,6 +2378,7 @@ type Event = (
     | ZoomChanged
     | LockStateChanged
     | LockBatteryChanged
+    | LockSettingsChanged
     | DeviceOnlineChanged
     | GarageDoorChanged
 )

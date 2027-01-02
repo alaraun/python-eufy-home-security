@@ -421,6 +421,43 @@ above 0 is none. For a lock no station of the client serves, `EufySecurity.lock_
 the newer of that report and the device list's copy (`LockBatteryChanged`). For a lock a
 station serves the library reads the parameters above only.
 
+## Settings in the device list
+
+A lock's device-list entry can name its settings as parameters. `EufySecurity.lock_settings`
+reads them (`devices/lock_settings.py`, `LockSettings`), for every lock whose entry lists one of
+the numbers; the lock itself is not asked and nothing is written.
+
+**Grade: reported** by a user on two T8520, not declared: the eufy app reads these settings from
+the lock and never from the list. A change made in the app was in the list fetched within about two
+minutes.
+
+| number | setting | value | seen |
+|---|---|---|---|
+| 6500 | auto-lock | 0 / 1 | followed a change |
+| 6501 | auto-lock schedule | 0 / 1 | followed a change |
+| 6502 | one-touch locking | 0 / 1 | only 1, never changed; the meaning is the eufy app's name of the number |
+| 6503 | wrong-try protection | 0 / 1 | the same |
+| 6504 | scramble passcode | 0 / 1 | only 0, never changed; the meaning as for 6502 |
+| 6505 | sound | 0 off, 1 low, 2 medium, 3 high | 1 and 3 followed a change; 0 and 2 are the eufy app's values for the lock's own message |
+| 6600 | auto-lock timer | seconds | followed a change |
+| 6601, 6602 | start and end of the schedule | two hex digits of hour, two of minute: `172d` = 23:45 | followed a change |
+| 6603 | wrong tries before the lockdown | count | followed a change |
+| 6604 | length of the lockdown | seconds | followed a change |
+| 6605 | notification about locking | 0 / 1 | one run with the two apart; the eufy app's names of the numbers are the other way round |
+| 6606 | notification about unlocking | 0 / 1 | the same run |
+
+A value outside its range (an hour above 23, `ffff`, text) leaves that one field None. Not read:
+
+- 6506: not the main notification switch. It was 1 with that switch off and the two others on, and
+  0 with all three off.
+- 6607, 6608: listed, meaning unknown.
+- 1919: the notification switches as bits, which other locks list. Which bit means locking depends
+  on the lock and its station, and the eufy app does not read the number for every lock.
+
+Other locks list some of these numbers: a T85L1 6500 to 6504 and 6600, a T8506 6500, 6503 and
+6505, a T8531 and a T85V0 6605 and 6606. Nobody has reported their values, or whether they follow
+a change.
+
 ## Online status
 
 **[declared: app]**; the value an offline lock gets has not been seen from a device. A Wi-Fi
@@ -437,6 +474,8 @@ answered, whatever used it) each say that it is online. The push that calls a lo
 ## Not covered
 
 - The app's status query over MQTT: the library sends none.
+- The query of the lock's own settings and every write of one: the library reads only what the
+  [device list names](#settings-in-the-device-list).
 - The 1911 form's other `lock_cmd` values (status query, settings): only lock and unlock,
   their answer and the status report are read.
 - The status report a lock of the 1930 form sends by itself (command 18 in the 1930
