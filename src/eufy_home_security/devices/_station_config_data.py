@@ -756,6 +756,10 @@ RESTART_COMMAND: Final[dict[str, tuple[int, int | None]]] = {
 #: Per camera and doorbell product code: the grade and source of the mode-table write
 #: (1255) on a device that is its own station (no HomeBase).
 OWN_STATION_MODE_TABLES: Final[dict[str, tuple[str, str]]] = {
+    "T6310": (
+        "declared",
+        "the T6310 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
     "T7100": (
         "unknown",
         "the T7100 thing description declares no arming_config",

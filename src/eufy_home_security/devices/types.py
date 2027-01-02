@@ -2,8 +2,9 @@
 
 The hand-written entries below carry what was observed or looked up per model; every
 other product the eufy app names comes from :mod:`.app_models` (generated from the app,
-graded *declared*). A model's kind is its product category in the eufy app (see
-docs/how-to/add-a-device.md § The model). Names come from the name tables of the app's
+graded *declared*). A model's kind is its product category in the eufy app; one without a
+category is a camera where the app opens its live view (see docs/how-to/add-a-device.md
+§ The model). Names come from the name tables of the app's
 product handlers (:mod:`._model_names_data`, see :func:`product_name` for the rule).
 """
 
@@ -16,6 +17,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
+from ._live_open_data import LIVE_OPEN
 from ._model_names_data import MODEL_NAMES
 from .app_models import APP_MODELS, APP_STATIONS, APP_VERSION
 from .support import Evidence, Support
@@ -73,9 +75,9 @@ class DeviceModel:
 
     @property
     def has_camera(self) -> bool:
-        """Whether the eufy app shows the model as a camera: filed under
-        :data:`CAMERA_CATEGORY` (a video doorbell or video lock too), or of camera or
-        doorbell kind (a model the app files under no category)."""
+        """Whether the model has a camera: filed under :data:`CAMERA_CATEGORY` in the eufy
+        app (a video doorbell or video lock too), or of camera or doorbell kind (a model the
+        app files under no category)."""
         return CAMERA_CATEGORY in self.categories or self.kind in _CAMERA_KINDS
 
 
@@ -223,6 +225,14 @@ _register(
 )
 
 
+def _opens_live_view(prefix: str, kind: str, categories: tuple[str, ...]) -> bool:
+    """Whether a product that neither its category nor its constant's name gives a kind is a
+    camera: its thing description has the action that opens a live stream
+    (``open_live_stream``, :data:`LIVE_OPEN`), by which the eufy app lists the devices with a
+    live view. A station, whose live view shows its cameras, has a kind."""
+    return kind == DeviceKind.OTHER and not categories and prefix in LIVE_OPEN
+
+
 def _app_model(
     prefix: str,
     constant: str | None,
@@ -235,7 +245,10 @@ def _app_model(
         source += f": {constant}"
     if device_type is not None:
         source += f"; device-type map ({device_type})"
-    if categories:
+    live = _opens_live_view(prefix, kind, categories)
+    if live:
+        note = "no app product category; a camera by its live view"
+    elif categories:
         note = f"app product category: {' > '.join(categories)}"
     elif constant is not None:
         note = "no app product category; kind read from the constant's name"
@@ -244,7 +257,7 @@ def _app_model(
     return DeviceModel(
         model=prefix,
         name=_model_name(prefix),
-        kind=DeviceKind(kind),
+        kind=DeviceKind.CAMERA if live else DeviceKind(kind),
         cloud_device_type=device_type,
         evidence=Evidence(Support.DECLARED, source, note),
         categories=categories,

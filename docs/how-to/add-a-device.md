@@ -102,7 +102,7 @@ refuses a branch with another condition, a key the defaults lack and a helper th
 more than a prefix.
 
 The kind is the product's category in the app, which decides whether the app shows a
-camera card and opens a live view. The nearest category that names a kind wins:
+camera card. The nearest category that names a kind wins:
 `HomeBase` → `station`, `VideoDoorbell` → `doorbell`, `VideoSmartLock` and `SmartLock` →
 `lock`, `SirenSensor` → `other`, `Sensor` → `sensor` (a constant reading `KEYPAD` keeps
 the keypad, which the app files under the generic sensor category), `Camera` → `camera`;
@@ -112,9 +112,13 @@ lock are cameras to the app as well: `"Camera" in model.categories`.
 A product the app files under no category takes the kind its constant's name reads as
 (`SIREN`/`CHIME` → `other`, then `STATION`, `KEYPAD`, `LOCK`, `DOORBELL`, `SENSOR`, then
 `CAM`/`CAMERA`/`FLOODLIGHT`/`WALLLIGHT` → camera, anything else `other`); such a prefix
-whose constants read as two kinds is left out and reported. A prefix without a model
-constant is named by its device type's `TYPE_*` name, else by its code. Regenerate it
-with each app release, from that build's source files:
+whose constants read as two kinds is left out and reported. A product that is `other` by
+this rule is a `camera` when its thing description has `open_live_stream` (it is in the
+live-open table, `devices/_live_open_data.py`), by which the app lists the devices with a
+live view: the T6310 baby monitor. `types.py` applies this step, so the row in
+`app_models.py` stays `other`; a product under a category keeps its category's kind. A
+prefix without a model constant is named by its device type's `TYPE_*` name, else by its
+code. Regenerate it with each app release, from that build's source files:
 
 ```
 uv run python scripts/gen_app_models.py --device-config <device configuration JSON> \

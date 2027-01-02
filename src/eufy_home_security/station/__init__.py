@@ -4327,7 +4327,7 @@ class Station:
         ``docs/protocol/events.md`` § Station pushes: arming and alarm, § Alarm over P2P).
 
         :attr:`local_events` for every device of a station whose own grade is not
-        ``VERIFIED``. Behind a ``VERIFIED`` station, a model the eufy app shows as a
+        ``VERIFIED``. Behind a ``VERIFIED`` station, a model with a
         camera (:attr:`~..devices.types.DeviceModel.has_camera`: a video doorbell or
         video lock too) takes its own model's ``VERIFIED`` entry (a standalone camera
         itself: :attr:`local_events`), else the station's grade with a source naming the
@@ -4361,7 +4361,7 @@ class Station:
             return own
         return Evidence(
             station.support,
-            f"{station.source}; extended to {model.model}, which the eufy app shows as a camera",
+            f"{station.source}; extended to {model.model}, a model with a camera",
             station.note,
         )
 

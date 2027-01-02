@@ -140,7 +140,9 @@ def _serial(prefix: str) -> str:
         ("T8532", DeviceKind.LOCK, ("VideoSmartLock", "Camera")),
         ("T85M0", DeviceKind.LOCK, ("VideoSmartLock", "Camera")),
         ("T85M1", DeviceKind.LOCK, ("VideoSmartLock", "Camera")),
+        ("T6310", DeviceKind.CAMERA, ()),  # a baby monitor, by its live view
         ("T87A0", DeviceKind.OTHER, ()),
+        ("T6060", DeviceKind.OTHER, ()),  # a breast pump
     ],
 )
 def test_a_model_takes_its_kind_from_the_apps_product_category(
@@ -170,6 +172,39 @@ def test_the_evidence_names_the_category_or_the_name_rule() -> None:
     assert MODELS["T8020"].evidence.note == (
         "no app product category; kind read from the constant's name"
     )
+    assert MODELS["T6310"].evidence.note == ("no app product category; a camera by its live view")
+
+
+@pytest.mark.parametrize(
+    ("kind", "categories", "live", "expected"),
+    [
+        ("other", (), True, DeviceKind.CAMERA),
+        ("other", (), False, DeviceKind.OTHER),
+        ("other", ("BreastPump",), True, DeviceKind.OTHER),  # the app's category decides
+        ("station", (), True, DeviceKind.STATION),  # a station's live view shows its cameras
+        ("doorbell", (), True, DeviceKind.DOORBELL),
+    ],
+)
+def test_a_product_without_a_category_or_a_kind_is_a_camera_by_its_live_view(
+    kind: str,
+    categories: tuple[str, ...],
+    live: bool,
+    expected: DeviceKind,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(types, "LIVE_OPEN", {"T9ZZZ": {}} if live else {})
+    found = types._app_model("T9ZZZ", None, kind, None, categories)
+    assert found.kind is expected
+    assert ("live view" in found.evidence.note) is (expected is DeviceKind.CAMERA)
+
+
+def test_every_product_with_a_live_view_is_a_station_or_has_a_camera() -> None:
+    models = {code: MODELS[code[:5]] for code in LIVE_OPEN}
+    assert {
+        code
+        for code, model in models.items()
+        if not model.has_camera and model.kind is not DeviceKind.STATION
+    } == set()
 
 
 @pytest.mark.parametrize(
@@ -197,6 +232,7 @@ def test_the_apps_category_decides_where_it_differs_from_the_name(
         ("T8532", True),  # a video lock: the camera category, lock kind
         ("T8101", True),  # under no category: camera kind
         ("T8212", True),  # under no category: doorbell kind
+        ("T6310", True),  # under no category: a camera by its live view
         ("T8910", False),
         ("T8960", False),  # a keypad under the generic sensor category
         ("T8520", False),  # a lock without a camera
@@ -350,3 +386,9 @@ def test_product_name_takes_the_units_product_code_row(
     names["T8124R"] = ("Product R", (), "T8124R")
     monkeypatch.setattr(types, "MODEL_NAMES", names)
     assert product_name(_unit("T8124"), code) == name
+
+
+def test_the_products_that_are_cameras_only_by_their_live_view() -> None:
+    """A regenerated live-open table that turns another product is read before it ships."""
+    turned = {row[0] for row in APP_MODELS if MODELS[row[0]].kind != row[2]}
+    assert turned == {"T6310"}

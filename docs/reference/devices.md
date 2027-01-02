@@ -20,7 +20,7 @@ Support legend (models, capabilities and guard modes):
 | T600P | T600P | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
 | T6010 | Bottle Washer S1 | station | 108 | declared | eufy app 6.1.40 model list: STATION_6010; device-type map (108) (no app product category; kind read from the constant's name) |
 | T6060 | Baby Mom Device Breast Pump 2 | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP_2 (no app product category; kind read from the constant's name) |
-| T6310 | T6310 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T6310 | T6310 | camera |  | declared | eufy app 6.1.40 model list (no app product category; a camera by its live view) |
 | T6311 | T6311 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
 | T7000 | Network Video Recorder E5 | station |  | declared | eufy app 6.1.40 model list: STATION_T7000 (app product category: HomeBase) |
 | T7100 | PoE Camera | camera |  | declared | eufy app 6.1.40 model list (app product category: Camera) |
@@ -788,7 +788,7 @@ The table reads an unknown firmware. A product whose route depends on its firmwa
 
 | support | source | products |
 |---|---|---|
-| declared | the product handler builds arming_config as 1255 for a device that is its own station (eufy app) | T8110 T8110E T8111 T8112 T8113 T8114 T8115 T8119 T8122 T8123 T8124 T8124R T8130 T8131 T8134 T8140 T8142 T8144 T814X T814XS T8150 T8151 T8152 T8160 T8160C T8161 T8162 T8170 T8170E T8171 T8173 T817L T81A0 T8200 T8200X T8201 T8201X T8202 T8203 T8214 T8214C T8352 T8354 T8400 T8401 T8410 T8410C T8411 T8414 T8416 T8417 T8419 T8420 T8420X T8422 T8423 T8424 T8425 T8426 T8440 T8441 T8442 T8452 T8453 T8600 T86C1 T8B00 T8W11 |
+| declared | the product handler builds arming_config as 1255 for a device that is its own station (eufy app) | T6310 T8110 T8110E T8111 T8112 T8113 T8114 T8115 T8119 T8122 T8123 T8124 T8124R T8130 T8131 T8134 T8140 T8142 T8144 T814X T814XS T8150 T8151 T8152 T8160 T8160C T8161 T8162 T8170 T8170E T8171 T8173 T817L T81A0 T8200 T8200X T8201 T8201X T8202 T8203 T8214 T8214C T8352 T8354 T8400 T8401 T8410 T8410C T8411 T8414 T8416 T8417 T8419 T8420 T8420X T8422 T8423 T8424 T8425 T8426 T8440 T8441 T8442 T8452 T8453 T8600 T86C1 T8B00 T8W11 |
 | unknown | no thing description or handler of the product is on record | T7200 T7203 T8101 T8102 T8126 T8127 T8153 T8165 T8191 T8212 T8360 T8450 T8480 T8602 |
 | unknown | the eufy app sends arming_config to a product over WebRTC, which this library does not implement | T8172 T8172E T8174 T8180 T8404 T8L60 |
 | unknown | the product handler builds arming_config as None, not 1255 | T84A1 |

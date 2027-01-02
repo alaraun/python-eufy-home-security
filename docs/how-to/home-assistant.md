@@ -1103,7 +1103,7 @@ A `DataUpdateCoordinator[StationState]` per station:
   | device | `local_detections_for` |
   |---|---|
   | any device of a station whose `station.local_events` is not verified (a HomeBase 2, an uncatalogued station), and a standalone camera itself | `station.local_events` |
-  | behind a verified station (a HomeBase 3): a paired model the eufy app shows as a camera (`DeviceModel.has_camera`: video doorbells and video locks too) | verified: its own model's entry where it was measured, else the station's with the source naming the extension to that model |
+  | behind a verified station (a HomeBase 3): a paired model with a camera (`DeviceModel.has_camera`: video doorbells and video locks too) | verified: its own model's entry where it was measured, else the station's with the source naming the extension to that model |
   | behind a verified station: the station itself (no camera, so no detections of its own), and any other paired device (motion, entry and other sensors, keypads, locks without a camera, uncatalogued models) | unknown: a sensor's motion (`msg_type` 14) has not been seen over P2P |
   | a device not paired to the station | unknown |
 
