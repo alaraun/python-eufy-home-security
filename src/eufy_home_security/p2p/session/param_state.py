@@ -470,6 +470,12 @@ class ParamState:
         self.merge_dump(dump, origin, time.time(), origin_kind=origin_kind)
         self.complete_dump(None)
 
+    def dump_has_carried_mode(self) -> bool:
+        """Whether a dump has named the station's selected mode and the one in force (1224,
+        1151), so a read can."""
+        block = self._station_blocks[0]
+        return {(block, GUARD_MODE_PARAM), (block, ACTIVE_MODE_PARAM)} <= self._dumped
+
     def dump_carries_mode(self) -> bool:
         """Whether a dump delivered the station's selected mode (1224) that is held."""
         key = (self._station_blocks[0], GUARD_MODE_PARAM)
