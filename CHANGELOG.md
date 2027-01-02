@@ -89,6 +89,14 @@ API. From 0.1.0 on, release-please writes the entries from the conventional comm
 * record the reported live view behind a HomeBase Professional S1 and a Network Video Recorder S4 ([#428](https://github.com/alaraun/python-eufy-home-security/issues/428)) ([e573378](https://github.com/alaraun/python-eufy-home-security/commit/e573378dedaea9d88ea97ceaf849686bcdf8fc6b))
 * T8173 declares the preset store; three cameras reported by a user ([#478](https://github.com/alaraun/python-eufy-home-security/issues/478)) ([6ceaf40](https://github.com/alaraun/python-eufy-home-security/commit/6ceaf40d4f1d3568379121fb1c8737d7bc2e7f62))
 
+
+### New contributors
+
+* [@fulviofreitas](https://github.com/fulviofreitas) made their first contribution in [PR 386](https://github.com/alaraun/python-eufy-home-security/pull/386)
+* [@zappoo](https://github.com/zappoo) made their first contribution in [PR 467](https://github.com/alaraun/python-eufy-home-security/pull/467)
+* [@getsaf](https://github.com/getsaf) made their first contribution in [PR 422](https://github.com/alaraun/python-eufy-home-security/pull/422)
+* [@brei0x](https://github.com/brei0x) made their first contribution in [PR 475](https://github.com/alaraun/python-eufy-home-security/pull/475)
+
 ## [0.4.32](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.31...v0.4.32) (2026-12-26)
 
 
