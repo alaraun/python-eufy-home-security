@@ -38,8 +38,13 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     UnsupportedError,
 )
-from eufy_home_security.lock_commands import ble, cm2, control
-from eufy_home_security.lock_commands.actions import LockAction, LockReply, LockResult
+from eufy_home_security.lock_commands import ble, cm2, control, frames
+from eufy_home_security.lock_commands.actions import (
+    LockAction,
+    LockReply,
+    LockResult,
+    serial_iv,
+)
 from eufy_home_security.lock_commands.control import LockPath
 from eufy_home_security.models import FrameCipher
 from eufy_home_security.mqtt.locks import MqttLocks
@@ -4092,5 +4097,500 @@ async def test_a_1911_lock_that_moved_before_its_answer_and_then_is_silent_is_in
         )
         with pytest.raises(DeviceTimeoutError, match="no locked state"):
             await locking
+    finally:
+        await station.async_close()
+
+
+# ── 1940 status reports around the lock's answer ─────────────────────────────
+
+
+class _Lock1940:
+    """A 1940 lock behind ``station`` whose words the test sends: a command is only recorded."""
+
+    def __init__(self, station: FakeStation, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.lock = FakeLock(serial=LOCK_1940, channel=1, user_id=SYNTHETIC.account_id)
+        self._station = station
+        self.asked: list[Mapping[str, Any]] = []
+        monkeypatch.setattr(
+            FakeLock, "_on_1940", lambda _l, _s, payload: self.asked.append(payload)
+        )
+
+    def result(self, code: int = 0) -> None:
+        self._station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1940, "code": code})
+
+    def _say(self, command: int, plain: bytes, time_value: int) -> None:
+        body = cm2.seal_body(
+            plain, cm2.time_key(self.lock.user_id, time_value), serial_iv(LOCK_1940)
+        )
+        frame = frames.cm2_frame(
+            body,
+            command=command,
+            function_type=cm2.FUNCTION_TYPE,
+            version=cm2.FRAME_VERSION,
+            encrypted=True,
+        )
+        payload = {
+            "dev_sn": LOCK_1940,
+            "lock_payload": frame.hex(),
+            "time": f"{time_value:08x}",
+        }
+        self._station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1940, "payload": payload})
+
+    def status(self, state: int, code: int = 0) -> None:
+        self._say(cm2.STATUS_COMMAND, bytes([code, 0xA1, 1, 90, 0xA2, 1, state]), int(NOW))
+
+    def answer(self, code: int = 0) -> None:
+        """Its answer to the last command sent."""
+        self._say(cm2.COMMAND_ON_OFF, bytes([code, 0]), self.asked[-1]["time"])
+
+
+@pytest.fixture
+def told(fake: FakeStation, monkeypatch: pytest.MonkeyPatch, status_wait: None) -> _Lock1940:
+    return _Lock1940(fake, monkeypatch)
+
+
+async def _sent(
+    station: Station, told: _Lock1940, action: LockAction = LockAction.LOCK
+) -> asyncio.Task[LockState]:
+    """A command that went out to the lock, which said nothing about it yet."""
+    told.asked.clear()
+    send = station.async_lock if action is LockAction.LOCK else station.async_unlock
+    task = asyncio.create_task(send(LOCK_1940))
+    await _until(lambda: bool(told.asked))
+    return task
+
+
+def _taken(station: Station) -> LockState | None:
+    reading = station._locks.taken(LOCK_1940)
+    return None if reading is None else reading.state
+
+
+@pytest.mark.parametrize("result", [True, False], ids=["result-in", "result-lost"])
+@pytest.mark.parametrize("first", ["status", "answer"])
+@pytest.mark.parametrize(
+    ("answer", "match"), [(1, "refused"), (48, "already_unlocked")], ids=["refused", "already"]
+)
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "refusal"])
+async def test_a_command_a_1940_lock_did_not_accept_is_refused_whatever_its_status_says(
+    fake: FakeStation,
+    told: _Lock1940,
+    *,
+    status_code: int,
+    answer: int,
+    match: str,
+    first: str,
+    result: bool,
+) -> None:
+    """The door is open and a late status says locked, or names a code: the lock's own answer
+    is the command's error, in either order and also without the station's result."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        if result:
+            told.result()
+        if first == "status":
+            told.status(4, status_code)
+            told.answer(answer)
+        else:
+            told.answer(answer)
+            told.status(4, status_code)
+        with pytest.raises(CommandRejectedError, match=match) as raised:
+            await _by_report(locking)
+    finally:
+        await station.async_close()
+    assert raised.value.code == answer
+
+
+@pytest.mark.parametrize("result", [True, False], ids=["result-in", "result-lost"])
+async def test_a_1940_status_before_the_answer_confirms_once_the_lock_accepts(
+    fake: FakeStation, told: _Lock1940, caplog: pytest.LogCaptureFixture, result: bool
+) -> None:
+    """The lock reports that it locked and then accepts the command: confirmed at the answer,
+    with no further report, also when the station gives no result."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    events = _events(station)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1940, timeout=1.2))
+        await _until(lambda: bool(told.asked))
+        if result:
+            told.result()
+        told.status(4)
+        await _until(lambda: _state(station) is LockState.LOCKED)
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        told.answer()
+        assert await _by_report(locking) is LockState.LOCKED
+        told.status(3)
+        await _until(lambda: _state(station) is LockState.UNLOCKED)
+    finally:
+        await station.async_close()
+    assert _lock_changes(events) == [
+        (LockState.LOCKED, LockStateSource.LOCK, True),
+        (LockState.LOCKED, LockStateSource.LOCK, False),
+        (LockState.UNLOCKED, LockStateSource.LOCK, True),
+    ]
+    assert _status_lines(caplog) == [
+        "the lock reported state 4 (code 0), before it accepted the command that waits",
+        "the lock reported state 3 (code 0)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "error"),
+    [
+        ([(4, 9)], CommandRejectedError),
+        ([(4, 0), (4, 9)], CommandRejectedError),
+        ([(4, 9), (4, 0)], None),
+        ([(5, 0)], LockNotMovedError),
+    ],
+    ids=["refusal", "state-then-refusal", "refusal-then-state", "stuck"],
+)
+async def test_the_last_1940_status_before_the_answer_counts_when_the_lock_accepts(
+    fake: FakeStation,
+    told: _Lock1940,
+    statuses: list[tuple[int, int]],
+    error: type[Exception] | None,
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        told.result()
+        for state, code in statuses:
+            told.status(state, code)
+        await asyncio.sleep(0.1)
+        assert not locking.done()
+        told.answer()
+        if error is None:
+            assert await _by_report(locking) is LockState.LOCKED
+        else:
+            with pytest.raises(error) as raised:
+                await _by_report(locking)
+            assert error is not CommandRejectedError or raised.value.code == 9  # type: ignore[attr-defined]
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("then", ["status", "push", "older-push"])
+async def test_a_1940_status_the_lock_has_since_contradicted_confirms_nothing(
+    fake: FakeStation, told: _Lock1940, then: str
+) -> None:
+    """Locked, then open again (or a push that may say so) before the answer: the accepted
+    command waits for the next report."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        told.result()
+        told.status(4)
+        await _until(lambda: _state(station) is LockState.LOCKED)
+        if then == "status":
+            told.status(3)
+        else:
+            assert station.note_lock_push(_push_ms(station, 1 if then == "push" else -1)) is True
+        await _until(lambda: _state(station) is LockState.UNLOCKED)
+        told.answer()
+        await _until(lambda: _state(station) is LockState.LOCKING)
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        told.status(4)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+async def test_a_reading_in_doubt_when_the_1940_lock_accepts_confirms_nothing(
+    fake: FakeStation, told: _Lock1940
+) -> None:
+    """The lock reports that it is locked; an unlock push dated before that is shown, and may
+    be older: the accepted unlock waits for the next report."""
+    told.lock.state_code = 4
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        unlocking = await _sent(station, told, LockAction.UNLOCK)
+        told.result()
+        told.status(4)
+        await _until(
+            lambda: _reading(station, LOCK_1940) == (LockState.LOCKED, LockStateSource.LOCK)
+        )
+        assert station.note_lock_push(_push_ms(station, 0)) is True
+        assert _state(station) is LockState.UNLOCKED
+        told.answer()
+        await _until(lambda: _state(station) is LockState.UNLOCKING)
+        await asyncio.sleep(0.05)
+        assert not unlocking.done()
+        told.status(3)
+        assert await _by_report(unlocking) is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("early", [None, (4, 9)], ids=["answer-first", "code-before"])
+async def test_a_1940_lock_opened_right_after_its_already_locked_answer_reads_open(
+    fake: FakeStation, told: _Lock1940, early: tuple[int, int] | None
+) -> None:
+    """The answer confirms the command; the status right behind it is the newer word."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        if early is not None:
+            told.status(*early)
+        told.answer(49)
+        told.status(3)
+        told.result()
+        assert await _by_report(locking) is LockState.LOCKED
+        await _until(lambda: _state(station) is LockState.UNLOCKED)
+        await asyncio.sleep(0.05)
+        assert _reading(station, LOCK_1940) == (LockState.UNLOCKED, LockStateSource.LOCK)
+    finally:
+        await station.async_close()
+
+
+async def test_a_1940_status_and_no_answer_is_a_timeout(
+    fake: FakeStation, told: _Lock1940, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lock_control_module, "LOCK_ANSWER_TIMEOUT", 0.3)
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        told.result()
+        told.status(4)
+        with pytest.raises(DeviceTimeoutError, match="no answer"):
+            await _by_report(locking)
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "refusal"])
+async def test_a_1940_status_before_a_frame_sent_again_is_not_about_it(
+    fake: FakeStation, told: _Lock1940, status_code: int
+) -> None:
+    """The station refused the first frame for its sequence number: what the lock said until
+    the second one goes out is from before the command it accepts."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        told.result(-151)
+        told.status(4, status_code)
+        report = {"dev_sn": LOCK_1940, "seq_num": 50, "bus_type": 2, "lock_cmd": cm2.COMMAND_ON_OFF}
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1916, "payload": report})
+        await _until(lambda: len(told.asked) == 2)
+        told.result()
+        told.answer()
+        await _until(lambda: _state(station) is LockState.LOCKING)
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        told.status(4)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("status_code", [0, 9], ids=["state", "refusal"])
+async def test_a_1940_status_before_the_send_decides_no_command(
+    fake: FakeStation,
+    told: _Lock1940,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    send = station.session.async_send_command
+    waiting, go, seen = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held(*args: Any, **kw: Any) -> Any:
+        waiting.set()
+        await go.wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", held)
+    station.session.add_notify_listener(lambda _obj, _cipher: seen.set())
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1940))
+        await waiting.wait()
+        seen.clear()
+        told.status(4, status_code)
+        await seen.wait()
+        assert _status_lines(caplog) == [f"the lock reported state 4 (code {status_code})"]
+        go.set()
+        await _until(lambda: bool(told.asked))
+        told.result()
+        told.answer()
+        await _until(lambda: _state(station) is LockState.LOCKING)
+        await asyncio.sleep(0.05)
+        assert not locking.done()
+        told.status(4)
+        assert await _by_report(locking) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("answer", [0, 1], ids=["accepted", "refused"])
+async def test_a_1940_status_before_the_answer_ends_an_earlier_commands_hold(
+    fake: FakeStation, told: _Lock1940, answer: int
+) -> None:
+    """A cancelled lock command still reads locking; the lock says it is open while the next
+    command waits for its answer: it reads open at once, and stays so."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        first = await _sent(station, told)
+        told.result()
+        told.answer()
+        await _until(lambda: _state(station) is LockState.LOCKING)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert _state(station) is LockState.LOCKING
+        unlocking = await _sent(station, told, LockAction.UNLOCK)
+        told.result()
+        told.status(3)
+        await _until(lambda: _state(station) is LockState.UNLOCKED)
+        assert station._locks._hold_expiry == {}
+        told.answer(answer)
+        if answer == 0:
+            assert await _by_report(unlocking) is LockState.UNLOCKED
+        else:
+            with pytest.raises(CommandRejectedError):
+                await _by_report(unlocking)
+        assert _state(station) is _taken(station) is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_1911_lock_opened_right_after_its_already_locked_answer_reads_open(
+    fake: FakeStation,
+) -> None:
+    """The answer counts as it arrives, before the station's result: the status is newer."""
+    lock = _status_1911(answer=False, state_code=4)
+    station = await _hub(fake, _ble_lock(), lock)
+    send = station.session.async_send_command
+    go = asyncio.Event()
+
+    async def held(*args: Any, **kw: Any) -> Any:
+        outcome = await send(*args, **kw)
+        await go.wait()
+        return outcome
+
+    station.session.async_send_command = held  # type: ignore[method-assign]
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: bool(lock.received))
+        answer = lock.status_1911_payload(b"\x51") | {"lock_cmd": ble.LOCK_CMD_ON_OFF}
+        fake.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": ble.COMMAND_1911, "payload": answer},
+            device_channel=lock.channel,
+        )
+        lock.state_code = 3
+        lock.send_status_1911(fake)
+        await _until(
+            lambda: _reading(station, LOCK_1911) == (LockState.UNLOCKED, LockStateSource.LOCK)
+        )
+        go.set()
+        assert await _by_report(locking) is LockState.LOCKED
+        assert _reading(station, LOCK_1911) == (LockState.UNLOCKED, LockStateSource.LOCK)
+    finally:
+        await station.async_close()
+
+
+async def test_a_1940_status_refusal_before_the_answer_names_its_command(
+    fake: FakeStation, told: _Lock1940
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    try:
+        locking = await _sent(station, told)
+        told.result()
+        told.status(4, 9)
+        told.answer()
+        with pytest.raises(CommandRejectedError) as raised:
+            await _by_report(locking)
+        assert (raised.value.command, raised.value.code) == (cm2.P2P_COMMAND, 9)
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("status_wait")
+async def test_a_failed_pass_from_before_the_send_ends_no_1911_command(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The station's 1918 about an earlier frame: the command goes out and is confirmed."""
+    caplog.set_level("DEBUG", logger=lock_control_module.__name__)
+    station = await _hub(fake, _ble_lock(), _fake_1911())
+    send = station.session.async_send_command
+
+    async def after_1918(*args: Any, **kw: Any) -> Any:
+        notify = {"cmd": 1918, "payload": {"err": 1, "lock_cmd": ble.LOCK_CMD_ON_OFF}}
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, notify, device_channel=1)
+        await _until(lambda: "notify 1918" in caplog.text)
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", after_1918)
+    try:
+        assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+async def test_an_answer_from_before_the_send_decides_no_command(
+    fake: FakeStation, told: _Lock1940, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late "already locked" to an earlier command, the lock opens, the frame goes out."""
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    send = station.session.async_send_command
+    waiting, go = asyncio.Event(), asyncio.Event()
+
+    async def held(*args: Any, **kw: Any) -> Any:
+        waiting.set()
+        await go.wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", held)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1940))
+        await waiting.wait()
+        pending = station._lock_control._pending[LOCK_1940]
+        # An answer on the HKDF form names no request.
+        pending.sent.read = lambda _a: LockReply(49, LockResult.ALREADY_LOCKED)
+        told._say(cm2.COMMAND_ON_OFF, bytes([49, 0]), int(NOW))
+        told.status(3)
+        opened = (LockState.UNLOCKED, LockStateSource.LOCK)
+        await _until(lambda: _reading(station, LOCK_1940) == opened)
+        go.set()
+        await _until(lambda: bool(told.asked))
+        told.result()
+        await asyncio.sleep(0.2)
+        assert _state(station) is LockState.UNLOCKED
+        assert not locking.done()
+        locking.cancel()
+    finally:
+        await station.async_close()
+
+
+async def test_an_answer_to_the_first_frame_counts_while_the_second_waits_to_go_out(
+    fake: FakeStation, told: _Lock1940, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock's "already locked" to the first frame is its only word."""
+    monkeypatch.setattr(cm2, "lock_time", lambda _now, _noise: int(NOW))
+    station = await _hub(fake, _lock(LOCK_1940), told.lock)
+    send = station.session.async_send_command
+    again = asyncio.Event()
+
+    async def second_held(*args: Any, **kw: Any) -> Any:
+        if told.asked:
+            again.set()
+            await asyncio.Event().wait()
+        return await send(*args, **kw)
+
+    monkeypatch.setattr(station.session, "async_send_command", second_held)
+    try:
+        locking = await _sent(station, told)
+        told.result()
+        report = {"dev_sn": LOCK_1940, "seq_num": 50, "bus_type": 2, "lock_cmd": cm2.COMMAND_ON_OFF}
+        fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1916, "payload": report})
+        async with asyncio.timeout(1):
+            await again.wait()
+        told.answer(49)
+        assert await _by_report(locking) is LockState.LOCKED
     finally:
         await station.async_close()

@@ -319,8 +319,11 @@ under the key user id of the lock's cloud record) set its state with `source` `l
 the lock's one reading, which its station's reports and pushes feed too
 ([events.md](events.md#lock-pushes-declared-app)): its station's for a lock that is its own
 station (`station_sn` its serial), the client's for a lock no station of the client serves
-(`station_sn` None). A status report with a non-zero code ends a waiting command with
-`CommandRejectedError(code)`, as on the station path. Declared from the eufy app, not tested
+(`station_sn` None). What one that comes before the lock accepted the command does is the
+station path's rule ([locks.md](locks.md#commands), step 4): it ends no wait and counts once
+the lock accepts, which is when its answer arrives, whether or not the broker acknowledged
+the publish. A status report with a non-zero code after that ends a waiting command with
+`CommandRejectedError(code)`. Declared from the eufy app, not tested
 against the broker.
 
 A device message (`cmd` 8) on a lock's response topic is also a sign that the lock is online

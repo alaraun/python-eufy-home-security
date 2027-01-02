@@ -777,10 +777,14 @@ parameter (1912 behind a station, 6000 for a lock that is its own station; the `
 of its settings file), from a dump, a parameter notify or the device list's copy. A lock no
 station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a station this
 client does not run) has the same reading, kept by the client from the device list's copy,
-its pushes and its MQTT status reports. The cached device list keeps its newest reading as
-that copy, by the reading's own time (a time ahead of the client's clock holds no later
-reading back; the eufy app writes each status into its record), as it keeps that of a lock
-that is its own station reached on demand, and the client fetches the list once at start
+its pushes and its MQTT status reports. The cached device list keeps its last reading taken as
+that copy, with the reading's own time (the eufy app writes each status into its record), as
+it keeps that of a lock that is its own station reached on demand, so a restart reads the
+same state: also an unlocked reading taken or kept over a later dated locked report. Only a
+cached value dated after everything the reading knows, and not ahead of the client's clock,
+stays instead. A push state without a code is kept as the app's code for it: `jammed` as 5
+(`intermediate`), offline as 0 (`initial`). Whether the order of two reports was unknown is
+not kept. The client fetches the list once at start
 (beside the stations' start) when no list was fetched in this run, then on the cloud-state
 interval. Whether such a lock's broker connection is up arrives as `MqttConnectionChanged`
 ([mqtt.md](mqtt.md#the-client)), and whether eufy lists the lock as online as

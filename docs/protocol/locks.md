@@ -308,7 +308,8 @@ acknowledgement alone never counts. In order:
 3. **The lock's answer** (1940 and 1930: a through-data notify `{"cmd": 1940|1930,
    "payload": {"dev_sn": ..., ...}}`; 1911: [its own](#1911-a-ble-frame-through-the-station);
    over MQTT a device message on the response topic): an answer to another request (another
-   time value) is skipped; one that does not decode (a `time` that is not 8 hex digits)
+   time value) is skipped, as is one that comes before the send, which is to an earlier
+   command; one that does not decode (a `time` that is not 8 hex digits)
    raises `ProtocolError` over P2P and is skipped over MQTT. "Already locked" to a lock command, or "already unlocked" to an
    unlock (the codes above), is the lock's own word on its state: the reading takes it
    (`source` `lock`) and the call returns at once. Any other non-zero code, the "already" code
@@ -320,8 +321,8 @@ acknowledgement alone never counts. In order:
    code, a missing entry read as 0 as the app reads it, a 1961 lock's
    [1955 notify](#1961-json) or a 1911 lock's
    [`lock_cmd` 18](#1911-a-ble-frame-through-the-station); a parameter dump or notify; a push)
-   taken after the send returns it, also when it comes before the lock's answer (a 1911
-   lock's own report only once the lock accepted the command), or when the station's result
+   taken after the send returns it, also when it comes before the lock's answer (the
+   status report of a 1940 or 1911 lock: see below), or when the station's result
    never comes (the connection lost, the wait for it run out);
    `jammed` or `intermediate` raises `LockNotMovedError` (`err.state`); a status report
    with a non-zero code raises `CommandRejectedError`; another state keeps the wait, so a
@@ -334,11 +335,21 @@ acknowledgement alone never counts. In order:
    unless the cloud dates it after the send, a dump or notify that came in before the send,
    a dump that only repeats the value the station had reported on the current connection by
    then (without such a value the first dump after the send is news, whatever it repeats
-   from an earlier connection). Such a push still becomes the lock's reading, which step 5
-   may use. The send is the moment the command goes out, after any wait behind a parameter
-   read or for the broker connection. These rules are the library's: the app ends on the
-   first status report with code 0 (or, on the 1961 form, the first 1955 notify about the
-   command), whatever state it names.
+   from an earlier connection). Such a push still becomes the lock's reading (one that
+   says locked and is dated before an open report does not), which step 5 may use. The send
+   is the moment the command goes out, after any wait behind a parameter read or for the broker
+   connection. These rules are the library's: the app ends on the first status report with
+   code 0 (or, on the 1961 form, the first 1955 notify about the command), whatever state it
+   names.
+
+   A status report of a 1940 lock (over a station or the broker) or a 1911 lock that comes
+   after the send and before the lock accepted the command may be from before it: it sets
+   the lock's state and ends no wait. Whether a 1940 lock reports its new state before it answers is not known, so
+   the last such report of a 1940 lock counts from the moment the lock accepts: a non-zero
+   code refuses the command, a state ends the wait if it still is the lock's last report and
+   nothing puts it in doubt. Any other answer decides by itself. A frame sent again after a
+   sequence report (station path) forgets the report, and without an answer the report
+   confirms nothing.
 5. **An accepted command and no report.** Whether a lock that already is in the asked
    state reports it again after it accepted a command is not known. So when the lock
    accepted the command and the whole 30 s passed without a report that ends the wait,

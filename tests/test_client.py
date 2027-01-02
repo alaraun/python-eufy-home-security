@@ -993,12 +993,6 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         pushed = second.lock_state(WIFI_LOCK_SN)
         assert pushed is not None
         assert pushed.source is LockStateSource.PUSH
-        jam = replace(unlock_push(WIFI_LOCK_SN), event_type=517)  # a state without a code
-        assert jam.event_time_ms is not None
-        second._on_push(replace(jam, event_time_ms=jam.event_time_ms + 1000))
-        jammed = second.lock_state(WIFI_LOCK_SN)
-        assert jammed is not None
-        assert jammed.state is LockState.JAMMED  # taken, and not written: the app keeps no code
     finally:
         await second.async_close()
     third = client()
@@ -1014,6 +1008,93 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         )
     finally:
         await third.async_close()
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["station-less", "own-station"])
+@pytest.mark.parametrize(
+    ("steps", "state", "kept"),
+    [
+        ([("push", 262, -5), ("list", "3", -10)], LockState.UNLOCKED, LockState.UNLOCKED),
+        ([("list", "4", -5), ("push", 258, -10)], LockState.UNLOCKED, LockState.UNLOCKED),
+        ([("report", 4, 0), ("push", 258, -10)], LockState.UNLOCKED, LockState.UNLOCKED),
+        (
+            [("report", 3, 0), ("push", 517, -10), ("list", "4", -5)],
+            LockState.JAMMED,
+            LockState.INTERMEDIATE,
+        ),
+        ([("list", "3", -10), ("list", "4", -50)], LockState.UNLOCKED, LockState.UNLOCKED),
+        ([("push", 263, -5), ("push", 258, -2)], LockState.UNLOCKED, LockState.UNLOCKED),
+        ([("push", 517, -5)], LockState.JAMMED, LockState.INTERMEDIATE),
+        ([("push", 517, -5), ("list", "4", -10)], LockState.JAMMED, LockState.INTERMEDIATE),
+        ([("push", 516, -5)], LockState.UNKNOWN, LockState.INITIAL),
+        ([("list", "77", -5)], LockState.UNKNOWN, LockState.UNKNOWN),
+        ([("report", 77, 0)], LockState.UNKNOWN, LockState.UNKNOWN),
+        ([("push", 262, -5), ("list", "9", -10)], LockState.PRIVACY_MODE, LockState.PRIVACY_MODE),
+        ([("push", 262, -5)], LockState.LOCKED, LockState.LOCKED),
+    ],
+    ids=[
+        "older-open-copy-over-lock-push",
+        "older-unlock-push-over-locked-copy",
+        "older-unlock-push-over-locked-report",
+        "locked-copy-before-the-open-report",
+        "list-gone-back",
+        "unlocked",
+        "jammed",
+        "jammed-over-a-locked-copy",
+        "offline",
+        "no-code",
+        "no-code-report",
+        "older-closed-copy",
+        "locked",
+    ],
+)
+async def test_a_lock_reads_the_same_after_a_restart(
+    own: bool, steps: list[tuple[str, int | str, float]], state: LockState, kept: LockState
+) -> None:
+    """What the lock reads, from whichever report and time, is what the next start reads from
+    the cached list, before any fetch: an open lock is not read as locked."""
+    now = float(int(time.time()))
+    serial = OWN_LOCK_SN if own else WIFI_LOCK_SN
+    device = (standalone_device if own else wifi_lock)(serial)
+    cloud = FakeCloud(devices=[device])
+    store = MemoryStore()
+
+    def client() -> EufySecurity:
+        return build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+
+    device["params"] = [lock_state_param("4", now - 100)]
+    first = client()
+    try:
+        await first.async_discover(refresh=True)
+        for kind, what, at in steps:
+            if kind == "list":
+                device["params"] = [lock_state_param(str(what), now + at)]
+                await first.async_refresh_cloud_state()
+            elif kind == "push":
+                assert isinstance(what, int)
+                push = unlock_push(serial, station_sn=serial if own else None)
+                at_ms = int((now + at) * 1000)
+                first._on_push(replace(push, event_type=what, event_time_ms=at_ms))
+            else:
+                states = first._lock_states(serial)
+                assert states is not None
+                states.on_report(serial, int(what))
+        before = first.lock_state(serial)
+    finally:
+        await first.async_close()
+    assert before is not None
+    assert before.state is state
+    second = client()
+    try:
+        cloud.calls.clear()
+        await second.async_discover()
+        after = second.lock_state(serial)
+        assert "devices" not in cloud.calls
+    finally:
+        await second.async_close()
+    assert after is not None
+    assert (after.state, after.source) == (kept, LockStateSource.CLOUD)
+    assert after.observed_at == before.observed_at
 
 
 @pytest.mark.parametrize("own", [False, True], ids=["station-less", "own-station"])

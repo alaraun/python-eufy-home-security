@@ -791,7 +791,14 @@ class SessionCache:
         self._doc["devices"] = entries
 
     def set_device_param(
-        self, device_sn: str, param_id: int, value: str, updated_at: float | None
+        self,
+        device_sn: str,
+        param_id: int,
+        value: str,
+        updated_at: float | None,
+        *,
+        known_before: float = 0.0,
+        copied: bool = False,
     ) -> bool:
         """Keep one parameter of the cached entry of ``device_sn`` (``param_type``, ``param_value``
         and ``update_time`` only), replacing the one of that id it keeps: the client's newest
@@ -801,7 +808,10 @@ class SessionCache:
         the device is listed, replaced by the list's own when that is at least as new. Returns
         whether it changed anything: False also without a cached entry for ``device_sn``, and
         when the entry carries that parameter with a later time than ``updated_at`` that is
-        not in the future (a push is dated by another clock, which can run ahead)."""
+        not in the future (a push is dated by another clock, which can run ahead), unless it
+        has another value and dates from before ``known_before``: the reading was taken
+        knowing it. ``copied``: the reading is a copy of the fetched list, kept only over a
+        dated value that is another one."""
         entries = self._doc.get("devices")
         listed = entries if isinstance(entries, list) else []
         entry = next(
@@ -815,15 +825,18 @@ class SessionCache:
         kept = [p for p in entry.get(KEPT_PARAMS_KEY) or () if isinstance(p, dict)]
         if param in kept:
             return False
-        carried = (
-            _epoch_or_none(p.get("update_time"))
+        carried = [
+            (str(p.get("param_value")) == value, _epoch_or_none(p.get("update_time")))
             for p in _with_kept_params(entry).get("params") or ()
             if isinstance(p, dict) and p.get("param_type") == param_id
-        )
+        ]
         now = time.time()  # a time ahead of this clock orders nothing
         if updated_at is not None and any(
-            at is not None and updated_at < at <= now for at in carried
+            at is not None and updated_at < at <= now and (same or at >= known_before)
+            for same, at in carried
         ):
+            return False
+        if copied and not any(at is not None and not same for same, at in carried):
             return False
         entry[KEPT_PARAMS_KEY] = [p for p in kept if p.get("param_type") != param_id] + [param]
         return True

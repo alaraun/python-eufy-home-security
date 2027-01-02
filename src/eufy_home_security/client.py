@@ -44,11 +44,11 @@ from .devices.lock_routes import LockForm, lock_route
 from .devices.lock_settings import ListedLockSettings, LockSettings
 from .devices.locks import (
     PUSH_STATES,
-    STATE_CODES,
     LockBattery,
     LockReading,
     LockState,
     LockStateSource,
+    kept_state_value,
 )
 from .devices.model_settings import (
     Setting,
@@ -2251,8 +2251,10 @@ class EufySecurity:
         account serves, into the cached device list as its lock-state parameter (its code and time),
         as the eufy app writes each status it receives into the lock's record: a warm start reads it
         at once. Every fetched list keeps it, the newer of it and the list's copy
-        (:meth:`~.storage.SessionCache.set_devices`), and a reading older than the cached copy is
-        not written. A station's reading that is the list's copy is in its cached entry already. A
+        (:meth:`~.storage.SessionCache.set_devices`). A reading older than the cached value is
+        written only when it was taken, or stayed, knowing that one
+        (:meth:`~.station.locks.LockStates.known_before`); a station's reading that is the list's
+        copy only when its cached entry carries another value. A
         listed device that is no longer such a lock (paired to a built station now, its own
         station's session held, served by another account, or left out by the inclusion, itself or
         with the station it is paired to) has its kept state dropped. The battery level of each
@@ -2281,12 +2283,18 @@ class EufySecurity:
         for device, states in locks:
             param = states.param_of(device)
             reading = states.taken(device.device_sn)
-            code = None if reading is None else STATE_CODES.get(reading.state)
-            if param is None or code is None or reading is None:
+            value = None if reading is None else kept_state_value(reading)
+            if param is None or value is None or reading is None:
                 continue
-            if states is not self._listed_locks and reading.source is LockStateSource.CLOUD:
-                continue  # an undated copy reads as dated when the session took it
-            if self.cache.set_device_param(device.device_sn, param, str(code), reading.observed_at):
+            if self.cache.set_device_param(
+                device.device_sn,
+                param,
+                value,
+                reading.observed_at,
+                known_before=states.known_before(device.device_sn),
+                # An undated copy reads as dated when the session took it.
+                copied=states is not self._listed_locks and reading.source is LockStateSource.CLOUD,
+            ):
                 self._kept_unsaved = True
 
     async def _save_kept_lock_states(self) -> None:
