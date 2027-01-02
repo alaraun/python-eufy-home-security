@@ -37,6 +37,9 @@ reported on T8910 behind HomeBase 2)."""
 UPDATE_CAMERA_INFO: Final = "updateCameraInfo"
 """The ``payload.type`` of a notify that sets the parameter its ``cmd`` names."""
 
+_MAX_COMMAND: Final = 0xFFFF
+"""The largest number :func:`notify_commands` takes for a command's."""
+
 _KEY_EQUALS = re.compile(r"(\w+)=")
 
 
@@ -108,6 +111,17 @@ def _sensor_status(payload: Mapping[str, Any] | None) -> ParamNotify:
 def _single(pid: int, raw: object) -> ParamNotify:
     value = _value(raw)
     return ParamNotify(skipped=1) if value is None else ParamNotify(values={pid: value})
+
+
+def _command(part: Mapping[str, Any] | None) -> int | None:
+    number = None if part is None else json_int(part.get("cmd"))
+    return number if number is not None and 0 <= number <= _MAX_COMMAND else None
+
+
+def notify_commands(obj: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    """The command numbers a 0x0547 JSON object names: its own ``cmd`` and its payload's;
+    None for a missing one and for a value that is no command number (an id, text)."""
+    return _command(obj), _command(_object(obj.get("payload")))
 
 
 def decode_param_notify(obj: Mapping[str, Any]) -> ParamNotify | None:

@@ -22,7 +22,7 @@ import eufy_home_security.p2p.session as session_module
 import eufy_home_security.p2p.session.core as session_core
 import eufy_home_security.p2p.session.link as link_module
 import eufy_home_security.p2p.session.media_stream as media_stream_module
-from eufy_home_security._logging import set_secret_logging, set_wire_logging
+from eufy_home_security._logging import redact_serial, set_secret_logging, set_wire_logging
 from eufy_home_security.devices.recipes import (
     PanTilt,
     Recipe,
@@ -786,6 +786,82 @@ async def test_a_parameter_notify_updates_the_held_parameter(
     assert (16, 1141) not in session.param_origins
     assert signals == [None]
     assert sum(stats.state_frames_by_encryption.values()) > len(station.params)
+
+
+@pytest.mark.parametrize("cipher", [FrameCipher.GCM, FrameCipher.ECB])
+async def test_a_notify_the_session_does_not_use_is_named_in_the_debug_log(
+    station: FakeStation, caplog: pytest.LogCaptureFixture, cipher: FrameCipher
+) -> None:
+    """Every time it comes, by its command numbers and never by its content. One the session
+    reads is not named so: a parameter, a camera push."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
+    session = make_session(station, Provider(station))
+    other = {"cmd": 1350, "payload": {"cmd": 6250, "name": "Front door", "person": 4711}}
+    try:
+        await session.async_get_params(expect_channels={0})
+        caplog.clear()
+        station.send_json(
+            FrameType.NOTIFY_PAYLOAD, {"cmd": 1550, "payload": {"status": 1}}, device_channel=16
+        )
+        push = {"msg_type": 18, "event_type": 3102, "device_sn": SYNTHETIC.camera_sn}
+        station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 2037, "payload": json.dumps(push)})
+        for _ in range(2):
+            station.send_json(FrameType.NOTIFY_PAYLOAD, other, device_channel=3, cipher=cipher)
+        await wait_until(lambda: caplog.text.count("not used by the session") == 2)
+    finally:
+        await session.async_close()
+    lines = [r.getMessage() for r in caplog.records if "not used by the session" in r.getMessage()]
+    assert (
+        lines
+        == [
+            f"{redact_serial(SYNTHETIC.station_sn)}: notify 1350 (payload cmd 6250) ch3: "
+            "not used by the session itself"
+        ]
+        * 2
+    )
+    assert session.params[(16, 1550)] == "1"
+    assert "camera push 18:3102" in caplog.text
+    assert "Front door" not in caplog.text
+    assert "4711" not in caplog.text
+
+
+async def test_the_answer_to_a_request_is_not_logged_as_an_unused_notify(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_get_params(expect_channels={0})
+        waiter = session._add_waiter(
+            lambda inbound: inbound.json() if inbound.type == FrameType.NOTIFY_PAYLOAD else None
+        )
+        station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1350, "payload": {"cmd": 6250}})
+        async with asyncio.timeout(2):
+            await waiter.future
+    finally:
+        await session.async_close()
+    assert "rx frame 0x0547" in caplog.text
+    assert "not used by the session" not in caplog.text
+
+
+async def test_a_notify_that_cannot_be_read_is_named_in_the_debug_log(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_get_params(expect_channels={0})
+        station.send_frame(
+            FrameType.NOTIFY_PAYLOAD,
+            bytes(64),
+            cipher=FrameCipher.GCM,
+            channel=1,
+            subheader=bytes([FrameCipher.GCM, 0, 3, FrameCipher.GCM, 0, 0]),
+            sealed=True,
+        )
+        await wait_until(lambda: "notify that cannot be read" in caplog.text)
+    finally:
+        await session.async_close()
 
 
 async def test_a_later_dump_replaces_a_notified_value(station: FakeStation) -> None:
