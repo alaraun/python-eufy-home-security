@@ -758,8 +758,9 @@ name: `manual` (one key too, 532 and 533, as the app's notification words it),
 
 Other lock pushes (low battery, a door left open, tamper) set no state. A lock's own status
 report (over its station after a lock command, or over the MQTT broker,
-[mqtt.md](mqtt.md#lock-commands); from a lock of the 1961 form also when it was moved
-otherwise, [locks.md](locks.md#1961-json)) sets it with `source` `lock`
+[mqtt.md](mqtt.md#lock-commands); one of a lock of the [1961](locks.md#1961-json) or
+[1911](locks.md#1911-a-ble-frame-through-the-station) form also without a command) sets it
+with `source` `lock`
 ([locks.md](locks.md#commands)). Between them the lock state comes from its lock-state
 parameter (1912 behind a station, 6000 for a lock that is its own station; the `lock` block
 of its settings file), from a dump, a parameter notify or the device list's copy. A lock no

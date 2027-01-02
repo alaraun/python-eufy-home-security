@@ -20,7 +20,8 @@ the other lock forms; only the serial in the key and the IV is the station's.
 
 The lock answers through the station with a 1911 notify ``{lock_cmd, lock_payload}``
 (:func:`parse_1911_reply`), sealed under the same key and IV; the station's own result only
-says that it took the frame.
+says that it took the frame. It reports its state the same way, under ``lock_cmd`` 18
+(:func:`parse_1911_status`).
 """
 
 from __future__ import annotations
@@ -31,8 +32,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from ..devices.locks import CODE_STATES
 from ..exceptions import LockReplyMismatchError, ProtocolError
 from ..p2p._json import json_int
+from . import cm2
 from .actions import (
     LockAction,
     LockDataError,
@@ -50,6 +53,8 @@ COMMAND_1911: Final = 1911
 """A Bluetooth lock's frame, through its station."""
 LOCK_CMD_ON_OFF: Final = 8
 """The blob's ``lock_cmd`` of lock/unlock."""
+LOCK_CMD_STATUS: Final = 18
+"""``lock_cmd`` of the notify in which the lock reports its state."""
 
 _KEY_SEED: Final = (104, -83, -72, 38, -107, 99, -110, 17, -95, -121, 54, 57, -46, -98, -111, 89)
 """The seed :func:`station_lock_key` adds the owner id's and station serial's bytes to."""
@@ -63,6 +68,8 @@ _ADMIN_ID_LEN: Final = 40
 _STATION_SN_LEN: Final = 16
 _SHORT_USER_ID_LEN: Final = 2
 _BLOCK: Final = 16
+_STATUS_LEN: Final = 7
+"""A status body: the code byte and two entries of one byte each."""
 
 
 def station_lock_key(admin_user_id: str, station_sn: str) -> bytes:
@@ -157,11 +164,43 @@ def parse_1911_reply(answer: Mapping[str, Any], request: Ble1911Request) -> Lock
     raises :class:`LockReplyMismatchError`."""
     if json_int(answer.get("lock_cmd")) != LOCK_CMD_ON_OFF:
         raise LockReplyMismatchError("1911 answer to another lock command")
+    body = _open(answer, request.key, serial_iv(request.station_sn))
+    return LockReply(body[0], _RESULTS.get(body[0], LockResult.REFUSED))
+
+
+def _open(answer: Mapping[str, Any], key: bytes, iv: bytes) -> bytes:
+    """The opened, non-empty body of a 1911 notify's ``payload`` object."""
     try:
         sealed = base64.b64decode(answer["lock_payload"], validate=True)
     except (KeyError, TypeError, ValueError) as err:
         raise ProtocolError("1911 answer without a readable lock_payload") from err
-    body = cbc_decrypt(sealed, request.key, serial_iv(request.station_sn))
+    body = cbc_decrypt(sealed, key, iv)
     if not body:
         raise ProtocolError("1911 answer with an empty body")
-    return LockReply(body[0], _RESULTS.get(body[0], LockResult.REFUSED))
+    return body
+
+
+def parse_1911_status(
+    answer: Mapping[str, Any], *, admin_user_id: str, station_sn: str
+) -> cm2.LockStatusReport:
+    """The status report in a 1911 notify's ``payload`` object of ``lock_cmd`` 18, sealed under
+    the station lock key. Its body is the 1940 form's (:func:`~.cm2.read_status_body`) in
+    exactly 7 bytes: the code, the battery level, the lock-state code. :class:`ProtocolError`
+    for anything else, a code-0 report of an unknown lock-state code included."""
+    try:
+        key, iv = station_lock_key(admin_user_id, station_sn), serial_iv(station_sn)
+    except LockDataError as err:
+        raise ProtocolError(f"1911 status report has no key: {err}") from err
+    body = _open(answer, key, iv)
+    if (
+        len(body) != _STATUS_LEN
+        or body[1:3] != bytes([cm2.TAG_BATTERY, 1])
+        or body[4:6] != bytes([cm2.TAG_STATE, 1])
+    ):
+        raise ProtocolError(f"1911 status report with an unknown body of {len(body)} bytes")
+    report = cm2.read_status_body(body)
+    if report.code == 0 and report.state_code not in CODE_STATES:
+        raise ProtocolError(
+            f"1911 status report with the unknown lock-state code {report.state_code}"
+        )
+    return report

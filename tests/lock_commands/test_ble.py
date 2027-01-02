@@ -17,6 +17,7 @@ from eufy_home_security.lock_commands.actions import (
     cbc_encrypt,
     serial_iv,
 )
+from eufy_home_security.lock_commands.cm2 import LockStatusReport
 
 ADMIN = "0" * 40
 STATION_SN = "T8000P0000000000"
@@ -137,3 +138,88 @@ def test_an_unreadable_answer_is_a_protocol_error(payload: object) -> None:
 def test_an_empty_answer_is_a_protocol_error() -> None:
     with pytest.raises(ProtocolError):
         ble.parse_1911_reply(_answer(b""), _request(LockAction.LOCK))
+
+
+# ── the status report (lock_cmd 18) ──────────────────────────────────────────
+
+
+def _status(
+    body: bytes | str, *, admin: str = ADMIN, station_sn: str = STATION_SN, **changes: object
+) -> dict[str, object]:
+    plain = bytes.fromhex(body) if isinstance(body, str) else body
+    sealed = cbc_encrypt(plain, ble.station_lock_key(admin, station_sn), serial_iv(station_sn))
+    return {"lock_cmd": 18, "lock_payload": base64.b64encode(sealed).decode()} | changes
+
+
+def _read(answer: dict[str, object]) -> LockStatusReport:
+    return ble.parse_1911_status(answer, admin_user_id=ADMIN, station_sn=STATION_SN)
+
+
+@pytest.mark.parametrize(
+    ("body", "report"),
+    [
+        ("00 a1015a a20104", LockStatusReport(code=0, state_code=4, battery=90)),
+        ("00 a10100 a20100", LockStatusReport(code=0, state_code=0, battery=0)),
+        ("00 a10164 a20109", LockStatusReport(code=0, state_code=9, battery=100)),
+        ("01 a1015a a20104", LockStatusReport(code=1, state_code=4, battery=90)),
+        ("ff a1015a a2014d", LockStatusReport(code=255, state_code=77, battery=90)),
+    ],
+)
+def test_a_status_report_is_a_code_a_battery_level_and_a_state(
+    body: str, report: LockStatusReport
+) -> None:
+    assert _read(_status(body)) == report
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "00",
+        "00 a1015a",
+        "00 a1015a a201",  # cut short
+        "00 a1015a a20104 00",
+        "00 a1015a a20104 a30101",
+        "00 a2015a a10104",  # the tags swapped
+        "00 a1025a a20104",
+        "00 a1015a a20204",
+        "00 a1015a a30104",
+        "00 a0015a a20104",
+    ],
+)
+def test_a_status_report_of_another_layout_raises(body: str) -> None:
+    with pytest.raises(ProtocolError, match="unknown body"):
+        _read(_status(body))
+
+
+@pytest.mark.parametrize("state", ["0a", "4d", "84", "ff"])
+def test_a_status_report_of_an_unknown_state_raises(state: str) -> None:
+    with pytest.raises(ProtocolError, match="unknown lock-state code"):
+        _read(_status(f"00 a1015a a201{state}"))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _status("00 a1015a a20104", admin="1" * 40),
+        _status("00 a1015a a20104", station_sn="T8000P0000000001"),
+        _status("", lock_payload=base64.b64encode(b"\0\xa1\x01\x5a\xa2\x01\x04").decode()),
+        _status(""),
+        _status("", lock_payload=None),
+        _status("", lock_payload="no base64"),
+        {"lock_cmd": 18},
+    ],
+    ids=["another-owner", "another-station", "clear", "empty", "null", "no-base64", "missing"],
+)
+def test_a_status_report_that_does_not_open_raises(answer: dict[str, object]) -> None:
+    with pytest.raises(ProtocolError):
+        _read(answer)
+
+
+@pytest.mark.parametrize(
+    ("admin", "station_sn"), [("", STATION_SN), (ADMIN, "T8000"), (ADMIN, STATION_SN + "0")]
+)
+def test_a_status_report_without_a_key_raises(admin: str, station_sn: str) -> None:
+    with pytest.raises(ProtocolError, match="has no key"):
+        ble.parse_1911_status(
+            _status("00 a1015a a20104"), admin_user_id=admin, station_sn=station_sn
+        )

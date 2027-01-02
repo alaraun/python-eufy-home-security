@@ -15,8 +15,9 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
    returns the asked state where the last report from before still stands
    (:meth:`~.locks.LockStates.stands`), else raises :class:`DeviceTimeoutError`.
 
-A lock of the 1961 forms reports its state in a notify of its own (1955), after a command and
-when it was moved otherwise (:meth:`StationLockControl.on_status_notify`).
+A lock of the 1961 forms reports its state in a notify of its own (1955), one of the 1911 form
+in a 1911 notify with ``lock_cmd`` 18. Each is taken with and without a command waiting
+(:meth:`StationLockControl.on_status_notify`).
 
 A command is sent whatever the lock's reading says, which can be old.
 
@@ -103,8 +104,11 @@ _COMMANDS: Final[Mapping[LockForm, int]] = {
 """The command each form is sent as."""
 _STATUS_1955_FORMS: Final = frozenset({LockForm.P2P_1961, LockForm.P2P_1961_PLAIN})
 """The forms whose lock reports its state in a 1955 notify."""
+_STATUS_1911_FORMS: Final = frozenset({LockForm.P2P_1911})
+"""The forms whose lock reports its state in a 1911 notify."""
 _MOVING_STATES: Final = frozenset({LockState.CALIBRATING, LockState.UNLOCKING, LockState.LOCKING})
-"""States a 1955 report gives no reading of: the eufy app waits for the one they end in."""
+"""States a 1955 or 1911 report gives no reading of: the next report names the one they end
+in (on a 1955 report as the eufy app does, on a 1911 one the library's rule)."""
 _OTHER_TRIGGERS: Final = frozenset(
     {anker.TRIGGER_MANUAL, anker.TRIGGER_QUERY, anker.TRIGGER_UNREADABLE}
 )
@@ -173,6 +177,12 @@ class _Pending:
     going_out: Callable[[], None] = _nothing
     """Called right before the command's first frame goes out: starts the wait for the state."""
     unwatch: Callable[[], None] = _nothing
+
+    def accepted(self) -> bool:
+        """Whether the lock's answer is in and took the command."""
+        if not self.answer.done() or self.answer.cancelled() or self.answer.exception():
+            return False
+        return self.answer.result().result is LockResult.ACCEPTED
 
 
 async def _within[T](
@@ -325,7 +335,8 @@ class StationLockControl:
                 )
             return True
         if command == ble.COMMAND_1911:
-            if pending is not None:
+            status = json_int(payload.get("lock_cmd")) == ble.LOCK_CMD_STATUS
+            if pending is not None and not status:  # on_status_notify takes a status
                 self._on_answer(pending, payload)
             return True
         return False
@@ -392,35 +403,87 @@ class StationLockControl:
             return
         pending = self._pending.get(serial)
         if report.code != 0:
-            if pending is not None and not pending.state.done():
-                pending.state.set_exception(
-                    CommandRejectedError(
-                        cm2.P2P_COMMAND,
-                        report.code,
-                        f"{redact_serial(serial)}: status report",
-                        device_sn=serial,
-                    )
-                )
+            if pending is not None:
+                self._refuse(pending, cm2.P2P_COMMAND, report.code)
             return
         self._locks.on_report(serial, report.state_code)
 
+    @staticmethod
+    def _refuse(pending: _Pending, command: int, code: int) -> None:
+        """End the command that waits by a status report whose ``code`` is not 0."""
+        if not pending.state.done():
+            serial = pending.device_sn
+            pending.state.set_exception(
+                CommandRejectedError(
+                    command, code, f"{redact_serial(serial)}: status report", device_sn=serial
+                )
+            )
+
     def on_status_notify(self, obj: Mapping[str, Any], _cipher: FrameCipher, channel: int) -> None:
-        """Take a 1955 status report of a 1961 lock, from a notify whose frame names
-        ``channel``, as the eufy app does: the first one after a command went out is not about
-        it when its trigger is a turn by hand or a query (or cannot be read), and one of a
-        lock still moving or calibrating gives no state. One that cannot be read, or names no
-        such lock, is dropped."""
-        if json_int(obj.get("cmd")) != anker.STATUS_1955:
+        """Take a status report whose JSON names no lock, from a notify whose frame names
+        ``channel``: 1955 of a 1961 lock, or 1911 with ``lock_cmd`` 18 of a Bluetooth lock. One
+        that cannot be read, or names no such lock, is dropped."""
+        command = json_int(obj.get("cmd"))
+        if command == anker.STATUS_1955:
+            device = self._status_device(channel)
+            if device is not None:
+                self._on_status_1955(device, _payload(obj))
+        elif command == ble.COMMAND_1911:
+            payload = _payload(obj)
+            if payload is None or json_int(payload.get("lock_cmd")) != ble.LOCK_CMD_STATUS:
+                return
+            device = self._status_device_1911(channel)
+            if device is not None:
+                self._on_status_1911(device, payload, channel)
+        else:
             return
-        device = self._status_device(channel)
         if device is None:
             self._drop_status(
                 self._station.serial, f"channel {channel} names no lock that sends it"
             )
-            return
+
+    def _on_status_1911(
+        self, device: CloudDevice, payload: Mapping[str, Any], channel: int
+    ) -> None:
+        """Take a Bluetooth lock's status report: a code other than 0 refuses the command that
+        waits, as on the 1940 form, and a lock still moving or calibrating gives no state. The
+        report has no time: one that comes before the lock accepted the command may be from
+        before it, and ends no wait."""
         serial = device.device_sn
         try:
-            report = anker.parse_status_1955(_payload(obj))
+            report = ble.parse_1911_status(
+                payload,
+                admin_user_id=self._key_user(device),
+                station_sn=self._station.serial,
+            )
+        except ProtocolError as err:
+            self._drop_status(serial, str(err))
+            return
+        pending = self._pending.get(serial)
+        early = pending is not None and pending.sent_out and not pending.accepted()
+        _LOGGER.debug(
+            "%s: the lock reported state %d (code %d) on channel %d%s",
+            redact_serial(serial),
+            report.state_code,
+            report.code,
+            channel,
+            ", before it accepted the command that waits" if early else "",
+        )
+        if report.code != 0:
+            if pending is not None and pending.accepted():
+                self._refuse(pending, ble.COMMAND_1911, report.code)
+        elif CODE_STATES[report.state_code] in _MOVING_STATES:
+            self._locks.on_moving(serial)
+        else:
+            self._locks.on_report(serial, report.state_code, confirms=not early)
+
+    def _on_status_1955(self, device: CloudDevice, payload: Mapping[str, Any] | None) -> None:
+        """Take a 1961 lock's status report as the eufy app does: the first one after a
+        command went out is not about it when its trigger is a turn by hand or a query (or
+        cannot be read), and one of a lock still moving or calibrating gives no state."""
+        serial = device.device_sn
+        try:
+            report = anker.parse_status_1955(payload)
         except ProtocolError as err:
             self._drop_status(serial, str(err))
             return
@@ -446,15 +509,23 @@ class StationLockControl:
         station, on any channel, else the one listed on exactly that channel. None for every
         other: it may be a lock the device list does not name, or names without its channel,
         and would show a listed one closed while it is open."""
-        devices = self._station.devices
-        found = [
-            d
-            for d in devices
-            if d.device_sn == self._station.serial and self.form(d) in _STATUS_1955_FORMS
-        ] or [d for d in devices if d.channel == channel]
-        if len(found) != 1 or self.form(found[0]) not in _STATUS_1955_FORMS:
+        for device in self._station.devices:
+            if device.device_sn == self._station.serial and self.form(device) in _STATUS_1955_FORMS:
+                return device
+        return self._listed_on(channel, _STATUS_1955_FORMS)
+
+    def _status_device_1911(self, channel: int) -> CloudDevice | None:
+        """The Bluetooth lock a 1911 status report on ``channel`` is about: the one listed on
+        exactly that channel (:meth:`_status_device` says why no other). Its key does not tell:
+        an owner's locks on one station share it."""
+        if channel == STATION_CHANNEL:
             return None
-        return found[0]
+        return self._listed_on(channel, _STATUS_1911_FORMS)
+
+    def _listed_on(self, channel: int, forms: frozenset[LockForm]) -> CloudDevice | None:
+        """The one device listed on ``channel`` when it is a lock of ``forms``."""
+        found = [d for d in self._station.devices if d.channel == channel]
+        return found[0] if len(found) == 1 and self.form(found[0]) in forms else None
 
     def _drop_status(self, serial: str, reason: str) -> None:
         if self._status_log.should_log(serial):

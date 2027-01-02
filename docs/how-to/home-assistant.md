@@ -2680,7 +2680,9 @@ push confirms the command only once the 30 s state wait is over, and not at all
 (`DeviceTimeoutError`, though the lock moved) when it is dated before the lock's last
 report. The lock's own status report is always taken (a T8520 of the 1961 form or a T8530
 sends one after a command and when it was turned by hand, as long as its station is
-connected; declared from the eufy app, not tested on hardware); a parameter value is taken when it
+connected; a T8500 or T8510 after a command, and whether also when turned by hand is not
+known; declared from the eufy app, not tested on hardware, though a T8510 was reported to
+send the message); a parameter value is taken when it
 differs from the lock's last value (the last status report's code included), and also when
 it repeats but dates from after the push the state came from, or comes from the station
 while the state is the device list's copy or the last value is a copy that was kept out
