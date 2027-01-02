@@ -467,7 +467,8 @@ carries no P2P material.
 ### Online status
 
 Two parameters of a device-list record say whether eufy reaches the device **[declared:
-app]**. The value 1140 takes for a lock that is offline has not been seen from a device.
+app]**. One user's list gave 1140 as `0` with update time 0 for a T85F1 that is its own
+station; the value of a paired lock's 1131 while it is offline has not been seen.
 
 | parameter | on | value |
 |---|---|---|

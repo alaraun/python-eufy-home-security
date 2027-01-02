@@ -39,12 +39,14 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.did import static_key
+from eufy_home_security.p2p.param_notify import UPDATE_CAMERA_INFO
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.session.param_state import ParamOrigin
 from eufy_home_security.p2p.session.recorder import Purpose
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.station import garage as garage_module
+from eufy_home_security.station import locks as locks_module
 from eufy_home_security.station.locks import (
     LOCK_PUSH_MAX_AGE_SECONDS,
     LOCK_REPORT_SLACK_SECONDS,
@@ -213,6 +215,193 @@ async def test_lock_pushes_set_the_state_in_event_time_order(
     ]
     pushed = [e for e in events if isinstance(e, LockStateChanged) and e.event_type]
     assert [e.event_type for e in pushed] == [259, 262, 259, 516]
+
+
+def _state(station: Station) -> LockState | None:
+    reading = station.lock_state(LOCK_SN)
+    return None if reading is None else reading.state
+
+
+async def _offline(hub: Station, fake: FakeStation, status: str | None) -> None:
+    """Locked, then called offline by a push; its station's next dumps give ``status`` (1131)."""
+    await hub.async_update()
+    assert _state(hub) is LockState.LOCKED
+    assert hub.note_lock_push(_push(516, _reported_ms(hub) + 1)) is True
+    if status is not None:
+        fake.params[1][1131] = status
+    await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("status", ["0", "3"], ids=["offline", "with-a-reason"])
+@pytest.mark.parametrize("value", ["4", "9"], ids=["repeated", "another-closed-one"])
+async def test_a_dump_that_lists_the_lock_offline_does_not_lock_it_again(
+    hub: Station, fake: FakeStation, status: str, value: str
+) -> None:
+    """The bolt can have been turned by hand since, and the station cannot know: the lock
+    reads unknown in every such dump, and as reported once its station reaches it again."""
+    await _offline(hub, fake, status)
+    events = _events(hub)
+    fake.params[1][1912] = value
+    for _ in range(2):
+        await hub.async_update()
+        assert _state(hub) is LockState.UNKNOWN
+    assert _locks(events) == []
+    fake.params[1][1131] = "1"
+    await hub.async_update()
+    assert hub.lock_state(LOCK_SN) == LockReading(
+        state=LockState.PRIVACY_MODE if value == "9" else LockState.LOCKED,
+        source=LockStateSource.P2P,
+        raw=value,
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "value", "state"),
+    [
+        ("1", "4", LockState.LOCKED),
+        (None, "4", LockState.LOCKED),
+        ("", "4", LockState.LOCKED),
+        ("0", "3", LockState.UNLOCKED),
+        ("0", "8", LockState.PASSAGE_MODE),
+    ],
+    ids=["online", "no-status", "unreadable-status", "unlocked", "passage-mode"],
+)
+async def test_a_dump_after_an_offline_push_is_taken_otherwise(
+    hub: Station, fake: FakeStation, status: str | None, value: str, state: LockState
+) -> None:
+    await _offline(hub, fake, status)
+    fake.params[1][1912] = value
+    await hub.async_update()
+    assert _state(hub) is state
+
+
+async def test_a_dump_that_lists_the_lock_offline_counts_without_an_offline_push(
+    hub: Station, fake: FakeStation
+) -> None:
+    """Without the push the status alone changes no reading, after another push either."""
+    fake.params[1][1131] = "0"
+    await hub.async_update()
+    assert _state(hub) is LockState.LOCKED
+    assert hub.note_lock_push(_push(517, _reported_ms(hub) + 1)) is True
+    await asyncio.sleep(0.005)
+    await hub.async_update()
+    assert _state(hub) is LockState.LOCKED
+
+
+async def test_an_offline_status_of_the_device_list_does_not_hold_back_a_dump(
+    fake: FakeStation,
+) -> None:
+    """Only the station's own word on the lock counts: the list's can be from before."""
+    fake.params[1] = {1912: "4"}
+    listed = dataclasses.replace(LOCK, raw={"params": [{"param_type": 1131, "param_value": "0"}]})
+    hub = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[listed])
+    try:
+        await _offline(hub, fake, None)
+        await hub.async_update()
+        assert _state(hub) is LockState.LOCKED
+    finally:
+        await hub.async_close()
+
+
+async def test_the_own_dump_of_a_lock_counts_whatever_its_offline_status(
+    fake: FakeStation,
+) -> None:
+    """A lock that is its own station answers the dump itself, so it is reached."""
+    fake.serial = LOCK_SN
+    fake.static_key = static_key(LOCK_SN, fake.did)
+    for block in (fake.params[0], fake.params[255]):
+        block |= {6000: "4", 1131: "0"}
+    own = dataclasses.replace(LOCK, station_sn=LOCK_SN, channel=0, p2p_did=SYNTHETIC.did)
+    station = Station(own, _session(fake, LOCK_SN))
+    try:
+        await station.async_update()
+        assert _state(station) is LockState.LOCKED
+        assert station.note_lock_push(_push(516, _now_ms() + 1)) is True
+        assert _state(station) is LockState.UNKNOWN
+        await asyncio.sleep(0.005)
+        await station.async_update()
+        assert _state(station) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+async def test_a_notify_locks_a_lock_its_station_lists_offline(
+    hub: Station, fake: FakeStation
+) -> None:
+    """A change the station passes on comes from the lock, whatever its status says yet."""
+    await _offline(hub, fake, "0")
+    await hub.async_update()
+    assert _state(hub) is LockState.UNKNOWN
+    fake.send_json(
+        FrameType.NOTIFY_PAYLOAD,
+        {"cmd": 1912, "payload": {"type": UPDATE_CAMERA_INFO, "value": "4"}},
+        device_channel=1,
+    )
+    async with asyncio.timeout(2):
+        while _state(hub) is not LockState.LOCKED:
+            await asyncio.sleep(0.005)
+
+
+async def test_a_refused_dump_does_not_outdate_a_late_push(
+    hub: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unlock push from before such a dump is still taken: the dump is no word of the lock."""
+    monkeypatch.setattr(locks_module, "LOCK_REPORT_SLACK_SECONDS", 0)
+    await _offline(hub, fake, "0")
+    unlocked_at = _now_ms()
+    await asyncio.sleep(0.005)
+    await hub.async_update()
+    assert _reported_ms(hub) > unlocked_at
+    assert hub.note_lock_push(_push(258, unlocked_at)) is True
+    assert _state(hub) is LockState.UNLOCKED
+    assert not hub._locks.unsettled(LOCK_SN)
+
+
+async def test_an_offline_lock_does_not_hold_back_another_lock_of_its_station(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read cut short after the other lock's block: its unlock counts at once."""
+    other = dataclasses.replace(LOCK, device_sn="T8502P2000000002", channel=2)
+    fake.params[1] = {1912: "4", 1131: "0"}
+    fake.params[2] = {1912: "4", 1131: "1"}
+    hub = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[LOCK, other])
+    try:
+        await _offline(hub, fake, "0")
+        row = {"dev_type": 2, "param_type": 1912, "param_value": "3"}
+        monkeypatch.setattr(
+            fake,
+            "send_param_dump",
+            lambda **_: fake.send_json(FrameType.PARAM_NOTIFY, {"params": [row]}),
+        )
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await hub.async_update()
+        reading = hub.lock_state(other.device_sn)
+        assert reading is not None
+        assert reading.state is LockState.UNLOCKED
+        assert _state(hub) is LockState.UNKNOWN
+    finally:
+        await hub.async_close()
+
+
+async def test_a_refused_dump_is_no_news_after_a_later_unlock_push(
+    hub: Station, fake: FakeStation
+) -> None:
+    """Its value differs from the last one taken, but dates from before the push."""
+    fake.params[1][1912] = "3"
+    await hub.async_update()
+    await asyncio.sleep(0.005)
+    assert hub.note_lock_push(_push(262, _now_ms())) is True
+    await asyncio.sleep(0.005)
+    assert hub.note_lock_push(_push(516, _now_ms())) is True
+    await asyncio.sleep(0.005)
+    fake.params[1] |= {1912: "4", 1131: "0"}
+    await hub.async_update()
+    assert _state(hub) is LockState.UNKNOWN
+    await asyncio.sleep(0.005)
+    assert hub.note_lock_push(_push(258, _now_ms())) is True
+    hub.update_sub_devices([LOCK])  # reads the held values again
+    assert _state(hub) is LockState.UNLOCKED
 
 
 async def test_a_lock_push_older_than_the_last_report_is_dropped(

@@ -471,7 +471,7 @@ a change.
 
 ## Online status
 
-**[declared: app]**; the value an offline lock gets has not been seen from a device. A Wi-Fi
+**[declared: app]**; one user's T85F1 was listed with 1140 `0`. A Wi-Fi
 lock and a video lock on its own are online by the 1140 of their own device-list record, a lock
 behind a station by its own 1131 and the station's 1140 ([cloud.md](cloud.md#online-status)).
 The app shows an offline lock's card as offline and takes no lock command from it; the library

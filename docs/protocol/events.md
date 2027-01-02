@@ -827,7 +827,15 @@ per lock, and the newest report wins, with the guard mode's bounds:
   is undated). While a lock command is out, a copy undated or dated before its send, a
   dump or notify that came in before the send, or a dump that repeats the value the
   station had reported on the current connection by then, does not end its wait, nor the
-  `locking` or `unlocking` it left.
+  `locking` or `unlocking` it left;
+- after the offline push (516) a dump that says the lock is locked, locking or in privacy
+  mode is not taken while the same station lists the lock as offline (its 1131 is a number
+  other than `1`): the value may date from before, and the bolt can have been turned by hand
+  since.
+  The lock reads `unknown` until a push, a notify or its own report names a state, or a dump
+  that lists it as online or gives another state. Once the station lists it as online, its
+  value is taken, also when it only repeats the old one; whether that value is fresh then
+  is not known.
 
 ### Pushes that say a lock is online
 
