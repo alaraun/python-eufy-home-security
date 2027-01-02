@@ -49,8 +49,9 @@ LOCK_PUSH_MAX_AGE_SECONDS: Final = GUARD_PUSH_MAX_AGE_SECONDS
 """A lock push whose event time is older than this is a redelivery, not news."""
 LOCK_REPORT_SLACK_SECONDS: Final = GUARD_REPORT_SLACK_SECONDS
 """A lock push (or a cloud copy of the lock-state parameter) older than the lock's last
-report by more than this is about an earlier change and is dropped; one inside it is
-taken, as it may be the newer change on another clock."""
+report by more than this is about an earlier change and is dropped; one inside it may be
+the newer change on another clock, and is taken unless it would close an open reading
+(:data:`_CLOSED`)."""
 
 _SOURCES: Final[Mapping[ValueSource, LockStateSource]] = {
     ValueSource.P2P: LockStateSource.P2P,
@@ -62,6 +63,11 @@ _SOURCES: Final[Mapping[ValueSource, LockStateSource]] = {
 _DATED_BY_ARRIVAL: Final = frozenset({LockStateSource.PUSH, LockStateSource.LOCK})
 """Sources whose reading is dated by its arrival: a parameter report after it replaces it
 even when it repeats the value taken before."""
+
+
+_CLOSED: Final = frozenset({LockState.LOCKED, LockState.LOCKING, LockState.PRIVACY_MODE})
+"""The states that say the door is, or is being, locked. Every other one counts as open: a
+report that may be older never replaces it with one of these."""
 
 
 _MOVING: Final[Mapping[LockAction, LockState]] = {
@@ -134,14 +140,18 @@ class LockStates:
       when it repeats but dates from after the push or status report the state came from
       (a dump taken after a push replaces it). A changed value from the device list's copy
       is dropped when it dates from before the lock's reading by more than
-      :data:`LOCK_REPORT_SLACK_SECONDS`; an undated copy never replaces a dated reading;
+      :data:`LOCK_REPORT_SLACK_SECONDS`. Inside that bound it may be the newer one, on
+      another clock: it replaces a closed reading (locked, locking, privacy mode), never an
+      open one, which another state then leaves unsettled. An undated copy never replaces a
+      dated reading;
     * a push is dropped when more than :data:`LOCK_PUSH_MAX_AGE_SECONDS` old, older than
       the last push taken, or older than the lock's last own status report or dated
       parameter report by more than :data:`LOCK_REPORT_SLACK_SECONDS` (those are dated by
       their arrival or the cloud, a push by the lock's or the cloud's clock). A push of
       another state than that last report, dated no later than it, may be older or newer
       than it: the reading is unsettled (:meth:`unsettled`) until a report taken settles
-      it; it does not end a command's wait;
+      it. The push is taken, without ending a command's wait, unless it says locked and
+      that report an open state: then the reading stays;
     * a parameter report from the lock's station that repeats a value read from the device
       list's copy is taken too: the station vouches for it. A station's value that arrived
       before the lock's own last status report is never taken after it;
@@ -171,7 +181,10 @@ class LockStates:
         self._readings: dict[str, LockReading] = {}
         self._raw: dict[str, str] = {}
         """Per lock, the lock-state value last taken (a parameter's, or the code of the
-        lock's own report)."""
+        lock's own report) or that of a later copy kept out (:meth:`_older_copy`)."""
+        self._kept_out: set[str] = set()
+        """Locks whose value in :attr:`_raw` is a copy kept out: until the next report taken, a
+        station's report of it is news."""
         self._push_ms: dict[str, int] = {}
         """Per lock, the time of the last push or own status report taken (epoch ms)."""
         self._pushed_ms: dict[str, int] = {}
@@ -180,8 +193,9 @@ class LockStates:
         """Per lock, its latest dated parameter report or own status report."""
         self._unsettled: set[str] = set()
         """Locks whose reading may not be their last state: a push that may be older than the
-        lock's last report, or any report from before an unconfirmed command
-        (:meth:`unconfirmed`) or a movement (:meth:`on_moving`)."""
+        lock's last report, an open reading kept over a push or copy of a closed state that
+        may be newer, or any report from before an unconfirmed command (:meth:`unconfirmed`)
+        or a movement (:meth:`on_moving`)."""
         self._unsettled_log = LogThrottle()
         self._watchers: dict[str, list[Callable[[LockReading], None]]] = {}
         self._sent: dict[str, _Sent] = {}
@@ -258,9 +272,10 @@ class LockStates:
     def unsettled(self, device_sn: str) -> bool:
         """Whether the lock's last report taken may not be its last state: a push of another
         state than the report before it, dated no later (the order of the two is unknown),
-        which does not end a command's wait either, a report from before a command for
-        another state that ended unconfirmed (:meth:`unconfirmed`), or one from before the
-        lock said that it moves (:meth:`on_moving`). The next report taken settles it."""
+        which does not end a command's wait either, a report kept over such a push or device
+        list's copy, a report from before a command for another state that ended unconfirmed
+        (:meth:`unconfirmed`), or one from before the lock said that it moves
+        (:meth:`on_moving`). The next report taken settles it."""
         return device_sn in self._unsettled
 
     def serves(self, device_sn: str) -> bool:
@@ -329,10 +344,13 @@ class LockStates:
                     continue
                 self._heard(device_sn, at, self._link())
             repeats = not copy and self._repeats_held(device_sn, report)
-            if self._raw.get(device_sn) == report.value:
-                if not self._after_push(device_sn, at) and (copy or not self._is_copy(device_sn)):
-                    continue
-            elif copy and self._older_copy(device_sn, at):
+            if (
+                self._raw.get(device_sn) == report.value
+                and not self._after_push(device_sn, at)
+                and (copy or not (self._is_copy(device_sn) or device_sn in self._kept_out))
+            ):
+                continue
+            if copy and self._older_copy(device_sn, at, report.value):
                 continue
             early = repeats or self._before_command(device_sn, at)
             if early and self.stands(device_sn, state_of_code(report.value)):
@@ -387,21 +405,44 @@ class LockStates:
         return reading is not None and reading.source is LockStateSource.CLOUD
 
     def _after_push(self, device_sn: str, at: int | None) -> bool:
-        """Whether a report dated ``at`` replaces the push the lock's state came from."""
+        """Whether a report dated ``at`` that repeats the last value may be news: after the
+        push or status report the lock's reading came from, or when that value was kept out
+        for the reading (:meth:`_older_copy`)."""
         reading = self._readings.get(device_sn)
-        if reading is None or reading.source not in _DATED_BY_ARRIVAL or at is None:
+        if reading is None or at is None:
             return False
-        return at > self._push_ms[device_sn]
+        if reading.source in _DATED_BY_ARRIVAL:
+            return at > self._push_ms[device_sn]
+        return reading.raw != self._raw[device_sn]
 
-    def _older_copy(self, device_sn: str, at: int | None) -> bool:
-        """Whether a cloud copy dated ``at`` (None: undated) is older than the lock's
-        reading: undated against a dated reading, or dated before it by more than the
-        slack."""
+    def _older_copy(self, device_sn: str, at: int | None, value: str) -> bool:
+        """Whether a cloud copy of ``value`` dated ``at`` (None: undated) is dropped for the
+        lock's reading: undated against a dated reading, dated before it by more than the
+        slack, or dated before an open reading (or a later open report) at all. Inside the
+        slack the order is unknown: a reading of another state is then unsettled, and the
+        value counts as seen, so the next one is news against it."""
         reading = self._readings.get(device_sn)
         held = None if reading is None else _ms(reading.observed_at)
         if reading is None or held is None:
             return False
-        return at is None or at < held - LOCK_REPORT_SLACK_SECONDS * 1000
+        if at is None or at < held - LOCK_REPORT_SLACK_SECONDS * 1000:
+            return True
+        # Two copies of one second are on one clock: the later list has the later state.
+        before = at < held or (at == held and reading.source is not LockStateSource.CLOUD)
+        last = self._last_report.get(device_sn)
+        # A push about a change the lock reported too dates the reading back.
+        if last is not None and last.state not in _CLOSED:
+            before = before or at < last.at
+        if not before or reading.state in _CLOSED:
+            return False
+        self._raw[device_sn] = value
+        self._kept_out.add(device_sn)
+        state = state_of_code(value)
+        if state is not reading.state:
+            self._unsettled.add(device_sn)
+            kept = _Report(held, reading.state, reading.source)
+            self._log_unknown_order(device_sn, "list copy", state, at, kept)
+        return True
 
     def _before_command(self, device_sn: str, at: int | None) -> bool:
         """Whether a command is out and a report dated ``at`` (None: undated) is not known
@@ -447,10 +488,13 @@ class LockStates:
             return False
         state = PUSH_STATES[event_type]
         early = self._before_command(device_sn, at)
-        unsettled = self._predates_report(device_sn, at, state) or (
-            early and self.unsettled(device_sn)
-        )
-        self._push_ms[device_sn] = self._pushed_ms[device_sn] = at
+        predates = self._predates_report(device_sn, at, state)
+        unsettled = predates or (early and self.unsettled(device_sn))
+        self._pushed_ms[device_sn] = at
+        if predates and state in _CLOSED and self._last_report[device_sn].state not in _CLOSED:
+            self._unsettled.add(device_sn)
+            return False
+        self._push_ms[device_sn] = at
         self._set(
             device_sn,
             LockReading(
@@ -474,17 +518,23 @@ class LockStates:
         last = self._last_report.get(device_sn)
         if last is None or not (at <= last.at and state is not last.state):
             return False
-        if self._unsettled_log.should_log(device_sn):
+        self._log_unknown_order(device_sn, "push", state, at, last)
+        return True
+
+    def _log_unknown_order(
+        self, device_sn: str, what: str, state: LockState, at: int, last: _Report
+    ) -> None:
+        if self._unsettled_log.should_log((device_sn, what)):
             _LOGGER.debug(
-                "%s: lock push (%s) dated %d ms, last report (%s: %s) dated %d ms: order unknown",
+                "%s: lock %s (%s) dated %d ms, last report (%s: %s) dated %d ms: order unknown",
                 redact_serial(device_sn),
+                what,
                 state.value,
                 at,
                 last.source.value,
                 last.state.value,
                 last.at,
             )
-        return True
 
     def on_report(
         self, device_sn: str, state_code: int, *, broker: bool = False, confirms: bool = True
@@ -540,6 +590,7 @@ class LockStates:
     ) -> None:
         old = self.reading(device_sn)
         self._readings[device_sn] = reading
+        self._kept_out.discard(device_sn)
         if unsettled:
             self._unsettled.add(device_sn)
         else:

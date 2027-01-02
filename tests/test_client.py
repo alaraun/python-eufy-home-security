@@ -1015,6 +1015,41 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         await third.async_close()
 
 
+@pytest.mark.parametrize("own", [False, True], ids=["station-less", "own-station"])
+async def test_a_list_from_before_an_unlock_push_does_not_show_the_lock_locked(
+    own: bool,
+) -> None:
+    """Locked, then unlocked; the list fetched after the unlock push still has the locked
+    value with its upload time a few seconds before. The lock stays unlocked, until a list
+    with a later upload says otherwise."""
+    now = time.time()
+    serial = "T8520P2000000001" if own else WIFI_LOCK_SN
+    lock = (standalone_device if own else wifi_lock)(
+        serial, params=[lock_state_param("3", now - 3600)]
+    )
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=FakeCloud(devices=[lock])
+    )
+    try:
+        await eufy.async_discover(refresh=True)
+        assert (serial in eufy.stations) is own
+        eufy._on_push(replace(unlock_push(serial), event_time_ms=int((now - 5) * 1000)))
+        pushed = eufy.lock_state(serial)
+        assert pushed is not None
+        assert (pushed.state, pushed.source) == (LockState.UNLOCKED, LockStateSource.PUSH)
+        lock["params"] = [lock_state_param("4", now - 20)]
+        for _ in range(2):
+            await eufy.async_refresh_cloud_state()
+            assert eufy.lock_state(serial) == pushed
+        lock["params"] = [lock_state_param("4", now - 2)]
+        await eufy.async_refresh_cloud_state()
+        locked = eufy.lock_state(serial)
+        assert locked is not None
+        assert (locked.state, locked.source) == (LockState.LOCKED, LockStateSource.CLOUD)
+    finally:
+        await eufy.async_close()
+
+
 @pytest.mark.parametrize("fetch", ["probe", "firmware", "owner_ids"])
 async def test_every_list_fetch_keeps_the_locks_kept_state(fetch: str) -> None:
     """A device-list fetch outside discovery and the cloud-state refresh (the session probe,

@@ -219,18 +219,17 @@ async def test_a_lock_push_older_than_the_last_report_is_dropped(
     hub: Station, fake: FakeStation
 ) -> None:
     """A push about an earlier change (a redelivery, a late one) cannot move the state the
-    station reported since; one up to the slack before the report still can."""
-    fake.params[1][1912] = "3"
+    station reported since; an unlock up to the slack before the report still can."""
     await hub.async_update()
-    assert hub.note_lock_push(_push(262, _now_ms() - 3_600_000)) is False  # an hour old
+    assert hub.note_lock_push(_push(259, _now_ms() - 3_600_000)) is False  # an hour old
     slack = LOCK_REPORT_SLACK_SECONDS * 1000
-    assert hub.note_lock_push(_push(262, _reported_ms(hub) - slack - 1)) is False
-    await hub.async_update()  # the station still reports unlocked
+    assert hub.note_lock_push(_push(259, _reported_ms(hub) - slack - 1)) is False
+    await hub.async_update()  # the station still reports locked
     assert hub.lock_state(LOCK_SN) == LockReading(
-        state=LockState.UNLOCKED, source=LockStateSource.P2P, raw="3"
+        state=LockState.LOCKED, source=LockStateSource.P2P, raw="4"
     )
-    assert hub.note_lock_push(_push(262, _reported_ms(hub) - slack)) is True
-    assert hub.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+    assert hub.note_lock_push(_push(259, _reported_ms(hub) - slack)) is True
+    assert hub.lock_state(LOCK_SN).state is LockState.UNLOCKED  # type: ignore[union-attr]
 
 
 async def test_a_lock_push_up_to_the_slack_before_the_locks_own_report_is_taken(
@@ -314,8 +313,8 @@ async def test_a_changed_cloud_copy_older_than_the_locks_reading_is_dropped(
     fake: FakeStation,
 ) -> None:
     """The newest report wins: a cloud copy of another value dated before the lock's own
-    report by more than the slack is about an earlier state; one inside the slack, or
-    later, is taken."""
+    report by more than the slack is about an earlier state; an unlocked one inside the
+    slack is taken over a locked report."""
     station = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[LOCK])
     station._locks.on_report(LOCK_SN, 4)  # the lock reports locked (its arrival: now)
     reading = station.lock_state(LOCK_SN)

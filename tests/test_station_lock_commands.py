@@ -599,17 +599,27 @@ async def test_another_state_during_the_wait_leaves_the_command_unconfirmed(
         await station.async_close()
 
 
-async def test_a_push_of_unknown_order_does_not_stand_for_a_missing_report(
-    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("reported", "event_type"), [(4, 259), (3, 262)], ids=["taken", "kept"])
+async def test_a_push_of_unknown_order_leaves_no_state_to_stand_for_a_missing_report(
+    fake: FakeStation,
+    lock_1940: FakeLock,
+    monkeypatch: pytest.MonkeyPatch,
+    reported: int,
+    event_type: int,
 ) -> None:
+    """The lock reads unlocked, by an unlock push that may be older than the locked report,
+    or by its report kept over a lock push that may be newer: an unlock it takes without a
+    report is not confirmed."""
     monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.2)
+    lock_1940.state_code = reported
     lock_1940.report = False
     station = await _hub(fake, _lock(LOCK_1940), lock_1940)
     try:
-        assert station.note_lock_push(_push_ms(station, -500, 262)) is True
-        assert _state(station) is LockState.LOCKED
-        with pytest.raises(DeviceTimeoutError, match="locked state"):
-            await station.async_lock(LOCK_1940)
+        taken = station.note_lock_push(_push_ms(station, -500, event_type))
+        assert taken is (event_type == 259)
+        assert _state(station) is LockState.UNLOCKED
+        with pytest.raises(DeviceTimeoutError, match="unlocked state"):
+            await station.async_unlock(LOCK_1940)
     finally:
         await station.async_close()
 
@@ -700,18 +710,18 @@ async def test_a_push_of_another_state_dated_before_the_report_sends_either_comm
     assert [a for _, a, _ in lock_1940.received] == [LockAction.UNLOCK]
 
 
-async def test_a_second_push_of_the_same_state_before_the_report_keeps_the_order_unknown(
+async def test_lock_pushes_dated_before_an_unlocked_report_do_not_lock_the_reading(
     fake: FakeStation, lock_1940: FakeLock
 ) -> None:
     """Two lock pushes dated before the station's unlocked report may both predate it: the
-    second does not settle the reading, so a lock command is sent."""
+    lock stays unlocked, and a lock command is sent."""
     lock_1940.state_code = 3
     station = await _hub(fake, _lock(LOCK_1940), lock_1940)
     try:
         first, second = _push_ms(station, -500, 262), _push_ms(station, -400, 262)
-        assert station.note_lock_push(first) is True
-        assert station.note_lock_push(second) is True
-        assert _state(station) is LockState.LOCKED
+        assert station.note_lock_push(first) is False
+        assert station.note_lock_push(second) is False
+        assert _state(station) is LockState.UNLOCKED
         assert await station.async_lock(LOCK_1940) is LockState.LOCKED
     finally:
         await station.async_close()
@@ -3399,7 +3409,8 @@ async def test_a_push_dated_before_a_report_of_the_other_state_confirms_nothing(
         await asyncio.sleep(0.02)
         lock.send_status(fake, trigger=0, slState=3)
         await _until(lambda: station._locks.taken(LOCK_1961).source is LockStateSource.LOCK)  # type: ignore[union-attr]
-        assert station.note_lock_push(push) is True
+        assert station.note_lock_push(push) is False
+        assert station._locks.taken(LOCK_1961).state is LockState.UNLOCKED  # type: ignore[union-attr]
         await asyncio.sleep(0.05)
         assert not locking.done()
         locking.cancel()
